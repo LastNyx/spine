@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::ops::Deref;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Characters at the end of a name that are never cut.
 const TAIL: usize = 13;
@@ -107,19 +107,21 @@ impl Order {
         Order { key, reverse }
     }
 
-    /// By name, folders stay first in both directions.
+    /// Folders stay first in both directions. Sorted by size or date, they are
+    /// in name order.
     pub fn compare(self, a: &Row, b: &Row) -> Ordering {
         let names = || natural(&a.name, &b.name).then_with(|| a.file_name().cmp(b.file_name()));
         let directed = |order: Ordering| {
             if self.reverse { order.reverse() } else { order }
         };
-        // A folder, or a file not looked at yet, has no size.
-        let size = |row: &Row| (!row.is_dir && row.stat == Stat::Done).then_some(row.size);
-        match self.key {
-            Key::Name => b.is_dir.cmp(&a.is_dir).then_with(|| directed(names())),
+        // A file not looked at yet has no size.
+        let size = |row: &Row| (row.stat == Stat::Done).then_some(row.size);
+        b.is_dir.cmp(&a.is_dir).then_with(|| match self.key {
+            Key::Name => directed(names()),
+            Key::Size | Key::Modified if a.is_dir => names(),
             Key::Size => directed(size(a).cmp(&size(b)).then_with(names)),
             Key::Modified => directed(a.modified.cmp(&b.modified).then_with(names)),
-        }
+        })
     }
 }
 
@@ -145,7 +147,7 @@ fn merge(rows: &mut Vec<Row>, mut new: Vec<Row>, order: Order) {
 /// and the hidden ones put aside.
 #[derive(Clone, Debug, Default)]
 pub struct Listing {
-    pub shown: Rc<Vec<Row>>,
+    pub shown: Arc<Vec<Row>>,
     hidden: Vec<Row>,
     order: Order,
     show_hidden: bool,
@@ -176,7 +178,7 @@ impl Listing {
     #[cfg(test)]
     pub fn as_given(rows: Vec<Row>) -> Self {
         Listing {
-            shown: Rc::new(rows),
+            shown: Arc::new(rows),
             listed: true,
             done: true,
             ..Listing::default()
@@ -200,7 +202,7 @@ impl Listing {
             .into_iter()
             .partition(|row| !self.show_hidden && row.is_hidden());
         merge(&mut self.hidden, hidden, self.order);
-        merge(Rc::make_mut(&mut self.shown), shown, self.order);
+        merge(Arc::make_mut(&mut self.shown), shown, self.order);
     }
 
     /// Takes sizes and dates, moving the rows whose place they change.
@@ -210,7 +212,7 @@ impl Listing {
         }
         let stats: HashMap<_, _> = stats.into_iter().collect();
         let order = self.order;
-        for rows in [Rc::make_mut(&mut self.shown), &mut self.hidden] {
+        for rows in [Arc::make_mut(&mut self.shown), &mut self.hidden] {
             let mut moved = false;
             for row in rows.iter_mut() {
                 if let Some(meta) = stats.get(&row.id) {
@@ -243,7 +245,7 @@ impl Listing {
             .into_iter()
             .map(|row| (row.file_name().to_os_string(), (None, row)))
             .collect();
-        for rows in [Rc::make_mut(&mut self.shown), &mut self.hidden] {
+        for rows in [Arc::make_mut(&mut self.shown), &mut self.hidden] {
             rows.retain(|row| match put.get_mut(row.file_name()) {
                 Some((id, _)) => {
                     *id = Some(row.id);
@@ -267,7 +269,7 @@ impl Listing {
         if (order, show_hidden) == (self.order, self.show_hidden) {
             return;
         }
-        let shown = Rc::make_mut(&mut self.shown);
+        let shown = Arc::make_mut(&mut self.shown);
         if order != self.order {
             shown.sort_by(|a, b| order.compare(a, b));
             self.hidden.sort_by(|a, b| order.compare(a, b));
@@ -776,6 +778,39 @@ mod tests {
         assert_eq!(names(&listing), ["z", "a", "b"]);
         listing.set_view(Order::default().click(Key::Name), false);
         assert_eq!(names(&listing), ["z", "b", "a"]);
+    }
+
+    #[test]
+    fn folders_stay_first_by_name_when_sorted_by_size_or_date() {
+        let folder = |id, name: &str, modified| {
+            let mut row = file(id, name, 0, modified);
+            row.is_dir = true;
+            row
+        };
+        for key in [Key::Size, Key::Modified] {
+            for reverse in [false, true] {
+                let mut listing = Listing::new(Order { key, reverse }, false);
+                // The dates of the folders run against their names.
+                listing.add(vec![
+                    file(0, "small", 1, 1),
+                    folder(1, "b10", 5),
+                    file(2, "big", 9, 9),
+                    folder(3, "b9", 7),
+                    folder(4, "a", 8),
+                ]);
+                let files = if reverse {
+                    ["big", "small"]
+                } else {
+                    ["small", "big"]
+                };
+                assert_eq!(
+                    names(&listing)[..3],
+                    ["a", "b9", "b10"],
+                    "{key:?} {reverse}"
+                );
+                assert_eq!(names(&listing)[3..], files, "{key:?} {reverse}");
+            }
+        }
     }
 
     #[test]

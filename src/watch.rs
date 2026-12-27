@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
@@ -117,12 +117,17 @@ pub enum Change {
 
 type Folders = Arc<Mutex<HashMap<PathBuf, Vec<Arc<Ticket>>>>>;
 
+/// Told of a folder and the names that changed in it, `None` for any of them.
+type Listener = Box<dyn Fn(PathBuf, Option<HashSet<OsString>>) + Send + Sync>;
+
 /// One inotify watcher for every tab; tabs on one folder share its watch.
 pub struct Watches {
     folders: Folders,
     /// `None` if inotify is not to be had. Never locked by the watcher's own
     /// thread: its calls wait for that thread.
     watcher: Mutex<Option<RecommendedWatcher>>,
+    /// The name index, which takes in what the tabs see.
+    listener: OnceLock<Listener>,
 }
 
 impl Watches {
@@ -138,6 +143,7 @@ impl Watches {
         Watches {
             folders,
             watcher: Mutex::new(watcher.ok()),
+            listener: OnceLock::new(),
         }
     }
 
@@ -147,6 +153,24 @@ impl Watches {
         Watches {
             folders: Folders::default(),
             watcher: Mutex::new(None),
+            listener: OnceLock::new(),
+        }
+    }
+
+    /// Has `listener` told of every change collected from now on. It runs on
+    /// the collecting thread and must not block. Only the first one is kept.
+    pub fn listen(
+        &self,
+        listener: impl Fn(PathBuf, Option<HashSet<OsString>>) + Send + Sync + 'static,
+    ) {
+        let _ = self.listener.set(Box::new(listener));
+    }
+
+    fn tell(&self, path: &Path, names: Option<&HashSet<OsString>>) {
+        if let Some(listener) = self.listener.get()
+            && names.is_none_or(|names| !names.is_empty())
+        {
+            listener(path.to_path_buf(), names.cloned());
         }
     }
 
@@ -263,9 +287,11 @@ impl Follow {
         // A folder held open elsewhere reports its removal late.
         if reread || !self.path.is_dir() {
             self.watches.renew(&self.path);
+            self.watches.tell(&self.path, None);
             let rows = self.read();
             return (!self.ticket.stopped()).then_some(Change::Reread(rows));
         }
+        self.watches.tell(&self.path, Some(&names));
         let (mut gone, mut put) = (HashSet::new(), Vec::new());
         for name in names {
             let path = self.path.join(&name);
@@ -450,6 +476,23 @@ mod tests {
         let overflow = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
         deliver(&folders, Ok(overflow));
         assert!(ticket.changes.take().unwrap().1);
+    }
+
+    #[test]
+    fn the_listener_hears_what_is_collected() {
+        let temp = Temp::new("listener");
+        let (mut tabs, visit, follow, watches) = watched(&temp.0, Watches::new());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let into = heard.clone();
+        watches.listen(move |path, names| lock(&into).push((path, names)));
+        fs::write(temp.0.join("new"), "").unwrap();
+        matches_a_fresh_read(&mut tabs, visit, &follow, &temp.0);
+        let new = Some(HashSet::from([OsString::from("new")]));
+        assert_eq!(lock(&heard)[0], (temp.0.clone(), new));
+        lock(&heard).clear();
+        follow.ticket.changes.reread();
+        follow.collect();
+        assert_eq!(*lock(&heard), [(temp.0.clone(), None)]);
     }
 
     #[test]

@@ -1,5 +1,7 @@
-//! `--bench-scroll`, `--bench-stage` and `--bench-open`.
+//! `--bench-scroll`, `--bench-stage`, `--bench-open`, `--bench-select` and
+//! `--bench-search`.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,8 @@ const STAGE_ROUNDS: usize = 5;
 const STAGE_WARMUP: u32 = 30;
 const STAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often `--bench-search` presses a key.
+const KEY_EVERY: Duration = Duration::from_millis(60);
 
 /// What a frame of `--bench-open` showed.
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +89,72 @@ pub fn open_bench_frame(shell: Entity<Shell>, mut bench: OpenBench, window: &mut
     });
 }
 
+/// The line `--bench-select` prints.
+fn select_summary(rows: usize, worst_ms: f64, settled_ms: f64) -> String {
+    format!("select rows={rows} worst_frame_ms={worst_ms:.2} settled_ms={settled_ms:.2}")
+}
+
+#[derive(Default)]
+pub struct SelectBench {
+    warmup: u32,
+    /// The first frame.
+    opened: Option<Instant>,
+    /// When all was selected.
+    start: Option<Instant>,
+    last: Option<Instant>,
+    worst_ms: f64,
+    /// The frame before found the selection settled, and has drawn it since.
+    settled: bool,
+}
+
+/// Lets the folder settle, selects all of it and times the frames until the
+/// stage shows the selection. Then prints the times and quits.
+pub fn select_bench_frame(shell: Entity<Shell>, mut bench: SelectBench, window: &mut Window) {
+    window.on_next_frame(move |window, cx| {
+        // Every frame is drawn, so that their times mean something.
+        window.refresh();
+        let now = Instant::now();
+        let last = bench.last.replace(now);
+        let settled = shell.read(cx).selection_settled();
+        match bench.start {
+            None => {
+                bench.warmup += 1;
+                if now - *bench.opened.get_or_insert(now) > OPEN_TIMEOUT {
+                    eprintln!("the folder never settled");
+                    std::process::exit(1);
+                }
+                if bench.warmup > STAGE_WARMUP && settled {
+                    // The time it takes to select is part of the next frame.
+                    let start = Instant::now();
+                    (bench.start, bench.last) = (Some(start), Some(start));
+                    shell.update(cx, |shell, cx| {
+                        shell.tabs.select_all();
+                        cx.notify();
+                    });
+                }
+            }
+            Some(start) => {
+                if let Some(last) = last {
+                    bench.worst_ms = bench.worst_ms.max((now - last).as_secs_f64() * 1000.0);
+                }
+                if settled && bench.settled {
+                    let rows = shell.read(cx).tabs.active().count();
+                    let settled_ms = (now - start).as_secs_f64() * 1000.0;
+                    println!("{}", select_summary(rows, bench.worst_ms, settled_ms));
+                    cx.quit();
+                    return;
+                }
+                bench.settled = settled;
+                if now - start > OPEN_TIMEOUT {
+                    eprintln!("the selection never settled");
+                    std::process::exit(1);
+                }
+            }
+        }
+        select_bench_frame(shell, bench, window);
+    });
+}
+
 /// The line `--bench-stage` prints: median times from selection to the first and
 /// the sharp version of a picture not in memory, and to the sharp next one, and
 /// the longest frame. With `--cold` there are two, told apart by `case`.
@@ -107,6 +177,112 @@ fn stage_summary(
         median(&mut sharp_ms),
         median(&mut next_ms),
     )
+}
+
+/// The line `--bench-search` prints: the times from a key press to the frame
+/// that shows its results, the longest frame and the entries searched.
+fn search_summary(mut answers_ms: Vec<f64>, worst_ms: f64, entries: usize) -> String {
+    answers_ms.sort_by(f64::total_cmp);
+    let keys = answers_ms.len();
+    // Nearest rank, as in `summary`.
+    let median = answers_ms.get(keys.div_ceil(2).max(1) - 1);
+    format!(
+        "search keys={keys} answer_median_ms={:.2} answer_max_ms={:.2} worst_frame_ms={worst_ms:.2} index={entries}",
+        median.copied().unwrap_or(0.0),
+        answers_ms.last().copied().unwrap_or(0.0),
+    )
+}
+
+#[derive(Default)]
+pub struct SearchBench {
+    /// Still to be typed.
+    letters: VecDeque<char>,
+    warmup: u32,
+    opened: Option<Instant>,
+    /// Entries in the index, once it is loaded and typing has begun.
+    entries: Option<usize>,
+    /// When the last key was pressed.
+    pressed: Option<Instant>,
+    /// Queries whose results no frame has shown yet, with their key press.
+    waiting: Vec<(u64, Instant)>,
+    answers_ms: Vec<f64>,
+    last: Option<Instant>,
+    worst_ms: f64,
+}
+
+impl SearchBench {
+    pub fn new(words: &str) -> Self {
+        SearchBench {
+            letters: words.chars().collect(),
+            ..SearchBench::default()
+        }
+    }
+
+    /// Takes that the frame at `now` has shown the results of query `shown`,
+    /// which answers the keys before it too.
+    fn see(&mut self, shown: u64, now: Instant) {
+        self.waiting.retain(|&(asked, pressed)| {
+            if asked <= shown {
+                self.answers_ms.push((now - pressed).as_secs_f64() * 1000.0);
+            }
+            asked > shown
+        });
+    }
+}
+
+/// Lets the index load, types the words a letter every `KEY_EVERY` and times
+/// each until a frame has drawn its results. Then prints the times and quits.
+pub fn search_bench_frame(shell: Entity<Shell>, mut bench: SearchBench, window: &mut Window) {
+    window.on_next_frame(move |window, cx| {
+        // Every frame is drawn, so that their times mean something.
+        window.refresh();
+        let now = Instant::now();
+        let opened = *bench.opened.get_or_insert(now);
+        if let Some(shown) = shell.read(cx).answered_drawn {
+            bench.see(shown, now);
+        }
+        if let Some(last) = bench.last.replace(now)
+            && bench.pressed.is_some()
+        {
+            bench.worst_ms = bench.worst_ms.max((now - last).as_secs_f64() * 1000.0);
+        }
+        let Some(entries) = bench.entries else {
+            bench.warmup += 1;
+            if bench.warmup > STAGE_WARMUP {
+                bench.entries = shell.read(cx).index_ready();
+            }
+            if bench.entries.is_none() && now - opened > OPEN_TIMEOUT {
+                eprintln!("the index was never ready");
+                std::process::exit(1);
+            }
+            search_bench_frame(shell, bench, window);
+            return;
+        };
+        let due = bench
+            .pressed
+            .is_none_or(|pressed| now - pressed >= KEY_EVERY);
+        if due && let Some(letter) = bench.letters.pop_front() {
+            // The query it asks for is part of the time measured.
+            let pressed = Instant::now();
+            let asked = shell.update(cx, |shell, cx| {
+                shell.bench_type(letter.encode_utf8(&mut [0; 4]), window, cx)
+            });
+            bench.waiting.extend(asked.map(|asked| (asked, pressed)));
+            bench.pressed = Some(pressed);
+        } else if bench.letters.is_empty() && bench.waiting.is_empty() {
+            let answers = std::mem::take(&mut bench.answers_ms);
+            println!("{}", search_summary(answers, bench.worst_ms, entries));
+            cx.quit();
+            return;
+        } else if bench
+            .pressed
+            .is_some_and(|pressed| now - pressed > OPEN_TIMEOUT)
+        {
+            eprintln!("the results never showed");
+            std::process::exit(1);
+        }
+        search_bench_frame(shell, bench, window);
+    });
 }
 
 /// The line `--bench-scroll` prints, from the time each frame took.
@@ -341,6 +517,14 @@ mod tests {
     }
 
     #[test]
+    fn select_bench_line() {
+        assert_eq!(
+            select_summary(100_000, 16.666, 250.0),
+            "select rows=100000 worst_frame_ms=16.67 settled_ms=250.00"
+        );
+    }
+
+    #[test]
     fn stage_bench_line() {
         assert_eq!(
             stage_summary(
@@ -351,6 +535,14 @@ mod tests {
                 33.456
             ),
             "stage small_ms=20.00 sharp_ms=17.00 next_ms=1.50 worst_frame_ms=33.46"
+        );
+    }
+
+    #[test]
+    fn search_bench_line() {
+        assert_eq!(
+            search_summary(vec![30.0, 10.0, 20.0], 33.456, 6_468_927),
+            "search keys=3 answer_median_ms=20.00 answer_max_ms=30.00 worst_frame_ms=33.46 index=6468927"
         );
     }
 

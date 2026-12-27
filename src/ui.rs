@@ -1,11 +1,14 @@
 //! The window's views.
 
+mod search_view;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
@@ -17,18 +20,21 @@ use gpui::{
 use image::Frame;
 
 use crate::bench::{
-    Bench, OpenBench, Painted, StageBench, bench_frame, open_bench_frame, stage_bench_frame,
+    Bench, OpenBench, Painted, SearchBench, SelectBench, StageBench, bench_frame, open_bench_frame,
+    search_bench_frame, select_bench_frame, stage_bench_frame,
 };
+use crate::index::library::Service;
 use crate::listing::{Date, Key, Row, Stat};
-use crate::mosaic::{self, Content, Face, Folder, Previews, Scan, Tile, Wanted};
+use crate::mosaic::{self, Choosing, Content, Face, Folder, Made, Previews, Scan, Tile, Wanted};
 use crate::places::{self, Asking, Place};
 use crate::preview_cache::{self, Store, Warm};
 use crate::reader::{Reader, Update};
-use crate::selection::Typed;
+use crate::search::{self, Engine, Search};
 use crate::stage::{Job, Quality, Stage, Steps, Target, Text, Travel, View};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
 use crate::{Args, dnd, frame, listing, open, preview, stage, title, watch};
+use search_view::How;
 
 const BACKGROUND: u32 = 0x0a0a0b;
 const RAISED: u32 = 0x161618;
@@ -72,6 +78,34 @@ const ROW_RIGHT: f32 = 18.0;
 const ROW_GAP: f32 = 10.0;
 const SIZE_COLUMN: f32 = 68.0;
 const DATE_COLUMN: f32 = 82.0;
+/// Where a result is, in place of the date while searching.
+const PLACE_COLUMN: f32 = 170.0;
+
+/// A decoded picture, and whether it is drawn as it is, pixel for pixel, rather
+/// than over all of its frame.
+type Shown = (Arc<RenderImage>, bool);
+
+fn picture_view((image, as_is): &Shown, scale: f32) -> gpui::Div {
+    let frame = div().size_full();
+    let picture = img(image.clone());
+    if !as_is {
+        return frame.child(picture.size_full().object_fit(ObjectFit::Cover));
+    }
+    let size = image.size(0);
+    frame
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .bg(rgb(RAISED))
+        .child(
+            picture
+                .w(px(size.width.0 as f32 / scale))
+                .h(px(size.height.0 as f32 / scale))
+                .flex_shrink_0(),
+        )
+}
+
 /// How long after the last of repeated keyboard steps the sharp picture is
 /// decoded.
 const SETTLE: Duration = Duration::from_millis(80);
@@ -161,7 +195,7 @@ impl Mini {
         }
     }
 
-    fn view(self, picture: Option<&Arc<RenderImage>>, on_accent: bool) -> gpui::Div {
+    fn view(self, picture: Option<&Shown>, on_accent: bool) -> gpui::Div {
         let frame = div()
             .w(px(MINI.0))
             .h(px(MINI.1))
@@ -179,7 +213,7 @@ impl Mini {
                     .child(div().w(px(12.)).h(px(4.)).flex_shrink_0().bg(colour))
                     .child(div().w_full().flex_1().bg(colour))
             }
-            (Mini::Folder | Mini::Picture, Some(picture)) => frame.child(
+            (Mini::Folder | Mini::Picture, Some((picture, _))) => frame.child(
                 img(picture.clone())
                     .size_full()
                     .object_fit(ObjectFit::Cover),
@@ -275,11 +309,13 @@ enum Command {
     PreviousTab,
     ToggleHidden,
     Reload,
+    Search,
 }
 
 /// What a key press asks for.
 fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> {
     Some(match (control, alt, key) {
+        (true, false, "f") if !shift => Command::Search,
         (true, false, "h") if !shift => Command::ToggleHidden,
         (true, false, "t") if !shift => Command::NewTab,
         (true, false, "w") if !shift => Command::CloseTab,
@@ -305,6 +341,8 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
 pub struct Shell {
     pub(crate) tabs: Tabs,
     watches: Arc<Watches>,
+    /// The name index of home and the local drives.
+    index: Option<Service>,
     /// `--rows`: every folder read makes up this many rows instead.
     generated: Option<usize>,
     /// Set until the first read starts the bench.
@@ -319,7 +357,7 @@ pub struct Shell {
     focus: FocusHandle,
     /// `--sample`'s folder: rows may be dragged out of it and nowhere else.
     sample: Option<PathBuf>,
-    pub(crate) stage: Stage<Arc<RenderImage>>,
+    pub(crate) stage: Stage<Shown>,
     travel: Travel,
     /// Keyboard steps taken, and whether they come in a run still going on.
     steps: u64,
@@ -363,17 +401,41 @@ pub struct Shell {
     /// be looked into.
     mosaic: Option<(PathBuf, Option<Folder>)>,
     tiles: Vec<Tile>,
-    previews: Previews<Arc<RenderImage>>,
+    previews: Previews<Shown>,
     tile_numbers: Vec<Rc<RefCell<title::Cache>>>,
-    /// The visit and revision the mosaic of selected files was made for.
-    picked_shown: Option<(u64, u64)>,
+    /// The mosaic of selected files on show and the one being chosen.
+    choosing: Choosing,
     /// The folders among them are still to be looked into.
     to_look: bool,
     /// They are being looked into, one selection at a time.
     looking: bool,
+    /// How often that has added to the mosaic.
+    fills: u64,
+    /// Set until the first read starts the bench.
+    bench_select: bool,
     /// The miniatures of the rows on screen.
-    row_previews: Previews<Arc<RenderImage>>,
-    typed: Typed,
+    row_previews: Previews<Shown>,
+    /// The number of the query whose results the last frame showed.
+    pub(crate) answered_drawn: Option<u64>,
+    /// The title is being typed in.
+    searching: bool,
+    search: Search,
+    engine: Arc<Engine>,
+    search_scroll: UniformListScrollHandle,
+    /// Stops the walk of the skipped folders that is running.
+    live: Option<Arc<AtomicBool>>,
+    /// The results come from such a walk, which has ended.
+    walked: bool,
+    /// The cursor has been moved among the results.
+    moved: bool,
+    /// Enter pressed before its answer was in.
+    held: Option<How>,
+    /// Entries indexed so far, while home is still being indexed.
+    indexing: Option<usize>,
+    /// The results are to be asked for again shortly.
+    waiting: bool,
+    /// Sizes and dates of results are being read.
+    stating: bool,
     /// The line at the bottom, and how many there have been.
     message: Option<SharedString>,
     messages: u64,
@@ -388,6 +450,7 @@ impl Shell {
         let mut shell = Shell {
             tabs: Tabs::new(path),
             watches: Arc::new(Watches::new()),
+            index: None,
             generated: args.rows,
             bench_scroll: args.bench_scroll,
             title_cache: Rc::default(),
@@ -424,11 +487,24 @@ impl Shell {
             tiles: Vec::new(),
             previews: Previews::default(),
             tile_numbers: Vec::new(),
-            picked_shown: None,
+            choosing: Choosing::default(),
             to_look: false,
             looking: false,
+            fills: 0,
+            bench_select: args.bench_select,
             row_previews: Previews::default(),
-            typed: Typed::default(),
+            answered_drawn: None,
+            searching: false,
+            search: Search::default(),
+            engine: Arc::default(),
+            search_scroll: UniformListScrollHandle::new(),
+            live: None,
+            walked: false,
+            moved: false,
+            held: None,
+            indexing: None,
+            waiting: false,
+            stating: false,
             message: None,
             messages: 0,
         };
@@ -440,13 +516,38 @@ impl Shell {
             shell.cache_home = shell.tabs.active().path().join(".cache");
         }
         shell.trim_previews(cx);
+        // Not while measuring, and not for made-up files.
+        let measuring =
+            args.bench_scroll || args.bench_stage || args.bench_open || args.bench_select;
+        if !measuring && !args.sample && args.rows.is_none() {
+            shell.start_index();
+        }
         if args.bench_open {
             open_bench_frame(cx.entity(), OpenBench::starting_now(), window);
+        }
+        if let Some(words) = args.bench_search {
+            search_bench_frame(cx.entity(), SearchBench::new(&words), window);
         }
         shell.start_reads(window, cx);
         shell.follow_places(cx);
         shell.find_monospace(cx);
         shell
+    }
+
+    /// Loads the name index, keeps it fresh and has it hear the folder watches.
+    fn start_index(&mut self) {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let dir = preview::cache_home().join("spine");
+        let started = Service::start(dir, home.into()).and_then(|index| {
+            self.watches.listen(index.listener()?);
+            Ok(index)
+        });
+        match started {
+            Ok(index) => self.index = Some(index),
+            Err(error) => eprintln!("index: {error}"),
+        }
     }
 
     /// Brings the preview store back under its limit, off the UI thread.
@@ -526,6 +627,10 @@ impl Shell {
                 let updated = this.update(cx, |this, cx| {
                     this.free
                         .retain(|path, _| places.iter().any(|place| place.path == *path));
+                    if let Some(index) = &this.index {
+                        let drives = places.iter().filter(|place| place.drive);
+                        index.set_drives(drives.map(|place| place.path.clone()).collect());
+                    }
                     this.places = places;
                     this.measure(cx);
                     cx.notify();
@@ -731,7 +836,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         let over = update.as_ref().map_or(true, |update| update.done);
-        if (self.bench_scroll || self.bench_stage)
+        if (self.bench_scroll || self.bench_stage || self.bench_select)
             && let Err(error) = &update
         {
             eprintln!("{error}");
@@ -749,8 +854,24 @@ impl Shell {
         if over && std::mem::take(&mut self.bench_stage) {
             stage_bench_frame(cx.entity(), StageBench::default(), window);
         }
+        if over && std::mem::take(&mut self.bench_select) {
+            select_bench_frame(cx.entity(), SelectBench::default(), window);
+        }
         cx.notify();
         true
+    }
+
+    /// Whether the stage shows all there is to show of the selection.
+    pub(crate) fn selection_settled(&self) -> bool {
+        let tab = self.tabs.active();
+        let chosen = !tab.several()
+            || self.choosing.settled(tab.visit(), tab.revision())
+                && self
+                    .choosing
+                    .shown()
+                    .is_some_and(|made| made.fills == self.fills)
+                && !(self.to_look && self.mosaic_on);
+        chosen && !self.scanning && !self.looking && self.previews.is_idle()
     }
 
     /// The error shown in place of the active tab's list.
@@ -765,6 +886,10 @@ impl Shell {
 
     /// Points the stage at the selection, at the size it has now.
     fn sync_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_results() {
+            self.sync_result_stage(window, cx);
+            return;
+        }
         let tab = self.tabs.active();
         // While a folder is read, the stage stays as it is.
         let Some(rows) = tab.rows() else {
@@ -809,13 +934,39 @@ impl Shell {
         }
     }
 
-    /// Points the mosaic at the open or selected folder, lays it out and asks
-    /// for the previews of its tiles.
-    fn sync_mosaic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Points the stage at the selected result.
+    fn sync_result_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = search::is_path(self.search.line.text());
+        // Until the first answer, the stage stays as it is.
+        if !path && !self.search.ready() && self.search.hits().is_empty() {
+            return;
+        }
+        let scale = window.scale_factor();
+        let device = |length: f32| (length * scale).round().max(1.0) as u32;
+        let (width, height) = stage_size(window);
+        // A typed path leads to folders alone: the mosaic shows them.
+        let hit = self.search.selected().filter(|_| !path);
+        // Nor while its size is still to come.
+        if let Some(hit) = hit.filter(|hit| hit.row.stat == Stat::Pending) {
+            self.stage.leave(&hit.path);
+            return;
+        }
+        let target = hit.map_or(Target::Nothing, |hit| {
+            let folder = hit.path.parent().unwrap_or(Path::new("/"));
+            Target::of(folder, Some(&hit.row), (device(width), device(height)))
+        });
+        for job in self.stage.want(target, Vec::new(), self.stepping) {
+            self.start(job, window, cx);
+        }
+    }
+
+    /// Says which folder the mosaic is to show for the tab. Returns false
+    /// while the stage is to stay as it is.
+    fn want_mosaic(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let tab = self.tabs.active();
         // While a folder is read, the stage stays as it is.
         let Some(rows) = tab.rows() else {
-            return;
+            return false;
         };
         let row = tab
             .selected()
@@ -823,32 +974,27 @@ impl Shell {
         let folder = match row {
             Some(row) => row.is_dir,
             // The open folder waits until it is read.
-            None if tab.reading() && !tab.several() => return,
+            None if tab.reading() && !tab.several() => return false,
             None => true,
         };
         let several = tab.several();
         // A mosaic of selected files is no folder's: it goes at once.
-        if !several && self.picked_shown.take().is_some() {
+        if !several && self.choosing.clear() {
             self.mosaic = None;
         }
+        let choose = several && rows.is_ok();
         // Made-up rows have no folder behind them.
         match rows {
             Ok(_) if several => {
                 self.mosaic_on = self.generated.is_none();
                 self.scan_wanted = None;
                 self.scanned = None;
-                let made = (tab.visit(), tab.revision());
-                if self.picked_shown != Some(made) {
-                    let mut picked = Folder::of_rows(tab.picked());
-                    if let Some((base, Some(before))) = &self.mosaic
-                        && base == tab.path()
-                        && before.picked
-                    {
-                        picked.keep(before);
-                    }
-                    self.to_look = true;
-                    self.mosaic = Some((tab.path().to_path_buf(), Some(picked)));
-                    self.picked_shown = Some(made);
+                // Another folder's selection goes at once.
+                if let Some((base, Some(folder))) = &self.mosaic
+                    && folder.picked
+                    && base != tab.path()
+                {
+                    self.mosaic = None;
                 }
             }
             Ok(rows) if folder && self.generated.is_none() => {
@@ -867,6 +1013,21 @@ impl Shell {
                 self.mosaic = None;
             }
         }
+        if choose {
+            self.choose(window, cx);
+        }
+        true
+    }
+
+    /// Points the mosaic at the open or selected folder, lays it out and asks
+    /// for the previews of its tiles.
+    fn sync_mosaic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_results() {
+            self.choosing.clear();
+            self.result_mosaic();
+        } else if !self.want_mosaic(window, cx) {
+            return;
+        }
         // A held arrow key passes folders by; they are not all read.
         if !self.stepping {
             self.scan(window, cx);
@@ -874,10 +1035,12 @@ impl Shell {
         }
 
         let (width, height) = stage_size(window);
-        self.tiles = match &self.mosaic {
-            Some((_, Some(folder))) => mosaic::tiles(folder, width, height),
-            _ => Vec::new(),
-        };
+        match &self.mosaic {
+            // Laid out by `choose`, off this thread.
+            Some((_, Some(folder))) if folder.picked => {}
+            Some((_, Some(folder))) => self.tiles = mosaic::tiles(folder, width, height),
+            _ => self.tiles = Vec::new(),
+        }
         self.tile_numbers.resize_with(self.tiles.len(), Rc::default);
         let scale = window.scale_factor();
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
@@ -925,7 +1088,7 @@ impl Shell {
         });
         let wanted = files.chain(in_folders).collect();
         let (jobs, free) = self.previews.want(wanted);
-        for image in free {
+        for (image, _) in free {
             cx.drop_image(image, Some(window));
         }
         for job in jobs {
@@ -969,8 +1132,18 @@ impl Shell {
                 picture: !row.is_dir,
             })
             .collect();
+        self.want_miniatures(wanted, window, cx);
+    }
+
+    /// Loads the miniatures that are wanted and drops the others.
+    fn want_miniatures(
+        &mut self,
+        wanted: Vec<Wanted>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (jobs, free) = self.row_previews.want(wanted);
-        for image in free {
+        for (image, _) in free {
             cx.drop_image(image, Some(window));
         }
         for job in jobs {
@@ -978,12 +1151,63 @@ impl Shell {
         }
     }
 
+    /// Chooses and lays out the mosaic of the selected rows off the UI thread,
+    /// unless the one on show is what is wanted.
+    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.tabs.active();
+        let Some((rows, picked)) = tab.snapshot() else {
+            return;
+        };
+        let made = Made {
+            visit: tab.visit(),
+            revision: tab.revision(),
+            fills: self.fills,
+            size: stage_size(window),
+        };
+        let Some(stop) = self.choosing.want(made, &picked) else {
+            return;
+        };
+        let base = tab.path().to_path_buf();
+        let before = match &self.mosaic {
+            Some((at, Some(folder))) if folder.picked && *at == base => Some(folder.clone()),
+            _ => None,
+        };
+        let flag = stop.clone();
+        let choose = cx.background_spawn(async move {
+            mosaic::choose(&rows, &picked, before.as_ref(), made.size, &flag)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let chosen = choose.await;
+            this.update(cx, |this, cx| {
+                // Dropped if a newer selection has taken over.
+                let Some(fresh) = this.choosing.finish(&stop) else {
+                    return;
+                };
+                let Some((mut folder, tiles)) = chosen else {
+                    return;
+                };
+                // Folders looked into while this ran.
+                if let Some((at, Some(now))) = &this.mosaic
+                    && now.picked
+                    && *at == base
+                {
+                    folder.keep(now);
+                }
+                this.to_look |= fresh;
+                this.mosaic = Some((base, Some(folder)));
+                this.tiles = tiles;
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
     /// Looks into the folders of the selection's mosaic, off the UI thread.
     fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.looking || !self.to_look || !self.mosaic_on {
             return;
         }
-        let (Some(made), Some((base, Some(folder)))) = (self.picked_shown, &self.mosaic) else {
+        let (Some(made), Some((base, Some(folder)))) = (self.choosing.shown(), &self.mosaic) else {
             return;
         };
         let (base, names) = (base.clone(), folder.folder_names());
@@ -1001,10 +1225,14 @@ impl Shell {
             this.update(cx, |this, cx| {
                 this.looking = false;
                 // Dropped if the selection has changed meanwhile.
-                if this.picked_shown == Some(made)
+                let rows = |made: Made| (made.visit, made.revision);
+                if this.choosing.shown().map(rows) == Some(rows(made))
                     && let Some((_, Some(folder))) = &mut this.mosaic
+                    && folder.picked
                 {
                     folder.fill(found);
+                    // Laid out again by `choose`.
+                    this.fills += 1;
                 }
                 cx.notify();
             })
@@ -1095,15 +1323,27 @@ impl Shell {
         let load = cx.background_spawn(async move {
             if of_row && !job.picture {
                 let pictures = mosaic::folder_pictures(&job.path);
-                preview::folder_miniature(&pictures, job.size, &cache)
-                    .map_or(Content::Number, |pixels| {
-                        Content::Picture(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
-                    })
-            } else if job.picture {
-                match preview::load(&job.path, job.size, Quality::Small, &cache) {
-                    Ok((_, pixels)) => {
+                preview::folder_miniature(&pictures, job.size, &cache).map_or(
+                    Content::Number,
+                    |pixels| {
                         let image = RenderImage::new(vec![Frame::new(pixels)]);
-                        Content::Picture(Arc::new(image))
+                        Content::Picture((Arc::new(image), false))
+                    },
+                )
+            } else if job.picture {
+                // A row's miniature is filled whatever the picture's size.
+                let zoomed = (!of_row)
+                    .then(|| preview::zoomed(&job.path, job.size))
+                    .flatten();
+                let loaded = match zoomed {
+                    Some(pixels) => Ok((pixels, true)),
+                    None => preview::load(&job.path, job.size, Quality::Small, &cache)
+                        .map(|(_, pixels)| (pixels, false)),
+                };
+                match loaded {
+                    Ok((pixels, as_is)) => {
+                        let image = RenderImage::new(vec![Frame::new(pixels)]);
+                        Content::Picture((Arc::new(image), as_is))
                     }
                     Err(error) => {
                         eprintln!("{error}");
@@ -1123,7 +1363,7 @@ impl Shell {
                 } else {
                     &mut this.previews
                 };
-                if let Some(image) = previews.finish(&wanted, content) {
+                if let Some((image, _)) = previews.finish(&wanted, content) {
                     cx.drop_image(image, Some(window));
                 }
                 cx.notify();
@@ -1178,9 +1418,9 @@ impl Shell {
 
     /// What a folder tile without a frame shows: its pictures, or else how
     /// many it holds.
-    fn folder_inside(&self, tile: &Tile, folder: &Path) -> gpui::Div {
+    fn folder_inside(&self, tile: &Tile, folder: &Path, scale: f32) -> gpui::Div {
         let path = tile.name.as_ref().map(|name| folder.join(name));
-        let loaded: Vec<&Arc<RenderImage>> = tile
+        let loaded: Vec<&Shown> = tile
             .pictures
             .iter()
             .filter_map(
@@ -1202,11 +1442,12 @@ impl Shell {
                         .w_full()
                         .flex()
                         .children(row.iter().map(|&picture| {
-                            div().flex_1().min_w_0().h_full().overflow_hidden().child(
-                                img(picture.clone())
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover),
-                            )
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .overflow_hidden()
+                                .child(picture_view(picture, scale))
                         }))
                 }));
         }
@@ -1284,11 +1525,9 @@ impl Shell {
         let narrow = rect.w < 110.0;
         body = match (tile.face, content) {
             (Face::More(rest), _) => body.child(number(format!("+{}", listing::group(rest)))),
-            (Face::File, Some(Content::Picture(picture))) => body.child(
-                img(picture.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Cover),
-            ),
+            (Face::File, Some(Content::Picture(picture))) => {
+                body.child(picture_view(picture, window.scale_factor()))
+            }
             (Face::File, Some(Content::Text(lines))) => {
                 let top = if chip { TILE_TOP } else { 6.0 };
                 let room = ((rect.h - top) / TILE_LINE).max(0.0) as usize;
@@ -1320,7 +1559,9 @@ impl Shell {
             {
                 body.child(number(size.clone()))
             }
-            (Face::Folder, _) => body.child(self.folder_inside(tile, &folder)),
+            (Face::Folder, _) => {
+                body.child(self.folder_inside(tile, &folder, window.scale_factor()))
+            }
             _ => body,
         };
         if !frame {
@@ -1398,10 +1639,16 @@ impl Shell {
                 let (path, size) = (picture.path.clone(), picture.size);
                 let cache = self.cache_home.clone();
                 let decode = cx.background_spawn(async move {
-                    preview::load(&path, size, quality, &cache).map(|(quality, pixels)| {
+                    // A small one is as sharp as it gets.
+                    let loaded = match preview::zoomed(&path, size) {
+                        Some(pixels) => Ok((Quality::Sharp, pixels, true)),
+                        None => preview::load(&path, size, quality, &cache)
+                            .map(|(quality, pixels)| (quality, pixels, false)),
+                    };
+                    loaded.map(|(quality, pixels, as_is)| {
                         let bytes = pixels.len();
                         let image = RenderImage::new(vec![Frame::new(pixels)]);
-                        (quality, Arc::new(image), bytes)
+                        (quality, (Arc::new(image), as_is), bytes)
                     })
                 });
                 cx.spawn_in(window, async move |this, cx| {
@@ -1411,7 +1658,7 @@ impl Shell {
                             eprintln!("{error}");
                         }
                         let (free, next) = this.stage.finish(&picture, quality, decoded.ok());
-                        for image in free {
+                        for (image, _) in free {
                             cx.drop_image(image, Some(window));
                         }
                         for job in next {
@@ -1442,7 +1689,7 @@ impl Shell {
 
     /// Empties the stage and its memory, for `--bench-stage`.
     pub(crate) fn clear_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for image in self.stage.clear() {
+        for (image, _) in self.stage.clear() {
             cx.drop_image(image, Some(window));
         }
         self.drawn = None;
@@ -1504,11 +1751,7 @@ impl Shell {
         area = match self.stage.view() {
             View::Nothing if self.mosaic_on => area.child(self.mosaic_view(window, cx)),
             View::Nothing => area,
-            View::Picture(picture) => area.child(
-                img(picture.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Cover),
-            ),
+            View::Picture(picture) => area.child(picture_view(picture, window.scale_factor())),
             View::Text(lines) => area.child(
                 div()
                     .size_full()
@@ -1626,6 +1869,7 @@ impl Shell {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Tabs),
     ) {
+        self.leave_search();
         self.save_scroll();
         change(&mut self.tabs);
         self.put_scroll();
@@ -1732,24 +1976,25 @@ impl Shell {
             Command::ToggleHidden => self.change(window, cx, Tabs::toggle_hidden),
             // The tab's own task does the reading.
             Command::Reload => self.tabs.reload(),
+            Command::Search => self.open_search(cx),
         }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let held = event.keystroke.modifiers;
-        if let Some(command) = command(key, held.control, held.alt, held.shift) {
+        let command = command(key, held.control, held.alt, held.shift);
+        let taken = self.searching
+            && command != Some(Command::Search)
+            && self.search_key(key, held, window, cx);
+        if !taken {
+            // What is left is typing, which reaches the input handler.
+            let Some(command) = command else {
+                return;
+            };
             self.run(command, window, cx);
-        } else if !(held.control || held.alt || held.platform)
-            && let Some(text) = &event.keystroke.key_char
-            && !text.is_empty()
-            && !text.chars().any(char::is_control)
-        {
-            let prefix = self.typed.push(text, Instant::now());
-            if let Some(ix) = self.tabs.jump(prefix) {
-                self.show_row(ix, cx);
-            }
         }
+        cx.stop_propagation();
     }
 
     /// Whether there are rows that no frame has laid out yet.
@@ -2152,17 +2397,14 @@ impl Shell {
             if !tab.several() {
                 return item_count(rows.len());
             }
-            let mut size = mosaic::Size::default();
-            let mut selected = 0;
-            for row in tab.picked() {
-                selected += 1;
-                if !row.is_dir && row.stat == Stat::Done {
-                    size.bytes += row.size;
-                } else {
-                    size.over = true;
-                }
-            }
-            selection_text(selected, rows.len(), size)
+            // The folders counted so far are in the selection's mosaic.
+            let shown = match &self.mosaic {
+                Some((base, Some(folder))) if folder.picked && base == tab.path() => Some(folder),
+                _ => None,
+            };
+            let picked = |name: &OsStr| tab.is_picked(name);
+            let size = mosaic::selected_size(tab.tally(), shown, picked);
+            selection_text(tab.count(), rows.len(), size)
         });
         div()
             .min_h(px(20.))
@@ -2208,7 +2450,22 @@ impl Render for Shell {
             window.window_decorations(),
             window.is_maximized() || window.is_fullscreen(),
         );
-        let title = folder_name(self.tabs.active().path()).into();
+        let results = self.showing_results();
+        self.answered_drawn = (results && self.search.ready()).then(|| self.search.asked());
+        let (crumbs, columns, list) = if results {
+            (
+                self.search_crumbs().into_any_element(),
+                self.search_columns().into_any_element(),
+                self.results(cx),
+            )
+        } else {
+            (
+                self.breadcrumbs(cx).into_any_element(),
+                self.columns(cx).into_any_element(),
+                self.list(cx),
+            )
+        };
+        let title = self.search_title(cx);
         let back = cx.listener(|this, _: &MouseDownEvent, window, cx| {
             this.run(Command::Back, window, cx);
         });
@@ -2249,11 +2506,11 @@ impl Render for Shell {
                                     .pt(px(20.))
                                     .pl(px(ROW_LEFT))
                                     .pr(px(ROW_RIGHT))
-                                    .child(self.breadcrumbs(cx))
-                                    .child(title::title(title, self.title_cache.clone(), TEXT)),
+                                    .child(crumbs)
+                                    .child(title),
                             )
-                            .child(self.columns(cx))
-                            .child(div().flex_1().min_h_0().child(self.list(cx)))
+                            .child(columns)
+                            .child(div().flex_1().min_h_0().child(list))
                             .children(self.message.clone().map(|message| {
                                 div()
                                     .flex_shrink_0()
@@ -2333,6 +2590,7 @@ mod tests {
         let alt = |key| command(key, false, true, false);
         let plain = |key| command(key, false, false, false);
         assert_eq!(ctrl("h", false), Some(Command::ToggleHidden));
+        assert_eq!(ctrl("f", false), Some(Command::Search));
         assert_eq!(ctrl("t", false), Some(Command::NewTab));
         assert_eq!(ctrl("w", false), Some(Command::CloseTab));
         assert_eq!(ctrl("tab", false), Some(Command::NextTab));

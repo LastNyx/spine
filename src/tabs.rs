@@ -12,13 +12,39 @@ use std::sync::Arc;
 
 use crate::listing::{self, Key, Listing, Order, Row, Stat};
 use crate::reader::{Ticket, Update};
-use crate::selection::{self, Selection};
+use crate::selection::Selection;
 use crate::watch::Change;
 
 /// Height of one row of the list.
 pub const ROW_HEIGHT: f32 = 32.0;
 
 pub type Rows = Result<Listing, String>;
+
+/// The rows on show and the names selected among them.
+pub type Snapshot = (Arc<Vec<Row>>, Arc<HashSet<OsString>>);
+
+/// What the selected rows add up to, without what is in folders. Kept by the
+/// tab, so that no frame has to add it up.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tally {
+    /// The sizes of the files that are known.
+    pub bytes: u64,
+    /// Files whose size is still to come.
+    pub pending: usize,
+    pub folders: usize,
+}
+
+impl Tally {
+    fn add(&mut self, row: &Row) {
+        match row.stat {
+            _ if row.is_dir => self.folders += 1,
+            Stat::Done => self.bytes += row.size,
+            Stat::Pending => self.pending += 1,
+            // A broken link or a vanished file has no size to wait for.
+            Stat::Failed => {}
+        }
+    }
+}
 
 /// A folder as a tab showed it.
 #[derive(Clone, Debug)]
@@ -56,6 +82,7 @@ pub struct Tab {
     cursor: Option<usize>,
     /// How many of `rows` are selected.
     count: usize,
+    tally: Tally,
     /// Goes up whenever the selected rows or what is known of them may have.
     revision: u64,
     ticket: Arc<Ticket>,
@@ -119,7 +146,24 @@ impl Tab {
         self.revision
     }
 
+    /// How many of the rows are selected.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn tally(&self) -> Tally {
+        self.tally
+    }
+
+    /// The rows and the names selected among them, as they are now, to be
+    /// looked through on another thread. `None` until there are rows.
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        let rows = self.rows.as_ref()?.as_ref().ok()?;
+        Some((rows.shown.clone(), self.place.selection.names().clone()))
+    }
+
     /// The selected rows, in the order shown.
+    #[cfg(test)]
     pub fn picked(&self) -> impl Iterator<Item = &Row> {
         let selection = &self.place.selection;
         self.list()
@@ -154,6 +198,7 @@ impl Tab {
     fn reselect(&mut self) {
         let selection = &self.place.selection;
         let (mut cursor, mut only, mut count) = (None, None, 0);
+        let mut tally = Tally::default();
         if selection.cursor().is_some() || selection.len() > 0 {
             for (ix, row) in self.list().iter().enumerate() {
                 let name = row.file_name();
@@ -163,6 +208,7 @@ impl Tab {
                 if selection.contains(name) {
                     only = Some(ix);
                     count += 1;
+                    tally.add(row);
                 }
             }
         }
@@ -174,12 +220,13 @@ impl Tab {
             1 => only,
             _ => None,
         };
-        (self.cursor, self.count) = (cursor, count);
+        (self.cursor, self.count, self.tally) = (cursor, count, tally);
         self.revision += 1;
     }
 
     fn unselect(&mut self) {
         (self.selected, self.cursor, self.count) = (None, None, 0);
+        self.tally = Tally::default();
         self.revision += 1;
     }
 
@@ -483,6 +530,7 @@ impl Tabs {
             selected: None,
             cursor: None,
             count: 0,
+            tally: Tally::default(),
             revision: 0,
             ticket: Arc::default(),
             hold: false,
@@ -547,9 +595,12 @@ impl Tabs {
             return;
         };
         let name = row.file_name().to_os_string();
-        tab.place.selection.only(name);
         // Known without looking through the rows.
+        let mut tally = Tally::default();
+        tally.add(row);
+        tab.place.selection.only(name);
         (tab.selected, tab.cursor, tab.count) = (Some(ix), Some(ix), 1);
+        tab.tally = tally;
         tab.revision += 1;
     }
 
@@ -585,13 +636,6 @@ impl Tabs {
         let tab = self.active_mut();
         tab.place.selection.none();
         tab.reselect();
-    }
-
-    /// Selects the first row whose name starts with `prefix`, and returns it.
-    pub fn jump(&mut self, prefix: &str) -> Option<usize> {
-        let ix = selection::starting_with(self.active().list(), prefix)?;
-        self.select(ix);
-        Some(ix)
     }
 
     /// Selects `name` in `folder`, opening that folder first if it is not the
@@ -689,6 +733,11 @@ impl Tabs {
         self.insert(self.tabs.len(), Place::new(path, None));
     }
 
+    /// Opens `folder`, with `name` selected, in a new last tab.
+    pub fn open_in_background_at(&mut self, folder: PathBuf, name: OsString) {
+        self.insert(self.tabs.len(), Place::new(folder, Some(name)));
+    }
+
     /// Opens the current folder again, in a new tab next to this one.
     pub fn duplicate(&mut self) {
         let place = self.active().place.clone();
@@ -765,6 +814,7 @@ impl Strip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::listing::Meta;
     use std::fs;
 
     /// Room beside the window buttons and the drag gap at 1440 and 700 px.
@@ -1244,6 +1294,93 @@ mod tests {
         assert_eq!(tabs.active().selected_name(), Some("d".as_ref()));
     }
 
+    fn sized(name: &str, is_dir: bool, size: u64) -> Row {
+        let mut row = row(name, is_dir);
+        row.set_meta(Some(Meta {
+            size,
+            modified: None,
+            is_dir,
+        }));
+        row
+    }
+
+    /// The running total, which must be what adding up every picked row gives.
+    fn total(tabs: &Tabs) -> Tally {
+        let mut full = Tally::default();
+        for row in tabs.active().picked() {
+            match (row.is_dir, row.stat) {
+                (true, _) => full.folders += 1,
+                (false, Stat::Done) => full.bytes += row.size,
+                (false, Stat::Pending) => full.pending += 1,
+                (false, Stat::Failed) => {}
+            }
+        }
+        assert_eq!(tabs.active().tally(), full);
+        assert_eq!(tabs.active().count(), tabs.active().picked().count());
+        full
+    }
+
+    #[test]
+    fn the_running_total_matches_a_full_sum() {
+        let mut tabs = Tabs::new("/a".into());
+        let visit = tabs.active().visit();
+        let mut broken = row("broken", false);
+        broken.set_meta(None);
+        let mut rows = vec![
+            sized("dir", true, 4096),
+            sized("a", false, 1),
+            sized("b", false, 20),
+            sized("c", false, 300),
+            row("later", false),
+            broken,
+        ];
+        (0..).zip(&mut rows).for_each(|(id, row)| row.id = id);
+        let update = Update {
+            rows,
+            listed: true,
+            ..Update::default()
+        };
+        tabs.apply(visit, Ok(update));
+        let at = |tabs: &Tabs, name: &str| listed(tabs).iter().position(|&n| n == name).unwrap();
+        let sum = |bytes, pending, folders| Tally {
+            bytes,
+            pending,
+            folders,
+        };
+
+        assert_eq!(total(&tabs), sum(0, 0, 0));
+        tabs.select(at(&tabs, "b"));
+        assert_eq!(total(&tabs), sum(20, 0, 0));
+        tabs.toggle(at(&tabs, "dir"));
+        assert_eq!(total(&tabs), sum(20, 0, 1));
+        tabs.toggle(at(&tabs, "b"));
+        assert_eq!(total(&tabs), sum(0, 0, 1));
+        tabs.select(at(&tabs, "a"));
+        tabs.extend_to(at(&tabs, "c"));
+        assert_eq!(total(&tabs), sum(321, 0, 0));
+        tabs.select_all();
+        assert_eq!(total(&tabs), sum(321, 1, 1));
+        // A size that arrives later.
+        let meta = Meta {
+            size: 4000,
+            modified: None,
+            is_dir: false,
+        };
+        let update = Update {
+            stats: vec![(4, Some(meta))],
+            ..Update::default()
+        };
+        tabs.apply(visit, Ok(update));
+        assert_eq!(total(&tabs), sum(4321, 0, 1));
+        tabs.apply_change(visit, change(&["b", "dir"], &[]));
+        assert_eq!(total(&tabs), sum(4301, 0, 0));
+        tabs.select_none();
+        assert_eq!(total(&tabs), sum(0, 0, 0));
+        tabs.select_all();
+        tabs.navigate("/b".into());
+        assert_eq!(total(&tabs), sum(0, 0, 0));
+    }
+
     #[test]
     fn keys_move_and_stretch_the_selection() {
         let (mut tabs, _) = five(2);
@@ -1262,8 +1399,6 @@ mod tests {
         assert_eq!(tabs.active().selected(), None);
         // The cursor is still on the last row.
         assert_eq!(tabs.step(-1), Some(3));
-        assert_eq!(tabs.jump("b"), Some(1));
-        assert_eq!(picked(&tabs), ["b"]);
     }
 
     #[test]

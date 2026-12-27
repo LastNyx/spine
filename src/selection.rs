@@ -1,19 +1,17 @@
-//! Which files are selected, and jumping to a name by typing it. Files are
-//! known by their names, so the selection stays through streaming, sorting and
-//! changes on disk. No GPUI types.
+//! Which files are selected. Files are known by their names, so the selection
+//! stays through streaming, sorting and changes on disk. No GPUI types.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use crate::listing::Row;
 
-/// A pause this long starts the typed prefix again.
-const TYPING: Duration = Duration::from_secs(1);
-
 #[derive(Clone, Debug, Default)]
 pub struct Selection {
-    picked: HashSet<OsString>,
+    /// Shared with whoever looks through the selection on another thread; it
+    /// is never changed under them, so a new set tells of a new selection.
+    picked: Arc<HashSet<OsString>>,
     /// Where the keyboard is; it need not be picked.
     cursor: Option<OsString>,
     /// Where a range starts.
@@ -23,15 +21,15 @@ pub struct Selection {
 impl Selection {
     /// Selects `name` and nothing else.
     pub fn only(&mut self, name: OsString) {
-        self.picked.clear();
-        self.picked.insert(name.clone());
+        self.picked = Arc::new(HashSet::from([name.clone()]));
         self.cursor = Some(name.clone());
         self.anchor = Some(name);
     }
 
     pub fn toggle(&mut self, name: OsString) {
-        if !self.picked.remove(&name) {
-            self.picked.insert(name.clone());
+        let picked = Arc::make_mut(&mut self.picked);
+        if !picked.remove(&name) {
+            picked.insert(name.clone());
         }
         self.cursor = Some(name.clone());
         self.anchor = Some(name);
@@ -48,23 +46,24 @@ impl Selection {
         self.anchor = Some(rows[start].file_name().to_os_string());
         self.cursor = Some(end.file_name().to_os_string());
         let range = &rows[start.min(to)..=start.max(to)];
-        self.picked = range
-            .iter()
-            .map(|row| row.file_name().to_os_string())
-            .collect();
+        let range = range.iter().map(|row| row.file_name().to_os_string());
+        self.picked = Arc::new(range.collect());
     }
 
     pub fn all(&mut self, rows: &[Row]) {
-        self.picked = rows
-            .iter()
-            .map(|row| row.file_name().to_os_string())
-            .collect();
+        let all = rows.iter().map(|row| row.file_name().to_os_string());
+        self.picked = Arc::new(all.collect());
     }
 
     /// Selects nothing; the cursor stays.
     pub fn none(&mut self) {
-        self.picked.clear();
+        self.picked = Arc::default();
         self.anchor = None;
+    }
+
+    /// The selected names.
+    pub fn names(&self) -> &Arc<HashSet<OsString>> {
+        &self.picked
     }
 
     pub fn contains(&self, name: &OsStr) -> bool {
@@ -94,7 +93,8 @@ impl Selection {
     pub fn vanish(&mut self, gone: &[OsString], neighbour: Option<OsString>) {
         let mut lost = false;
         for name in gone {
-            let picked = self.picked.remove(name);
+            // Only a set that holds it is made new.
+            let picked = self.picked.contains(name) && Arc::make_mut(&mut self.picked).remove(name);
             if self.anchor.as_ref() == Some(name) {
                 self.anchor = None;
             }
@@ -110,36 +110,6 @@ impl Selection {
             self.only(name);
         }
     }
-}
-
-/// The letters typed so far.
-#[derive(Default)]
-pub struct Typed {
-    text: String,
-    last: Option<Instant>,
-}
-
-impl Typed {
-    /// Adds `key`, pressed at `now`, and returns what to look for.
-    pub fn push(&mut self, key: &str, now: Instant) -> &str {
-        if self
-            .last
-            .is_none_or(|last| now.saturating_duration_since(last) > TYPING)
-        {
-            self.text.clear();
-        }
-        self.last = Some(now);
-        self.text.push_str(&key.to_lowercase());
-        &self.text
-    }
-}
-
-/// The first row whose name starts with the lower-case `prefix`, in any case.
-pub fn starting_with(rows: &[Row], prefix: &str) -> Option<usize> {
-    rows.iter().position(|row| {
-        let mut name = row.name.chars().flat_map(char::to_lowercase);
-        prefix.chars().all(|c| name.next() == Some(c))
-    })
 }
 
 #[cfg(test)]
@@ -224,24 +194,5 @@ mod tests {
         assert_eq!(picked(&selection, &rows), ["c"]);
         selection.vanish(&["c".into()], None);
         assert_eq!((selection.len(), selection.cursor()), (0, None));
-    }
-
-    #[test]
-    fn typing_grows_a_prefix_until_a_second_has_passed() {
-        let start = Instant::now();
-        let mut typed = Typed::default();
-        assert_eq!(typed.push("B", start), "b");
-        assert_eq!(typed.push("e", start + Duration::from_millis(900)), "be");
-        assert_eq!(typed.push("n", start + Duration::from_millis(1800)), "ben");
-        assert_eq!(typed.push("x", start + Duration::from_millis(2900)), "x");
-    }
-
-    #[test]
-    fn typing_finds_the_first_name_that_starts_with_it() {
-        let rows = rows(&["abc", "Berta", "bern", "Éclair"]);
-        assert_eq!(starting_with(&rows, "be"), Some(1));
-        assert_eq!(starting_with(&rows, "bern"), Some(2));
-        assert_eq!(starting_with(&rows, "é"), Some(3));
-        assert_eq!(starting_with(&rows, "c"), None);
     }
 }

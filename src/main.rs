@@ -1,6 +1,7 @@
 mod bench;
 mod dnd;
 mod frame;
+mod index;
 mod listing;
 mod mosaic;
 mod open;
@@ -8,6 +9,7 @@ mod places;
 mod preview;
 mod preview_cache;
 mod reader;
+mod search;
 mod selection;
 mod stage;
 mod tabs;
@@ -17,14 +19,83 @@ mod watch;
 
 use std::borrow::Cow;
 use std::ffi::OsString;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use gpui::{App, Bounds, prelude::*, px, size};
 use gpui_platform::application;
 
+use crate::index::query::Searcher;
 use crate::ui::Shell;
 
-const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage [--cold] (with --sample)]\n       spine --bench-open PATH";
+const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage [--cold] (with --sample)]\n       spine --bench-open PATH\n       spine --bench-select PATH\n       spine --bench-search \"words\"\n       spine --index-build ROOT\n       spine --index-query ROOT \"words\"";
+
+/// Runs of the query that `--index-query` takes the median of.
+const QUERY_RUNS: usize = 20;
+
+/// A measurement of the name index, which opens no window.
+#[derive(Debug, PartialEq)]
+struct IndexCommand {
+    root: PathBuf,
+    /// `None` only builds.
+    query: Option<String>,
+}
+
+/// `None` if the command line is not one of the index's.
+fn parse_index(args: &[OsString]) -> Option<Result<IndexCommand, &'static str>> {
+    let flag = args.first()?.to_str()?;
+    let command = |root: &OsString, query: Option<&OsString>| {
+        Ok(IndexCommand {
+            root: root.into(),
+            query: query.map(|text| text.to_string_lossy().into_owned()),
+        })
+    };
+    Some(match (flag, &args[1..]) {
+        ("--index-build", [root]) => command(root, None),
+        ("--index-query", [root, text]) => command(root, Some(text)),
+        ("--index-build" | "--index-query", _) => Err(USAGE),
+        _ => return None,
+    })
+}
+
+fn measure_index(command: IndexCommand, out: &mut impl Write) -> std::io::Result<()> {
+    let start = Instant::now();
+    let index = index::walk::build(&command.root)?;
+    let Some(text) = command.query else {
+        return writeln!(
+            out,
+            "index entries={} folders={} skipped={} bytes={} seconds={:.2}",
+            index.len(),
+            index.folders(),
+            index.skipped(),
+            index.bytes(),
+            start.elapsed().as_secs_f64()
+        );
+    };
+    let mut times = Vec::with_capacity(QUERY_RUNS);
+    let mut answer = None;
+    for _ in 0..QUERY_RUNS {
+        // A new searcher, so that no run starts from the one before.
+        let searcher = Searcher::default();
+        let start = Instant::now();
+        answer = searcher.run(&index, &text, searcher.start());
+        times.push(start.elapsed().as_secs_f64() * 1000.);
+    }
+    let answer = answer.expect("nothing cancels these queries");
+    times.sort_by(f64::total_cmp);
+    let median = (times[(QUERY_RUNS - 1) / 2] + times[QUERY_RUNS / 2]) / 2.;
+    for &id in answer.hits.iter().take(10) {
+        out.write_all(index.path(id).as_os_str().as_bytes())?;
+        writeln!(out)?;
+    }
+    write!(out, "query_ms={median:.2} matches={}", answer.total)?;
+    if let Some(guess) = answer.guess {
+        write!(out, " guess={guess}")?;
+    }
+    writeln!(out)
+}
 
 #[derive(Debug, PartialEq)]
 pub struct Args {
@@ -36,6 +107,9 @@ pub struct Args {
     /// `--bench-stage` with an empty preview store, then a filled one.
     pub cold: bool,
     pub bench_open: bool,
+    pub bench_select: bool,
+    /// The words `--bench-search` types.
+    pub bench_search: Option<String>,
 }
 
 fn parse_args(
@@ -45,7 +119,8 @@ fn parse_args(
     let mut args = args.into_iter();
     let (mut path, mut rows, mut bench_scroll) = (None, None, false);
     let (mut sample, mut bench_stage, mut cold) = (false, false, false);
-    let mut bench_open = None;
+    let (mut bench_open, mut bench_select) = (None, None);
+    let mut bench_search = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--rows") => {
@@ -57,6 +132,11 @@ fn parse_args(
             Some("--bench-stage") => bench_stage = true,
             Some("--cold") => cold = true,
             Some("--bench-open") => bench_open = Some(args.next().ok_or(USAGE)?),
+            Some("--bench-select") => bench_select = Some(args.next().ok_or(USAGE)?),
+            Some("--bench-search") => {
+                let words = args.next().and_then(|words| words.into_string().ok());
+                bench_search = Some(words.ok_or(USAGE)?);
+            }
             Some(flag) if flag.starts_with("--") => return Err(USAGE.into()),
             _ if path.is_none() => path = Some(PathBuf::from(arg)),
             _ => return Err(USAGE.into()),
@@ -69,12 +149,27 @@ fn parse_args(
     {
         return Err(USAGE.into());
     }
-    // Measures one real folder and nothing else.
-    let opens = bench_open.is_some();
-    if opens && (path.is_some() || rows.is_some() || sample || bench_scroll || bench_stage) {
+    // Each measures one real folder and nothing else.
+    let (opens, selects) = (bench_open.is_some(), bench_select.is_some());
+    if (opens && selects)
+        || ((opens || selects)
+            && (path.is_some() || rows.is_some() || sample || bench_scroll || bench_stage))
+    {
         return Err(USAGE.into());
     }
-    path = path.or_else(|| bench_open.map(PathBuf::from));
+    // It searches the real index from the home folder.
+    if bench_search.is_some()
+        && (path.is_some()
+            || rows.is_some()
+            || sample
+            || bench_scroll
+            || bench_stage
+            || opens
+            || selects)
+    {
+        return Err(USAGE.into());
+    }
+    path = path.or_else(|| bench_open.or(bench_select).map(PathBuf::from));
     Ok(Args {
         path: path
             .or_else(|| home.map(PathBuf::from))
@@ -85,10 +180,24 @@ fn parse_args(
         bench_stage,
         cold,
         bench_open: opens,
+        bench_select: selects,
+        bench_search,
     })
 }
 
 fn main() {
+    let line: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(command) = parse_index(&line) {
+        let command = command.unwrap_or_else(|usage| {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        });
+        if let Err(error) = measure_index(command, &mut std::io::stdout().lock()) {
+            eprintln!("index: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut args = match parse_args(std::env::args_os().skip(1), std::env::var_os("HOME")) {
         Ok(args) => args,
         Err(usage) => {
@@ -116,7 +225,12 @@ fn main() {
             .expect("bundled fonts load");
         let bounds = Bounds::centered(None, size(px(1440.), px(880.)), cx);
         let mut options = frame::window_options(bounds);
-        if args.bench_scroll || args.bench_stage || args.bench_open {
+        if args.bench_scroll
+            || args.bench_stage
+            || args.bench_open
+            || args.bench_select
+            || args.bench_search.is_some()
+        {
             // GPUI draws an unfocused window at 30 fps, which would be measured.
             options.inactive_frame_interval = None;
         }
@@ -141,6 +255,29 @@ mod tests {
     }
 
     #[test]
+    fn index_command_line() {
+        let line = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            parse_index(&args)
+        };
+        let command = |query: Option<&str>| {
+            Some(Ok(IndexCommand {
+                root: "/srv".into(),
+                query: query.map(String::from),
+            }))
+        };
+        assert_eq!(line(&["--index-build", "/srv"]), command(None));
+        assert_eq!(
+            line(&["--index-query", "/srv", "a b"]),
+            command(Some("a b"))
+        );
+        assert_eq!(line(&["--index-build"]), Some(Err(USAGE)));
+        assert_eq!(line(&["--index-query", "/srv"]), Some(Err(USAGE)));
+        assert_eq!(line(&["/srv"]), None);
+        assert_eq!(line(&[]), None);
+    }
+
+    #[test]
     fn command_line() {
         let args = |path: &str, rows, bench_scroll| {
             Ok(Args {
@@ -151,8 +288,29 @@ mod tests {
                 bench_stage: false,
                 cold: false,
                 bench_open: false,
+                bench_select: false,
+                bench_search: None,
             })
         };
+        let search = parse(&["--bench-search", "main rs"]).unwrap();
+        assert_eq!(search.bench_search.as_deref(), Some("main rs"));
+        for bad in [
+            &["--bench-search"][..],
+            &["--bench-search", "a", "/srv"],
+            &["--bench-search", "a", "--sample"],
+            &["--bench-search", "a", "--bench-open", "/srv"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let select = parse(&["--bench-select", "/srv"]).unwrap();
+        assert!(select.bench_select && select.path.as_os_str() == "/srv");
+        for bad in [
+            &["--bench-select"][..],
+            &["--bench-select", "/srv", "/tmp"],
+            &["--bench-select", "/srv", "--bench-open", "/srv"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
         let sample = parse(&["--sample", "--bench-stage"]).unwrap();
         assert!(sample.sample && sample.bench_stage && !sample.cold);
         let cold = parse(&["--sample", "--bench-stage", "--cold"]).unwrap();

@@ -72,6 +72,17 @@ impl Target {
     }
 }
 
+/// Most times a small picture is enlarged.
+const ZOOM: u32 = 4;
+
+/// The whole number of times a picture is enlarged to be shown on a stage, both
+/// in pixels; `None` for one that does not fit, which covers the stage.
+pub fn zoom(picture: (u32, u32), stage: (u32, u32)) -> Option<u32> {
+    let times = |stage: u32, picture: u32| stage.checked_div(picture).unwrap_or(0);
+    let most = times(stage.0, picture.0).min(times(stage.1, picture.1));
+    (most > 0).then(|| most.min(ZOOM))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Quality {
     Small,
@@ -732,6 +743,19 @@ mod tests {
         assert!(matches!(stage.view(), View::Text(_)));
         stage.finish_text(&file("c"), None);
         assert!(matches!(stage.view(), View::Number(7)));
+    }
+
+    #[test]
+    fn small_pictures_are_zoomed_by_whole_numbers() {
+        let square = |side| zoom((side, side), (900, 800));
+        assert_eq!(square(16), Some(4));
+        assert_eq!(square(48), Some(4));
+        assert_eq!(square(300), Some(2));
+        assert_eq!(square(2000), None);
+        // As large as the stage is still shown as it is; wider is not small.
+        assert_eq!(square(800), Some(1));
+        assert_eq!(zoom((901, 10), (900, 800)), None);
+        assert_eq!(zoom((10, 400), (900, 800)), Some(2));
     }
 
     #[test]

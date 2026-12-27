@@ -4685,6 +4685,7 @@ dependencies = [
  "kamadak-exif",
  "md-5",
  "notify",
+ "rayon",
  "rustix",
  "skrifa 0.40.0",
 ]
