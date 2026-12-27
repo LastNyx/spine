@@ -1,0 +1,527 @@
+//! The folder tabs: what each shows and its back and forward history. No GPUI types.
+//!
+//! Nothing here reads the disk. Every time a tab arrives somewhere it gets a new
+//! visit number and asks for a read (`take_reads`); only the answer carrying the
+//! tab's current number is kept (`finish_read`).
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use crate::listing::{self, Row};
+
+pub type Rows = Result<Rc<Vec<Row>>, String>;
+
+/// A folder as a tab showed it.
+#[derive(Clone, Debug)]
+struct Place {
+    path: PathBuf,
+    selected: Option<OsString>,
+    /// `None` until the list has been looked at: show the selection.
+    scroll: Option<f32>,
+}
+
+impl Place {
+    fn new(path: PathBuf, selected: Option<OsString>) -> Self {
+        Place {
+            path,
+            selected,
+            scroll: None,
+        }
+    }
+}
+
+pub struct Tab {
+    place: Place,
+    back: Vec<Place>,
+    forward: Vec<Place>,
+    visit: u64,
+    /// `None` until the read is done.
+    rows: Option<Rows>,
+    /// Where the selected name is in `rows`.
+    selected: Option<usize>,
+}
+
+impl Tab {
+    pub fn path(&self) -> &Path {
+        &self.place.path
+    }
+
+    pub fn visit(&self) -> u64 {
+        self.visit
+    }
+
+    pub fn rows(&self) -> Option<&Rows> {
+        self.rows.as_ref()
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    pub fn scroll(&self) -> Option<f32> {
+        self.place.scroll
+    }
+
+    fn list(&self) -> &[Row] {
+        match &self.rows {
+            Some(Ok(rows)) => rows,
+            _ => &[],
+        }
+    }
+
+    /// The path of row `ix`, if it is a folder.
+    fn folder(&self, ix: usize) -> Option<PathBuf> {
+        let row = self.list().get(ix).filter(|row| row.is_dir)?;
+        Some(self.place.path.join(row.file_name()))
+    }
+}
+
+/// At least one tab, one of them active.
+pub struct Tabs {
+    tabs: Vec<Tab>,
+    active: usize,
+    visits: u64,
+    reads: Vec<(u64, PathBuf)>,
+}
+
+impl Tabs {
+    pub fn new(path: PathBuf) -> Self {
+        let mut tabs = Tabs {
+            tabs: Vec::new(),
+            active: 0,
+            visits: 0,
+            reads: Vec::new(),
+        };
+        tabs.insert(0, Place::new(path, None));
+        tabs
+    }
+
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+
+    pub fn active(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    fn active_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    /// The reads asked for since the last call, each with its visit number.
+    pub fn take_reads(&mut self) -> Vec<(u64, PathBuf)> {
+        std::mem::take(&mut self.reads)
+    }
+
+    /// Puts the answer to a read in the tab that still waits for it. Returns
+    /// false, dropping it, if that tab has moved on or closed.
+    pub fn finish_read(&mut self, visit: u64, rows: Result<Vec<Row>, String>) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.visit == visit) else {
+            return false;
+        };
+        let rows = rows.map(Rc::new);
+        tab.selected = match (&rows, &tab.place.selected) {
+            (Ok(rows), Some(name)) => rows.iter().position(|row| row.file_name() == name),
+            _ => None,
+        };
+        tab.rows = Some(rows);
+        true
+    }
+
+    fn arrive(&mut self, ix: usize) {
+        self.visits += 1;
+        let tab = &mut self.tabs[ix];
+        tab.visit = self.visits;
+        tab.rows = None;
+        tab.selected = None;
+        self.reads.push((tab.visit, tab.place.path.clone()));
+    }
+
+    fn insert(&mut self, at: usize, place: Place) {
+        let tab = Tab {
+            place,
+            back: Vec::new(),
+            forward: Vec::new(),
+            visit: 0,
+            rows: None,
+            selected: None,
+        };
+        self.tabs.insert(at, tab);
+        self.arrive(at);
+    }
+
+    fn go(&mut self, place: Place) {
+        let tab = self.active_mut();
+        tab.back.push(std::mem::replace(&mut tab.place, place));
+        tab.forward.clear();
+        self.arrive(self.active);
+    }
+
+    /// Shows `path` in the active tab.
+    pub fn navigate(&mut self, path: PathBuf) {
+        self.go(Place::new(path, None));
+    }
+
+    /// Shows a parent folder, with the folder on the way here selected.
+    pub fn go_up_to(&mut self, ancestor: &Path) {
+        let from = self.active().path().strip_prefix(ancestor).ok();
+        let Some(child) = from.and_then(|rest| rest.components().next()) else {
+            return;
+        };
+        let child = child.as_os_str().to_os_string();
+        self.go(Place::new(ancestor.to_path_buf(), Some(child)));
+    }
+
+    pub fn up(&mut self) {
+        if let Some(parent) = self.active().path().parent().map(Path::to_path_buf) {
+            self.go_up_to(&parent);
+        }
+    }
+
+    /// Returns false if there is nowhere to go back to.
+    pub fn back(&mut self) -> bool {
+        let tab = self.active_mut();
+        let Some(place) = tab.back.pop() else {
+            return false;
+        };
+        tab.forward.push(std::mem::replace(&mut tab.place, place));
+        self.arrive(self.active);
+        true
+    }
+
+    pub fn forward(&mut self) -> bool {
+        let tab = self.active_mut();
+        let Some(place) = tab.forward.pop() else {
+            return false;
+        };
+        tab.back.push(std::mem::replace(&mut tab.place, place));
+        self.arrive(self.active);
+        true
+    }
+
+    pub fn select(&mut self, ix: usize) {
+        let tab = self.active_mut();
+        if let Some(row) = tab.list().get(ix) {
+            tab.place.selected = Some(row.file_name().to_os_string());
+            tab.selected = Some(ix);
+        }
+    }
+
+    /// Moves the selection `delta` rows and returns where it is now.
+    pub fn step(&mut self, delta: isize) -> Option<usize> {
+        let tab = self.active();
+        let ix = listing::step(tab.selected, delta, tab.list().len())?;
+        self.select(ix);
+        Some(ix)
+    }
+
+    /// Records how far down the active tab's list is.
+    pub fn set_scroll(&mut self, offset: f32) {
+        self.active_mut().place.scroll = Some(offset);
+    }
+
+    /// Enters the selected row, if it is a folder.
+    pub fn open_selected(&mut self) {
+        let tab = self.active();
+        if let Some(path) = tab.selected.and_then(|ix| tab.folder(ix)) {
+            self.navigate(path);
+        }
+    }
+
+    /// Opens the folder at row `ix` in a new last tab, staying on this one.
+    pub fn open_in_background(&mut self, ix: usize) {
+        if let Some(path) = self.active().folder(ix) {
+            self.insert(self.tabs.len(), Place::new(path, None));
+        }
+    }
+
+    /// Opens the current folder again, in a new tab next to this one.
+    pub fn duplicate(&mut self) {
+        let place = self.active().place.clone();
+        self.active += 1;
+        self.insert(self.active, place);
+    }
+
+    pub fn switch(&mut self, ix: usize) {
+        if ix < self.tabs.len() {
+            self.active = ix;
+        }
+    }
+
+    /// Switches `delta` tabs along, wrapping at the ends.
+    pub fn cycle(&mut self, delta: isize) {
+        let count = self.tabs.len() as isize;
+        self.active = (self.active as isize + delta).rem_euclid(count) as usize;
+    }
+
+    /// Closes tab `ix`. Returns true for the last tab, which stays: the window
+    /// is to be closed instead.
+    pub fn close(&mut self, ix: usize) -> bool {
+        if self.tabs.len() == 1 {
+            return true;
+        }
+        if ix < self.tabs.len() {
+            self.tabs.remove(ix);
+            // The right neighbour takes a closed active tab's index.
+            if ix < self.active || self.active == self.tabs.len() {
+                self.active -= 1;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn row(name: &str, is_dir: bool) -> Row {
+        Row {
+            name: name.into(),
+            raw: None,
+            size: 0,
+            is_dir,
+        }
+    }
+
+    /// Answers every outstanding read with the same rows. Superseded ones are
+    /// dropped, but the latest must be wanted.
+    fn load(tabs: &mut Tabs, names: &[&str]) {
+        let mut kept = false;
+        for (visit, _) in tabs.take_reads() {
+            let rows = names.iter().map(|name| row(name, true)).collect();
+            kept = tabs.finish_read(visit, Ok(rows));
+        }
+        assert!(kept);
+    }
+
+    fn path(tabs: &Tabs) -> &Path {
+        tabs.active().path()
+    }
+
+    #[test]
+    fn back_returns_to_the_previous_place_not_the_parent() {
+        let mut tabs = Tabs::new("/a/b".into());
+        assert!(!tabs.back());
+        tabs.navigate("/x/y".into());
+        assert!(tabs.back());
+        assert_eq!(path(&tabs), Path::new("/a/b"));
+        assert!(tabs.forward());
+        assert_eq!(path(&tabs), Path::new("/x/y"));
+        assert!(!tabs.forward());
+    }
+
+    #[test]
+    fn a_new_navigation_clears_forward() {
+        let mut tabs = Tabs::new("/a".into());
+        tabs.navigate("/b".into());
+        tabs.back();
+        tabs.navigate("/c".into());
+        assert!(!tabs.forward());
+        assert!(tabs.back());
+        assert_eq!(path(&tabs), Path::new("/a"));
+    }
+
+    #[test]
+    fn two_tabs_keep_separate_histories() {
+        let mut tabs = Tabs::new("/a".into());
+        tabs.navigate("/a/one".into());
+        tabs.duplicate();
+        assert_eq!(tabs.active_index(), 1);
+        assert_eq!(path(&tabs), Path::new("/a/one"));
+        assert!(!tabs.back(), "a duplicate starts with no history");
+        tabs.navigate("/two".into());
+        tabs.switch(0);
+        assert!(tabs.back());
+        assert_eq!(path(&tabs), Path::new("/a"));
+        tabs.switch(1);
+        assert_eq!(path(&tabs), Path::new("/two"));
+        assert!(tabs.back());
+        assert_eq!(path(&tabs), Path::new("/a/one"));
+    }
+
+    #[test]
+    fn back_restores_selection_and_scroll_offset() {
+        let mut tabs = Tabs::new("/a".into());
+        load(&mut tabs, &["one", "two", "three"]);
+        tabs.select(2);
+        tabs.set_scroll(96.0);
+        tabs.navigate("/x".into());
+        assert_eq!(tabs.active().selected(), None);
+        assert_eq!(tabs.active().scroll(), None);
+        load(&mut tabs, &["other"]);
+        tabs.select(0);
+        tabs.set_scroll(5.0);
+        tabs.back();
+        assert_eq!(tabs.active().scroll(), Some(96.0));
+        // Found by name, wherever it now sorts.
+        load(&mut tabs, &["three", "one"]);
+        assert_eq!(tabs.active().selected(), Some(0));
+        tabs.forward();
+        load(&mut tabs, &["other"]);
+        assert_eq!(tabs.active().selected(), Some(0));
+        assert_eq!(tabs.active().scroll(), Some(5.0));
+    }
+
+    #[test]
+    fn going_up_selects_the_folder_it_came_from_and_is_undone_by_back() {
+        let mut tabs = Tabs::new("/a/b/c".into());
+        tabs.go_up_to(Path::new("/a"));
+        load(&mut tabs, &["aa", "b"]);
+        assert_eq!(path(&tabs), Path::new("/a"));
+        assert_eq!(tabs.active().selected(), Some(1));
+        tabs.back();
+        assert_eq!(path(&tabs), Path::new("/a/b/c"));
+        tabs.up();
+        assert_eq!(path(&tabs), Path::new("/a/b"));
+        load(&mut tabs, &["c"]);
+        assert_eq!(tabs.active().selected(), Some(0));
+    }
+
+    #[test]
+    fn a_root_has_no_parent() {
+        let mut tabs = Tabs::new("/".into());
+        tabs.up();
+        assert_eq!(path(&tabs), Path::new("/"));
+        assert!(!tabs.back());
+    }
+
+    #[test]
+    fn enter_opens_a_selected_folder_only() {
+        let mut tabs = Tabs::new("/a".into());
+        let (visit, _) = tabs.take_reads().remove(0);
+        tabs.finish_read(visit, Ok(vec![row("dir", true), row("file", false)]));
+        tabs.open_selected();
+        tabs.select(1);
+        tabs.open_selected();
+        assert_eq!(path(&tabs), Path::new("/a"));
+        tabs.open_in_background(1);
+        assert_eq!(tabs.len(), 1);
+        tabs.select(0);
+        tabs.open_selected();
+        assert_eq!(path(&tabs), Path::new("/a/dir"));
+    }
+
+    #[test]
+    fn a_folder_opens_in_a_background_tab() {
+        let mut tabs = Tabs::new("/a".into());
+        load(&mut tabs, &["dir"]);
+        tabs.open_in_background(0);
+        assert_eq!((tabs.len(), tabs.active_index()), (2, 0));
+        assert_eq!(tabs.tabs()[1].path(), Path::new("/a/dir"));
+        load(&mut tabs, &["inside"]);
+        assert!(tabs.tabs()[1].rows().is_some());
+    }
+
+    #[test]
+    fn selection_steps_through_the_rows() {
+        let mut tabs = Tabs::new("/a".into());
+        load(&mut tabs, &["one", "two"]);
+        assert_eq!(tabs.step(1), Some(0));
+        assert_eq!(tabs.step(1), Some(1));
+        assert_eq!(tabs.step(1), Some(1));
+    }
+
+    #[test]
+    fn closing_the_active_tab_activates_its_neighbour() {
+        let mut tabs = Tabs::new("/1".into());
+        for path in ["/2", "/3"] {
+            tabs.duplicate();
+            tabs.navigate(path.into());
+        }
+        tabs.switch(1);
+        assert!(!tabs.close(1));
+        assert_eq!(path(&tabs), Path::new("/3"));
+        assert!(!tabs.close(1));
+        assert_eq!(path(&tabs), Path::new("/1"));
+    }
+
+    #[test]
+    fn closing_another_tab_keeps_the_active_one() {
+        let mut tabs = Tabs::new("/1".into());
+        tabs.duplicate();
+        tabs.navigate("/2".into());
+        assert!(!tabs.close(0));
+        assert_eq!((tabs.len(), path(&tabs)), (1, Path::new("/2")));
+    }
+
+    #[test]
+    fn closing_the_last_tab_closes_the_window() {
+        let mut tabs = Tabs::new("/1".into());
+        assert!(tabs.close(0));
+    }
+
+    #[test]
+    fn tabs_cycle_both_ways() {
+        let mut tabs = Tabs::new("/1".into());
+        tabs.duplicate();
+        tabs.duplicate();
+        tabs.cycle(1);
+        assert_eq!(tabs.active_index(), 0);
+        tabs.cycle(-1);
+        assert_eq!(tabs.active_index(), 2);
+    }
+
+    #[test]
+    fn a_late_read_is_dropped() {
+        let mut tabs = Tabs::new("/slow".into());
+        let (slow, _) = tabs.take_reads().remove(0);
+        tabs.navigate("/fast".into());
+        load(&mut tabs, &["fast"]);
+        assert!(!tabs.finish_read(slow, Ok(vec![row("slow", true)])));
+        assert_eq!(
+            tabs.active().rows().unwrap().as_ref().unwrap()[0].name,
+            "fast"
+        );
+
+        // Coming back to the same folder is a new visit: the old read stays dead.
+        tabs.back();
+        assert!(!tabs.finish_read(slow, Ok(Vec::new())));
+        assert!(tabs.active().rows().is_none());
+    }
+
+    #[test]
+    fn a_read_lands_in_the_tab_that_asked() {
+        let mut tabs = Tabs::new("/1".into());
+        let (first, _) = tabs.take_reads().remove(0);
+        tabs.duplicate();
+        tabs.navigate("/2".into());
+        assert!(tabs.finish_read(first, Ok(vec![row("in one", true)])));
+        assert!(tabs.active().rows().is_none());
+        assert!(tabs.tabs()[0].rows().is_some());
+
+        let (second, _) = tabs.take_reads().pop().unwrap();
+        tabs.close(1);
+        assert!(!tabs.finish_read(second, Ok(Vec::new())));
+    }
+
+    #[test]
+    fn a_vanished_folder_shows_its_error_and_history_still_works() {
+        let dir = std::env::temp_dir().join(format!("spine-vanished-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut tabs = Tabs::new(dir.clone());
+        tabs.navigate("/elsewhere".into());
+        fs::remove_dir(&dir).unwrap();
+        tabs.take_reads();
+        tabs.back();
+        let (visit, asked) = tabs.take_reads().remove(0);
+        assert!(tabs.finish_read(visit, crate::listing::read_rows(&asked)));
+        let error = tabs.active().rows().unwrap().as_ref().unwrap_err();
+        assert!(error.contains("spine-vanished"), "{error}");
+        assert_eq!(tabs.step(1), None);
+        assert!(tabs.forward());
+        assert_eq!(path(&tabs), Path::new("/elsewhere"));
+        assert!(tabs.back());
+        assert_eq!(path(&tabs), dir);
+    }
+}
