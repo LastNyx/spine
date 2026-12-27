@@ -1,6 +1,7 @@
 //! The rows of one folder: reading, ordering, naming and selection. No GPUI types.
 
 use std::cmp::Ordering;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::Path;
 
@@ -9,9 +10,19 @@ const TAIL: usize = 13;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
+    /// The name as text to show.
     pub name: String,
+    /// The name on disk, kept only when `name` could not hold it.
+    pub raw: Option<OsString>,
     pub size: u64,
     pub is_dir: bool,
+}
+
+impl Row {
+    /// The name to open the entry with.
+    pub fn file_name(&self) -> &OsStr {
+        self.raw.as_deref().unwrap_or(self.name.as_ref())
+    }
 }
 
 /// Reads one directory, directories first, then in natural order. Blocks: call
@@ -25,8 +36,13 @@ pub fn read_rows(path: &Path) -> Result<Vec<Row>, String> {
         // a vanished file stays in the list with no size.
         let metadata = fs::metadata(entry.path()).ok();
         let is_dir = metadata.as_ref().is_some_and(|m| m.is_dir());
+        let (name, raw) = match entry.file_name().into_string() {
+            Ok(name) => (name, None),
+            Err(raw) => (raw.to_string_lossy().into_owned(), Some(raw)),
+        };
         rows.push(Row {
-            name: entry.file_name().to_string_lossy().into_owned(),
+            name,
+            raw,
             size: metadata.map_or(0, |m| m.len()),
             is_dir,
         });
@@ -82,6 +98,7 @@ pub fn generate(count: usize) -> Vec<Row> {
             };
             Row {
                 name,
+                raw: None,
                 size: if is_dir {
                     0
                 } else {
@@ -102,6 +119,29 @@ pub fn split_tail(name: &str) -> (&str, &str) {
         .nth(TAIL - 1)
         .map_or(0, |(at, _)| at);
     name.split_at(at)
+}
+
+/// `name` with its middle replaced by an ellipsis until `width` of it is at
+/// most `room`. Keeps as many characters as fit, half from each end.
+pub fn cut_middle(name: &str, room: f32, width: impl Fn(&str) -> f32) -> String {
+    if width(name) <= room {
+        return name.to_string();
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let mut shown = String::from("…");
+    for kept in 1..chars.len() {
+        let tail = kept / 2;
+        let longer: String = chars[..kept - tail]
+            .iter()
+            .chain(&['…'])
+            .chain(&chars[chars.len() - tail..])
+            .collect();
+        if width(&longer) > room {
+            break;
+        }
+        shown = longer;
+    }
+    shown
 }
 
 /// The row selected after moving `delta` rows, out of `count`.
@@ -165,6 +205,28 @@ mod tests {
         assert_eq!(tail, "version 3.txt");
         assert_eq!(format!("{head}{tail}"), name);
         assert_eq!(split_tail("short.txt"), ("", "short.txt"));
+    }
+
+    #[test]
+    fn a_name_is_cut_in_the_middle_to_fit() {
+        let width = |text: &str| text.chars().count() as f32;
+        assert_eq!(cut_middle("Documents", 9.0, width), "Documents");
+        assert_eq!(cut_middle("Documents", 6.0, width), "Doc…ts");
+        assert_eq!(cut_middle("é写真🎞é写真", 4.0, width), "é写…真");
+        assert_eq!(cut_middle("Documents", 0.0, width), "…");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_utf8_keeps_its_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let temp = Temp::new("bytes");
+        let name = OsStr::from_bytes(b"bad\xff");
+        fs::create_dir(temp.0.join(name)).unwrap();
+        let rows = read_rows(&temp.0).unwrap();
+        assert_eq!(rows[0].file_name(), name);
+        assert_eq!(rows[0].name, "bad\u{fffd}");
     }
 
     #[test]
