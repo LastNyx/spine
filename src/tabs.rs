@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::listing::{self, Key, Listing, Order, Row, Stat};
 use crate::reader::{Ticket, Update};
-use crate::selection::{self, Selection};
+use crate::selection::Selection;
 use crate::watch::Change;
 
 /// Height of one row of the list.
@@ -638,13 +638,6 @@ impl Tabs {
         tab.reselect();
     }
 
-    /// Selects the first row whose name starts with `prefix`, and returns it.
-    pub fn jump(&mut self, prefix: &str) -> Option<usize> {
-        let ix = selection::starting_with(self.active().list(), prefix)?;
-        self.select(ix);
-        Some(ix)
-    }
-
     /// Selects `name` in `folder`, opening that folder first if it is not the
     /// one shown. Returns the row to bring into view, if it is already there.
     pub fn reveal(&mut self, folder: PathBuf, name: Option<OsString>) -> Option<usize> {
@@ -738,6 +731,11 @@ impl Tabs {
     /// Opens `path` in a new last tab, staying on this one.
     pub fn open_path_in_background(&mut self, path: PathBuf) {
         self.insert(self.tabs.len(), Place::new(path, None));
+    }
+
+    /// Opens `folder`, with `name` selected, in a new last tab.
+    pub fn open_in_background_at(&mut self, folder: PathBuf, name: OsString) {
+        self.insert(self.tabs.len(), Place::new(folder, Some(name)));
     }
 
     /// Opens the current folder again, in a new tab next to this one.
@@ -1401,8 +1399,6 @@ mod tests {
         assert_eq!(tabs.active().selected(), None);
         // The cursor is still on the last row.
         assert_eq!(tabs.step(-1), Some(3));
-        assert_eq!(tabs.jump("b"), Some(1));
-        assert_eq!(picked(&tabs), ["b"]);
     }
 
     #[test]

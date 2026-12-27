@@ -1,11 +1,14 @@
 //! The window's views.
 
+mod search_view;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
@@ -26,11 +29,12 @@ use crate::mosaic::{self, Choosing, Content, Face, Folder, Made, Previews, Scan,
 use crate::places::{self, Asking, Place};
 use crate::preview_cache::{self, Store, Warm};
 use crate::reader::{Reader, Update};
-use crate::selection::Typed;
+use crate::search::{Engine, Search};
 use crate::stage::{Job, Quality, Stage, Steps, Target, Text, Travel, View};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
 use crate::{Args, dnd, frame, listing, open, preview, stage, title, watch};
+use search_view::How;
 
 const BACKGROUND: u32 = 0x0a0a0b;
 const RAISED: u32 = 0x161618;
@@ -277,11 +281,13 @@ enum Command {
     PreviousTab,
     ToggleHidden,
     Reload,
+    Search,
 }
 
 /// What a key press asks for.
 fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> {
     Some(match (control, alt, key) {
+        (true, false, "f") if !shift => Command::Search,
         (true, false, "h") if !shift => Command::ToggleHidden,
         (true, false, "t") if !shift => Command::NewTab,
         (true, false, "w") if !shift => Command::CloseTab,
@@ -381,7 +387,25 @@ pub struct Shell {
     bench_select: bool,
     /// The miniatures of the rows on screen.
     row_previews: Previews<Arc<RenderImage>>,
-    typed: Typed,
+    /// The title is being typed in.
+    searching: bool,
+    search: Search,
+    engine: Arc<Engine>,
+    search_scroll: UniformListScrollHandle,
+    /// Stops the walk of the skipped folders that is running.
+    live: Option<Arc<AtomicBool>>,
+    /// The results come from such a walk, which has ended.
+    walked: bool,
+    /// The cursor has been moved among the results.
+    moved: bool,
+    /// Enter pressed before its answer was in.
+    held: Option<How>,
+    /// Entries indexed so far, while home is still being indexed.
+    indexing: Option<usize>,
+    /// The results are to be asked for again shortly.
+    waiting: bool,
+    /// Sizes and dates of results are being read.
+    stating: bool,
     /// The line at the bottom, and how many there have been.
     message: Option<SharedString>,
     messages: u64,
@@ -439,7 +463,17 @@ impl Shell {
             fills: 0,
             bench_select: args.bench_select,
             row_previews: Previews::default(),
-            typed: Typed::default(),
+            searching: false,
+            search: Search::default(),
+            engine: Arc::default(),
+            search_scroll: UniformListScrollHandle::new(),
+            live: None,
+            walked: false,
+            moved: false,
+            held: None,
+            indexing: None,
+            waiting: false,
+            stating: false,
             message: None,
             messages: 0,
         };
@@ -818,6 +852,10 @@ impl Shell {
 
     /// Points the stage at the selection, at the size it has now.
     fn sync_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_results() {
+            self.sync_result_stage(window, cx);
+            return;
+        }
         let tab = self.tabs.active();
         // While a folder is read, the stage stays as it is.
         let Some(rows) = tab.rows() else {
@@ -862,13 +900,37 @@ impl Shell {
         }
     }
 
-    /// Points the mosaic at the open or selected folder, lays it out and asks
-    /// for the previews of its tiles.
-    fn sync_mosaic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Points the stage at the selected result.
+    fn sync_result_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Until the first answer, the stage stays as it is.
+        if !self.search.ready() && self.search.hits().is_empty() {
+            return;
+        }
+        let scale = window.scale_factor();
+        let device = |length: f32| (length * scale).round().max(1.0) as u32;
+        let (width, height) = stage_size(window);
+        let hit = self.search.selected();
+        // Nor while its size is still to come.
+        if let Some(hit) = hit.filter(|hit| hit.row.stat == Stat::Pending) {
+            self.stage.leave(&hit.path);
+            return;
+        }
+        let target = hit.map_or(Target::Nothing, |hit| {
+            let folder = hit.path.parent().unwrap_or(Path::new("/"));
+            Target::of(folder, Some(&hit.row), (device(width), device(height)))
+        });
+        for job in self.stage.want(target, Vec::new(), self.stepping) {
+            self.start(job, window, cx);
+        }
+    }
+
+    /// Says which folder the mosaic is to show for the tab. Returns false
+    /// while the stage is to stay as it is.
+    fn want_mosaic(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let tab = self.tabs.active();
         // While a folder is read, the stage stays as it is.
         let Some(rows) = tab.rows() else {
-            return;
+            return false;
         };
         let row = tab
             .selected()
@@ -876,7 +938,7 @@ impl Shell {
         let folder = match row {
             Some(row) => row.is_dir,
             // The open folder waits until it is read.
-            None if tab.reading() && !tab.several() => return,
+            None if tab.reading() && !tab.several() => return false,
             None => true,
         };
         let several = tab.several();
@@ -917,6 +979,18 @@ impl Shell {
         }
         if choose {
             self.choose(window, cx);
+        }
+        true
+    }
+
+    /// Points the mosaic at the open or selected folder, lays it out and asks
+    /// for the previews of its tiles.
+    fn sync_mosaic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_results() {
+            self.choosing.clear();
+            self.result_mosaic();
+        } else if !self.want_mosaic(window, cx) {
+            return;
         }
         // A held arrow key passes folders by; they are not all read.
         if !self.stepping {
@@ -1022,6 +1096,16 @@ impl Shell {
                 picture: !row.is_dir,
             })
             .collect();
+        self.want_miniatures(wanted, window, cx);
+    }
+
+    /// Loads the miniatures that are wanted and drops the others.
+    fn want_miniatures(
+        &mut self,
+        wanted: Vec<Wanted>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (jobs, free) = self.row_previews.want(wanted);
         for image in free {
             cx.drop_image(image, Some(window));
@@ -1734,6 +1818,7 @@ impl Shell {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Tabs),
     ) {
+        self.leave_search();
         self.save_scroll();
         change(&mut self.tabs);
         self.put_scroll();
@@ -1840,24 +1925,25 @@ impl Shell {
             Command::ToggleHidden => self.change(window, cx, Tabs::toggle_hidden),
             // The tab's own task does the reading.
             Command::Reload => self.tabs.reload(),
+            Command::Search => self.open_search(cx),
         }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let held = event.keystroke.modifiers;
-        if let Some(command) = command(key, held.control, held.alt, held.shift) {
+        let command = command(key, held.control, held.alt, held.shift);
+        let taken = self.searching
+            && command != Some(Command::Search)
+            && self.search_key(key, held, window, cx);
+        if !taken {
+            // What is left is typing, which reaches the input handler.
+            let Some(command) = command else {
+                return;
+            };
             self.run(command, window, cx);
-        } else if !(held.control || held.alt || held.platform)
-            && let Some(text) = &event.keystroke.key_char
-            && !text.is_empty()
-            && !text.chars().any(char::is_control)
-        {
-            let prefix = self.typed.push(text, Instant::now());
-            if let Some(ix) = self.tabs.jump(prefix) {
-                self.show_row(ix, cx);
-            }
         }
+        cx.stop_propagation();
     }
 
     /// Whether there are rows that no frame has laid out yet.
@@ -2313,7 +2399,21 @@ impl Render for Shell {
             window.window_decorations(),
             window.is_maximized() || window.is_fullscreen(),
         );
-        let title = folder_name(self.tabs.active().path()).into();
+        let results = self.showing_results();
+        let (crumbs, columns, list) = if results {
+            (
+                self.search_crumbs().into_any_element(),
+                self.search_columns().into_any_element(),
+                self.results(cx),
+            )
+        } else {
+            (
+                self.breadcrumbs(cx).into_any_element(),
+                self.columns(cx).into_any_element(),
+                self.list(cx),
+            )
+        };
+        let title = self.search_title(cx);
         let back = cx.listener(|this, _: &MouseDownEvent, window, cx| {
             this.run(Command::Back, window, cx);
         });
@@ -2354,11 +2454,11 @@ impl Render for Shell {
                                     .pt(px(20.))
                                     .pl(px(ROW_LEFT))
                                     .pr(px(ROW_RIGHT))
-                                    .child(self.breadcrumbs(cx))
-                                    .child(title::title(title, self.title_cache.clone(), TEXT)),
+                                    .child(crumbs)
+                                    .child(title),
                             )
-                            .child(self.columns(cx))
-                            .child(div().flex_1().min_h_0().child(self.list(cx)))
+                            .child(columns)
+                            .child(div().flex_1().min_h_0().child(list))
                             .children(self.message.clone().map(|message| {
                                 div()
                                     .flex_shrink_0()
@@ -2438,6 +2538,7 @@ mod tests {
         let alt = |key| command(key, false, true, false);
         let plain = |key| command(key, false, false, false);
         assert_eq!(ctrl("h", false), Some(Command::ToggleHidden));
+        assert_eq!(ctrl("f", false), Some(Command::Search));
         assert_eq!(ctrl("t", false), Some(Command::NewTab));
         assert_eq!(ctrl("w", false), Some(Command::CloseTab));
         assert_eq!(ctrl("tab", false), Some(Command::NextTab));

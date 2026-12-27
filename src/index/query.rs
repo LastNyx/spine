@@ -1,6 +1,9 @@
 //! Finds names in an [`Index`].
 
+use std::ffi::OsStr;
 use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +24,8 @@ const TYPO_MIN: usize = 4;
 pub struct Answer {
     /// The best matches, at most [`LIMIT`], best first.
     pub hits: Vec<u32>,
+    /// The rank of each hit, lower is better, comparable between indexes.
+    pub ranks: Vec<u64>,
     /// How many match in all.
     pub total: usize,
     /// The word as taken to be meant, when nothing matched it as typed.
@@ -395,6 +400,32 @@ impl Scan<'_> {
     }
 }
 
+/// A query asked of one name at a time, for a walk of the disk. No typos.
+pub struct Filter(Query);
+
+impl Filter {
+    pub fn new(text: &str) -> Filter {
+        Filter(Query::parse(text))
+    }
+
+    /// `above` is the path of the folders between the root and the name.
+    pub fn matches(&self, name: &OsStr, is_dir: bool, above: &Path) -> bool {
+        let query = &self.0;
+        if query.is_empty() || query.folder.is_some_and(|dir| dir != is_dir) {
+            return false;
+        }
+        let name = lower(name.as_bytes());
+        let ends_so = |end: &Vec<u8>| name.len() > end.len() && name.ends_with(end);
+        query.words.iter().all(|word| find(&name, word).is_some())
+            && (query.endings.is_empty() || query.endings.iter().any(ends_so))
+            && query.inside.iter().all(|word| {
+                above
+                    .iter()
+                    .any(|folder| find(&lower(folder.as_bytes()), word).is_some())
+            })
+    }
+}
+
 /// The last query answered and all it matched as typed.
 #[derive(Clone)]
 struct Last {
@@ -427,6 +458,7 @@ impl Searcher {
         if query.is_empty() {
             return Some(Answer {
                 hits: Vec::new(),
+                ranks: Vec::new(),
                 total: 0,
                 guess: None,
             });
@@ -460,6 +492,7 @@ impl Searcher {
         });
         Some(Answer {
             hits: found.keys.iter().map(|&key| key as u32).collect(),
+            ranks: found.keys.iter().map(|&key| key >> 32).collect(),
             total,
             guess: found.guess.map(|(_, guess)| guess),
         })

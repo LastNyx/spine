@@ -1,0 +1,922 @@
+//! Searching from the folder title: keys and input methods, the queries run
+//! off the UI thread, and the results in place of the folder's list.
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use gpui::{
+    Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, HighlightStyle,
+    Modifiers, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString,
+    StyledText, UTF16Selection, UnderlineStyle, Window, canvas, div, font, prelude::*, px, rgb,
+    uniform_list,
+};
+
+use super::{
+    ACCENT, COLUMN, DATE_COLUMN, DIM, DragName, MINI, Mini, ON_ACCENT, RAISED, ROW_GAP, ROW_LEFT,
+    ROW_RIGHT, ROW_TEXT, SELECTED, SIZE_COLUMN, Shell, TEXT, cell, folder_name, line_width,
+};
+use crate::index::library::{self, Library};
+use crate::listing::{self, Date, Stat};
+use crate::mosaic::{self, Content, Wanted};
+use crate::search::{self, Found, Hit, Line, Live};
+use crate::tabs::ROW_HEIGHT;
+use crate::{open, reader, title};
+
+/// How often the results are asked for again while the index is being built.
+const AGAIN: Duration = Duration::from_secs(1);
+/// Results whose size and date are read in one go.
+const STATS: usize = 100;
+
+/// What to do with a result.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum How {
+    Open,
+    /// Show the folder it is in, with it selected.
+    Folder,
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .unwrap_or_else(|| "/".into())
+        .into()
+}
+
+impl Shell {
+    fn library(&self) -> Option<Arc<Library>> {
+        self.index.as_ref().map(|index| index.library())
+    }
+
+    /// Whether the list and the stage show results rather than the folder.
+    pub(super) fn showing_results(&self) -> bool {
+        self.searching && !self.search.line.text().trim().is_empty()
+    }
+
+    fn path_typed(&self) -> bool {
+        search::is_path(self.search.line.text())
+    }
+
+    pub(super) fn open_search(&mut self, cx: &mut Context<Self>) {
+        if self.searching {
+            self.search.line.select_all();
+        }
+        self.searching = true;
+        cx.notify();
+    }
+
+    fn stop_live(&mut self) {
+        if let Some(stop) = self.live.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Back to the folder, which kept its selection and scroll position.
+    pub(super) fn leave_search(&mut self) {
+        if !self.searching {
+            return;
+        }
+        self.searching = false;
+        self.search.clear();
+        self.engine.begin();
+        self.stop_live();
+        self.walked = false;
+        self.moved = false;
+        self.held = None;
+        self.indexing = None;
+    }
+
+    /// Changes the typed line, starting or ending the search with it.
+    fn type_into(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Line),
+    ) {
+        let before = self.search.line.text().to_string();
+        change(&mut self.search.line);
+        let text = self.search.line.text();
+        if !self.searching {
+            // A space alone starts nothing.
+            if text.trim().is_empty() && self.search.line.marked().is_none() {
+                self.search.clear();
+                return;
+            }
+            self.searching = true;
+        }
+        if text != before {
+            if text.is_empty() {
+                self.leave_search();
+            } else {
+                self.moved = false;
+                self.walked = false;
+                self.held = None;
+                self.stop_live();
+                self.search.ask();
+                self.query(window, cx);
+            }
+        }
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    /// Asks for the answer to the text as it is, off the UI thread.
+    fn query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let asked = self.search.asked();
+        let text = self.search.line.text().to_string();
+        let at = self.engine.begin();
+        let (engine, library) = (self.engine.clone(), self.library());
+        let run = cx.background_spawn(async move {
+            if search::is_path(&text) {
+                return Some((search::folders_for(&text, &home()), None));
+            }
+            let Some(library) = library else {
+                return Some((Found::default(), None));
+            };
+            // Read first: a build that ends meanwhile is asked once more.
+            let indexing = library.indexing();
+            let found = engine.run(&library.shown(), &text, at)?;
+            Some((found, indexing))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Some((found, indexing)) = run.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                // A live walk's results are not to be replaced.
+                if this.live.is_some() || this.walked || !this.search.answer(asked, found) {
+                    return;
+                }
+                this.indexing = indexing;
+                // The first stays selected until another is chosen.
+                if !this.moved {
+                    this.search.cursor = 0;
+                    this.search_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+                this.read_stats(cx);
+                if indexing.is_some() {
+                    this.ask_again(window, cx);
+                }
+                if let Some(how) = this.held.take() {
+                    this.act(how, window, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// While the index is being built, results keep coming in.
+    fn ask_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.waiting, true) {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(AGAIN).await;
+            this.update_in(cx, |this, window, cx| {
+                this.waiting = false;
+                if this.showing_results() && this.indexing.is_some() && !this.path_typed() {
+                    this.query(window, cx);
+                }
+            })
+        })
+        .detach();
+    }
+
+    /// Reads the sizes and dates of the results, off the UI thread.
+    fn read_stats(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.stating, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                let next = this.update(cx, |this, _| {
+                    let mut unread = this.search.unread();
+                    unread.truncate(STATS);
+                    this.stating = !unread.is_empty();
+                    (this.search.asked(), unread)
+                });
+                let Ok((asked, unread)) = next else {
+                    break;
+                };
+                if unread.is_empty() {
+                    break;
+                }
+                let read = cx.background_spawn(async move {
+                    let stats = unread
+                        .into_iter()
+                        .map(|(id, path)| (id, reader::meta(&path)));
+                    stats.collect::<Vec<_>>()
+                });
+                let stats = read.await;
+                let applied = this.update(cx, |this, cx| {
+                    if this.search.stats(asked, stats) {
+                        cx.notify();
+                    }
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Walks the disk for the text, skipped folders included, and streams
+    /// what it finds.
+    fn walk_skipped(&mut self, cx: &mut Context<Self>) {
+        self.stop_live();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.live = Some(stop.clone());
+        let asked = self.search.asked();
+        let text = self.search.line.text().to_string();
+        let library = self.library();
+        let start = cx.background_spawn(async move {
+            let (roots, mounts) = match library {
+                Some(library) => library.live(&library::mount_table),
+                None => (vec![home()], Vec::new()),
+            };
+            Live::new(roots, mounts, &text)
+        });
+        cx.spawn(async move |this, cx| {
+            let mut live = start.await;
+            while !stop.load(Ordering::Relaxed) {
+                let step = cx.background_spawn(async move {
+                    let batch = live.next();
+                    (live, batch)
+                });
+                let (back, batch) = step.await;
+                live = back;
+                let done = batch.is_none();
+                let applied = this.update(cx, |this, cx| {
+                    // A cancelled walk is another's business.
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match batch {
+                        Some(batch) if !batch.is_empty() => {
+                            this.search.stream(asked, batch);
+                            this.read_stats(cx);
+                        }
+                        Some(_) => return,
+                        None => {
+                            this.live = None;
+                            this.walked = true;
+                        }
+                    }
+                    cx.notify();
+                });
+                if done || applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Opens what Enter was pressed on.
+    fn act(&mut self, how: How, window: &mut Window, cx: &mut Context<Self>) {
+        // What is shown may still answer an older text.
+        if !self.search.ready() {
+            self.held = Some(how);
+            return;
+        }
+        let selected = self.search.selected().map(|hit| hit.path.clone());
+        let typed = (self.path_typed() && !self.moved)
+            .then(|| search::expand(self.search.line.text(), &home()))
+            .flatten();
+        self.open_result(typed, selected, how, window, cx);
+    }
+
+    /// Opens `typed` if it leads somewhere, else the `selected` result, after
+    /// seeing that it is still there.
+    fn open_result(
+        &mut self,
+        typed: Option<PathBuf>,
+        selected: Option<PathBuf>,
+        how: How,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let asked = self.search.asked();
+        let look = cx.background_spawn(async move {
+            if let Some(typed) = typed
+                && let Some(is_dir) = search::look(&typed)
+            {
+                return Some((typed, Some(is_dir)));
+            }
+            selected.map(|path| {
+                let found = search::look(&path);
+                (path, found)
+            })
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Some((path, found)) = look.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                // The view has moved on.
+                if !this.searching || this.search.asked() != asked {
+                    return;
+                }
+                let Some(is_dir) = found else {
+                    return this.drop_gone(path, cx);
+                };
+                let parent = path.parent().zip(path.file_name());
+                match parent {
+                    Some((folder, name)) if how == How::Folder => {
+                        this.reveal(folder.to_path_buf(), Some(name.into()), window, cx);
+                    }
+                    _ if is_dir => this.change(window, cx, |tabs| tabs.navigate(path)),
+                    _ => this.open_file(path, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn drop_gone(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let said = self.search.drop_result(&path);
+        self.say(&said, cx);
+        if let Some(library) = self.library() {
+            cx.background_spawn(async move { library.forget(&path, &library::mount_table) })
+                .detach();
+        }
+    }
+
+    fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let run = cx.background_spawn(async move { open::open(&path) });
+        cx.spawn(async move |this, cx| {
+            if let Err(reason) = run.await {
+                this.update(cx, |this, cx| this.say(&reason, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Opens the folder of a result in a new tab, staying in the search.
+    fn open_behind(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((folder, name)) = path.parent().zip(path.file_name()) {
+            self.tabs
+                .open_in_background_at(folder.to_path_buf(), name.into());
+            self.start_reads(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn move_results(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.moved = true;
+        let at = self.search.step(delta);
+        self.search_scroll
+            .scroll_to_item(at, ScrollStrategy::Nearest);
+        self.stepped(cx);
+        cx.notify();
+    }
+
+    fn complete_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.path_typed() || !self.search.ready() {
+            return;
+        }
+        let folders: Vec<(PathBuf, bool)> = self
+            .search
+            .hits()
+            .iter()
+            .map(|hit| (hit.path.clone(), true))
+            .collect();
+        let text = self.search.line.text();
+        if let Some(done) = search::complete(text, &folders, self.search.cursor) {
+            self.type_into(window, cx, |line| line.set(&done));
+        }
+    }
+
+    /// The keys of an open search. Returns false for those it leaves to the
+    /// window or to the input method.
+    pub(super) fn search_key(
+        &mut self,
+        key: &str,
+        held: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if held.alt || held.platform {
+            return false;
+        }
+        let (word, extend) = (held.control, held.shift);
+        let results = self.showing_results();
+        match (held.control, key) {
+            (false, "escape") => {
+                if self.live.is_some() {
+                    // What it has found stays.
+                    self.stop_live();
+                    // With nothing found it may be asked for again.
+                    self.walked = !self.search.hits().is_empty();
+                } else {
+                    self.leave_search();
+                    window.notify_text_input_changed(&self.focus);
+                }
+                cx.notify();
+            }
+            (_, "left") => self.type_into(window, cx, |line| line.left(word, extend)),
+            (_, "right") => self.type_into(window, cx, |line| line.right(word, extend)),
+            (false, "home") => self.type_into(window, cx, |line| line.home(extend)),
+            (false, "end") => self.type_into(window, cx, |line| line.end(extend)),
+            (_, "backspace") => self.type_into(window, cx, |line| line.backspace(word)),
+            (_, "delete") => self.type_into(window, cx, |line| line.delete(word)),
+            (true, "a") => self.type_into(window, cx, Line::select_all),
+            (true, "v") => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.type_into(window, cx, |line| line.insert(&text));
+                }
+            }
+            (true, "c" | "x") => {
+                let selected = self.search.line.selection();
+                if !selected.is_empty() {
+                    let text = self.search.line.text()[selected].to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if key == "x" {
+                        self.type_into(window, cx, |line| line.insert(""));
+                    }
+                }
+            }
+            (false, "up") if results => self.move_results(-1, cx),
+            (false, "down") if results => self.move_results(1, cx),
+            (false, "pageup" | "pagedown") if results => {
+                let height = self.search_scroll.0.borrow().base_handle.bounds();
+                let page = ((f32::from(height.size.height) / ROW_HEIGHT) as isize - 1).max(1);
+                self.move_results(if key == "pageup" { -page } else { page }, cx);
+            }
+            (false, "enter") if results => self.act(How::Open, window, cx),
+            (true, "enter") if results => self.act(How::Folder, window, cx),
+            (false, "tab") => self.complete_path(window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Lets input methods and plain typing reach the title.
+    pub(super) fn input_area(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let entity = cx.entity();
+        let focus = self.focus.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                let handler = ElementInputHandler::new(bounds, entity.clone());
+                window.handle_input(&focus, handler, cx);
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// The title block: the folder's name, or what is being typed.
+    pub(super) fn search_title(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let line = &self.search.line;
+        let shown = if self.searching {
+            div().child(title::field(
+                title::Field {
+                    text: line.text().to_string().into(),
+                    hint: "Find anything".into(),
+                    caret: line.cursor(),
+                    selection: line.selection(),
+                    marked: line.marked(),
+                },
+                title::FieldColors {
+                    text: TEXT,
+                    hint: DIM,
+                    caret: ACCENT,
+                    selection: SELECTED,
+                },
+            ))
+        } else {
+            let name = folder_name(self.tabs.active().path()).into();
+            div().child(title::title(name, self.title_cache.clone(), TEXT))
+        };
+        shown
+            .relative()
+            .w_full()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if !this.searching {
+                        this.open_search(cx);
+                    }
+                }),
+            )
+            .child(self.input_area(cx))
+    }
+
+    /// What stands where the breadcrumbs are while results show.
+    pub(super) fn search_crumbs(&self) -> gpui::Div {
+        let path = self.path_typed();
+        let count = self
+            .search
+            .ready()
+            .then(|| search::count_text(self.search.total));
+        div()
+            .min_h(px(20.))
+            .flex()
+            .gap(px(ROW_GAP))
+            .text_size(px(13.))
+            .text_color(rgb(DIM))
+            .child(
+                div()
+                    .flex_1()
+                    .child(if path { "Go to a folder" } else { "Everywhere" }),
+            )
+            .children(count.map(|count| div().flex_shrink_0().child(count)))
+    }
+
+    /// The column names over the results, and what there is to know of them.
+    pub(super) fn search_columns(&self) -> gpui::Div {
+        let guess = self.search.guess.as_ref().map(|guess| {
+            format!(
+                "Showing results for {}",
+                guess.replace(char::is_control, " ")
+            )
+        });
+        let indexing = self.indexing.filter(|_| !self.path_typed()).map(|count| {
+            let count = listing::group(count);
+            format!("still indexing, {count} files")
+        });
+        let walking = self
+            .live
+            .is_some()
+            .then(|| "Searching skipped folders, Esc stops".to_string());
+        let note = |text: String| {
+            div()
+                .px(px(ROW_LEFT))
+                .text_color(rgb(TEXT))
+                .truncate()
+                .child(text)
+        };
+        div()
+            .flex_shrink_0()
+            .text_size(px(13.))
+            .text_color(rgb(DIM))
+            .children([guess, indexing, walking].into_iter().flatten().map(note))
+            .child(
+                div()
+                    .h(px(30.))
+                    .pl(px(ROW_LEFT))
+                    .pr(px(ROW_RIGHT))
+                    .flex()
+                    .items_center()
+                    .gap(px(ROW_GAP))
+                    .child(div().flex_1().child("Name"))
+                    .child(div().w(px(SIZE_COLUMN)).flex().justify_end().child("Size"))
+                    .child(
+                        div()
+                            .w(px(DATE_COLUMN))
+                            .flex()
+                            .justify_end()
+                            .child("Folder"),
+                    ),
+            )
+    }
+
+    /// What is said when there is no result to list.
+    fn nothing_found(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let note = div()
+            .px(px(ROW_LEFT))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(12.))
+            .text_color(rgb(DIM));
+        if !self.search.ready() || self.live.is_some() {
+            return note;
+        }
+        if self.path_typed() {
+            return note.child("No folder starts with that.");
+        }
+        if self.walked {
+            return note.child("Nothing has that name, in skipped folders either.");
+        }
+        note.child("Nothing has that name.")
+            .child(
+                div()
+                    .id("walk-skipped")
+                    .px(px(14.))
+                    .py(px(8.))
+                    .bg(rgb(TEXT))
+                    .text_color(rgb(super::BACKGROUND))
+                    .hover(|d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.walk_skipped(cx)),
+                    )
+                    .child("Search skipped folders too"),
+            )
+            .child(div().text_size(px(13.)).child(
+                "Not searched: what is in hidden folders, node_modules, build folders, \
+                     virtual environments, caches and the trash.",
+            ))
+    }
+
+    pub(super) fn results(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let hits = self.search.hits().clone();
+        if hits.is_empty() {
+            return self.nothing_found(cx).into_any_element();
+        }
+        uniform_list(
+            "results",
+            hits.len(),
+            cx.processor(move |this: &mut Self, range: Range<usize>, window, cx| {
+                // The list also asks for its first row alone, to measure it.
+                if range != (0..1) || hits.len() == 1 {
+                    this.result_pictures(&hits[range.clone()], window, cx);
+                }
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+                let now = now.and_then(|now| Date::local(now.as_secs() as i64));
+                range
+                    .map(|ix| this.result(ix, &hits[ix], now, window, cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.search_scroll)
+        .size_full()
+        .into_any_element()
+    }
+
+    /// Asks for the miniatures of the pictures and folders among the results
+    /// on screen.
+    fn result_pictures(&mut self, hits: &[Hit], window: &mut Window, cx: &mut Context<Self>) {
+        let scale = window.scale_factor();
+        let device = |length: f32| (length * scale).round().max(1.0) as u32;
+        let wanted = hits
+            .iter()
+            .filter(|hit| {
+                let row = &hit.row;
+                row.stat == Stat::Done && matches!(Mini::of(row), Mini::Picture | Mini::Folder)
+            })
+            .map(|hit| Wanted {
+                path: hit.path.clone(),
+                len: if hit.row.is_dir {
+                    hit.row.modified.unwrap_or(0) as u64
+                } else {
+                    hit.row.size
+                },
+                size: (device(MINI.0), device(MINI.1)),
+                picture: !hit.row.is_dir,
+            })
+            .collect();
+        self.want_miniatures(wanted, window, cx);
+    }
+
+    fn result(
+        &self,
+        ix: usize,
+        hit: &Hit,
+        now: Option<Date>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let row = &hit.row;
+        let selected = ix == self.search.cursor;
+        let kind = Mini::of(row);
+        let preview = matches!(kind, Mini::Picture | Mini::Folder)
+            .then(|| self.row_previews.get(&hit.path))
+            .flatten();
+        let mini = match preview {
+            Some(Content::Picture(picture)) => kind.view(Some(picture), selected),
+            Some(Content::Number) if kind == Mini::Picture => Mini::Other.view(None, selected),
+            _ => kind.view(None, selected),
+        };
+        let size = match row.stat {
+            Stat::Done if !row.is_dir => listing::format_size(row.size),
+            _ => String::new(),
+        };
+        // Sized and dated rows tell their date in the folder's tooltip.
+        let date = row
+            .modified
+            .and_then(Date::local)
+            .zip(now)
+            .map(|(then, now)| listing::format_date(then, now));
+        let room =
+            COLUMN - ROW_LEFT - ROW_RIGHT - MINI.0 - 3.0 * ROW_GAP - SIZE_COLUMN - DATE_COLUMN;
+        let face = if row.is_dir {
+            font("Spine Text").bold()
+        } else {
+            font("Spine Text")
+        };
+        let name = row.name.replace(char::is_control, " ");
+        let shown = listing::cut_tail(&name, room, |text| {
+            line_width(window, &face, ROW_TEXT, text)
+        });
+        let shown: SharedString = shown.to_string().into();
+        // The part of the name that is left, without the ellipsis.
+        let kept = if *shown == *name {
+            name.len()
+        } else {
+            shown.trim_end_matches('…').len()
+        };
+        let matched = if self.path_typed() {
+            Vec::new()
+        } else {
+            search::matched(&name, self.search.line.text(), self.search.guess.as_deref())
+        };
+        let underline = HighlightStyle {
+            underline: Some(UnderlineStyle {
+                thickness: px(2.),
+                color: Some(rgb(if selected { ON_ACCENT } else { ACCENT }).into()),
+                wavy: false,
+            }),
+            ..Default::default()
+        };
+        let marks = matched
+            .into_iter()
+            .filter(|range| range.start < kept)
+            .map(|range| (range.start..range.end.min(kept), underline));
+        let folder = hit.path.parent().unwrap_or(Path::new("/"));
+        let full: SharedString = match date {
+            Some(date) => format!("{}, changed {date}", folder.display()),
+            None => folder.display().to_string(),
+        }
+        .replace(char::is_control, " ")
+        .into();
+        let parent = folder_name(folder).replace(char::is_control, " ");
+        let (click, behind) = (hit.path.clone(), hit.path.clone());
+        div()
+            .id(("hit", row.id as usize))
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .pl(px(ROW_LEFT))
+            .pr(px(ROW_RIGHT))
+            .flex()
+            .items_center()
+            .gap(px(ROW_GAP))
+            .when(selected, |d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
+            .when(!selected, |d| d.hover(|d| d.bg(rgb(RAISED))))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    // The results may have changed since this row was drawn.
+                    let hits = this.search.hits();
+                    let Some(ix) = hits.iter().position(|hit| hit.path == click) else {
+                        return;
+                    };
+                    this.search.cursor = ix;
+                    this.moved = true;
+                    if event.click_count == 2 {
+                        this.open_result(None, Some(click.clone()), How::Open, window, cx);
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, window, cx| this.open_behind(&behind, window, cx)),
+            )
+            .child(mini)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .when(row.is_dir, |d| d.font_weight(gpui::FontWeight::BOLD))
+                    .child(StyledText::new(shown).with_highlights(marks)),
+            )
+            .child(cell(SIZE_COLUMN, selected).child(size))
+            .child(
+                div()
+                    .id("folder")
+                    .w(px(DATE_COLUMN))
+                    .flex_shrink_0()
+                    .text_size(px(13.))
+                    .truncate()
+                    .when(!selected, |d| d.text_color(rgb(DIM)))
+                    .tooltip(move |_, cx| cx.new(|_| DragName(full.clone())).into())
+                    .child(parent),
+            )
+    }
+
+    /// Where the mosaic is to show the selected result, a folder.
+    pub(super) fn result_mosaic(&mut self) {
+        // Until the first answer, the stage stays as it is.
+        if !self.search.ready() && self.search.hits().is_empty() {
+            return;
+        }
+        let folder = self
+            .search
+            .selected()
+            .filter(|hit| hit.row.is_dir)
+            .and_then(|hit| hit.path.parent().zip(hit.path.file_name()))
+            .map(|(open, name)| mosaic::Key {
+                open: open.to_path_buf(),
+                selected: Some(name.into()),
+                hidden: false,
+                revision: self.changes,
+            });
+        match folder {
+            Some(key) => {
+                self.mosaic_on = true;
+                self.scan_wanted = Some(key);
+            }
+            None => {
+                self.mosaic_on = false;
+                self.scan_wanted = None;
+                self.scanned = None;
+                self.mosaic = None;
+            }
+        }
+    }
+}
+
+impl EntityInputHandler for Shell {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.search.line.byte_range(range);
+        adjusted.replace(self.search.line.to_utf16(range.clone()));
+        Some(self.search.line.text()[range].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let line = &self.search.line;
+        let selection = line.selection();
+        Some(UTF16Selection {
+            reversed: line.cursor() < selection.end,
+            range: line.to_utf16(selection),
+        })
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search.line.select(range);
+        window.notify_text_selection_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let line = &self.search.line;
+        line.marked().map(|marked| line.to_utf16(marked))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.search.line.unmark();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.type_into(window, cx, |line| line.replace(range, text));
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.type_into(window, cx, |line| line.mark(range, text, selected));
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}

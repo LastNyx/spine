@@ -20,6 +20,8 @@ use crate::places;
 const FIRST: Duration = Duration::from_secs(5);
 /// From one refresh to the next.
 const EVERY: Duration = Duration::from_secs(600);
+/// How often a first walk hands out what it has.
+const PARTIAL: Duration = Duration::from_secs(2);
 
 /// Reads the mount table.
 type Table<'a> = &'a dyn Fn() -> io::Result<Vec<u8>>;
@@ -88,6 +90,8 @@ pub struct Library {
     read: Mutex<Option<(u64, i64, i64)>>,
     /// What has been applied while a walk runs, to apply to its result too.
     meanwhile: Mutex<Option<Vec<Seen>>>,
+    /// As much of a root as its first walk has found.
+    partial: Mutex<Option<Arc<Index>>>,
 }
 
 impl Library {
@@ -101,6 +105,39 @@ impl Library {
             owner: Mutex::default(),
             read: Mutex::default(),
             meanwhile: Mutex::default(),
+            partial: Mutex::default(),
+        }
+    }
+
+    /// How many entries are in so far, while home is not indexed yet.
+    pub fn indexing(&self) -> Option<usize> {
+        let partial = lock(&self.partial).clone();
+        if lock(&self.indexes)
+            .iter()
+            .any(|index| index.root() == self.home)
+        {
+            return None;
+        }
+        Some(partial.map_or(0, |index| index.len()))
+    }
+
+    /// The roots that a live walk goes through, and the mount points it does
+    /// not enter.
+    pub fn live(&self, table: Table) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let Ok(table) = table() else {
+            return (Vec::new(), Vec::new());
+        };
+        let drives = lock(&self.drives).clone();
+        let mut roots = roots(&table, &self.home);
+        roots.retain(|root| *root == self.home || drives.contains(root));
+        (roots, mount_points(&table))
+    }
+
+    /// Takes a file that has been found to be gone out of the index.
+    pub fn forget(&self, path: &Path, table: Table) {
+        if let Some((folder, name)) = path.parent().zip(path.file_name()) {
+            let names = HashSet::from([name.to_os_string()]);
+            self.apply(folder, Some(&names), table);
         }
     }
 
@@ -123,14 +160,22 @@ impl Library {
     }
 
     /// The indexes to search: home and the drives that are mounted.
-    // Searched by the folder title, which is still to come.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn shown(&self) -> Vec<Arc<Index>> {
         // A copy: `set_drives` must not wait for whoever holds the indexes.
         let drives = lock(&self.drives).clone();
         let shown =
             |index: &&Arc<Index>| index.root() == self.home || drives.contains(index.root());
-        lock(&self.indexes).iter().filter(shown).cloned().collect()
+        let partial = lock(&self.partial).clone();
+        let indexes = lock(&self.indexes);
+        let partial = partial
+            .iter()
+            .filter(|part| indexes.iter().all(|index| index.root() != part.root()));
+        indexes
+            .iter()
+            .chain(partial)
+            .filter(shown)
+            .cloned()
+            .collect()
     }
 
     /// The mounted drives; an index of any other is kept but not shown.
@@ -185,7 +230,11 @@ impl Library {
             let mounts = mount_points(&mounted);
             let new = match &old {
                 Some(old) => walk::refresh(old, &mounts),
-                None => walk::walk(&root, &mounts).map(Some),
+                // The first walk of a root is searched while it runs.
+                None => walk::walk_watched(&root, &mounts, PARTIAL, &|part| {
+                    *lock(&self.partial) = Some(Arc::new(part));
+                })
+                .map(Some),
             };
             // A drive that went during the walk has left an empty folder.
             let stayed = root == self.home
@@ -208,6 +257,8 @@ impl Library {
                     false
                 }
             };
+            // After the whole index is in, so that there is always one.
+            lock(&self.partial).take();
             let meanwhile = lock(&self.meanwhile).take().unwrap_or_default();
             if changed {
                 for (folder, names) in meanwhile {
@@ -348,7 +399,7 @@ pub struct Service {
     wake: Sender<()>,
 }
 
-fn mount_table() -> io::Result<Vec<u8>> {
+pub fn mount_table() -> io::Result<Vec<u8>> {
     fs::read("/proc/self/mountinfo")
 }
 
@@ -376,6 +427,11 @@ impl Service {
             }
         })?;
         Ok(Service { library, wake })
+    }
+
+    /// The indexes themselves, for work off the UI thread.
+    pub fn library(&self) -> Arc<Library> {
+        self.library.clone()
     }
 
     /// The mounted drives; does not block.
@@ -485,6 +541,20 @@ mod tests {
         assert_eq!(temp.shown(&again), ["home/a"]);
         again.set_drives(disk(&temp));
         assert_eq!(temp.shown(&again), ["disk/b", "home/a"]);
+    }
+
+    #[test]
+    fn a_result_found_gone_leaves_the_index() {
+        let temp = Temp::new("forget");
+        temp.file("home/a");
+        temp.file("home/b");
+        let library = temp.library("home");
+        assert_eq!(library.indexing(), Some(0));
+        library.tick(&temp.table(false));
+        assert_eq!(library.indexing(), None);
+        fs::remove_file(temp.0.join("home/a")).unwrap();
+        library.forget(&temp.0.join("home/a"), &temp.table(false));
+        assert_eq!(temp.shown(&library), ["home/b"]);
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod places;
 mod preview;
 mod preview_cache;
 mod reader;
+mod search;
 mod selection;
 mod stage;
 mod tabs;

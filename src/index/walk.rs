@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{Index, Stamp};
 use crate::places;
@@ -42,6 +42,8 @@ struct Shared {
     reading: usize,
     /// Something differs from the index walked before.
     changed: bool,
+    /// When a copy was last handed out.
+    seen: Instant,
 }
 
 /// The index walked before, with what is in each of its folders.
@@ -109,18 +111,36 @@ pub fn build(root: &Path) -> io::Result<Index> {
 /// Walks the root of `old` again, reading only the folders that have changed.
 /// `None` if the index would be the same.
 pub fn refresh(old: &Index, mounts: &[PathBuf]) -> io::Result<Option<Index>> {
-    let (index, changed) = run(old.root(), mounts, Some(&Old::new(old)))?;
+    let (index, changed) = run(old.root(), mounts, Some(&Old::new(old)), None)?;
     Ok((changed || old.dead > 0).then_some(index))
 }
 
 /// Walks `root`, leaving out the contents of skipped folders. Nothing below
 /// one of the `mounts` is read, and no link is followed.
 pub fn walk(root: &Path, mounts: &[PathBuf]) -> io::Result<Index> {
-    run(root, mounts, None).map(|(index, _)| index)
+    run(root, mounts, None, None).map(|(index, _)| index)
+}
+
+/// What gets the index as far as it is, every so often.
+type Watch<'a> = (Duration, &'a (dyn Fn(Index) + Sync));
+
+/// [`walk`], handing `seen` a copy of what there is so far, `every` so often.
+pub fn walk_watched(
+    root: &Path,
+    mounts: &[PathBuf],
+    every: Duration,
+    seen: &(dyn Fn(Index) + Sync),
+) -> io::Result<Index> {
+    run(root, mounts, None, Some((every, seen))).map(|(index, _)| index)
 }
 
 /// The walk, and whether it differs from `old`.
-fn run(root: &Path, mounts: &[PathBuf], old: Option<&Old>) -> io::Result<(Index, bool)> {
+fn run(
+    root: &Path,
+    mounts: &[PathBuf],
+    old: Option<&Old>,
+    watch: Option<Watch>,
+) -> io::Result<(Index, bool)> {
     let root = fs::canonicalize(root)?;
     // Fails here if the root itself cannot be read.
     fs::read_dir(&root)?;
@@ -134,13 +154,14 @@ fn run(root: &Path, mounts: &[PathBuf], old: Option<&Old>) -> io::Result<(Index,
         }],
         reading: 0,
         changed: false,
+        seen: Instant::now(),
     });
     let more = Condvar::new();
     std::thread::scope(|scope| {
         for _ in 0..THREADS {
             scope.spawn(|| {
                 lower_priority();
-                work(&shared, &more, &mounts, old);
+                work(&shared, &more, &mounts, old, watch);
             });
         }
     });
@@ -152,7 +173,13 @@ fn run(root: &Path, mounts: &[PathBuf], old: Option<&Old>) -> io::Result<(Index,
     Ok((index, shared.changed))
 }
 
-fn work(shared: &Mutex<Shared>, more: &Condvar, mounts: &HashSet<&Path>, old: Option<&Old>) {
+fn work(
+    shared: &Mutex<Shared>,
+    more: &Condvar,
+    mounts: &HashSet<&Path>,
+    old: Option<&Old>,
+    watch: Option<Watch>,
+) {
     let mut state = shared.lock().expect("no walker panicked");
     loop {
         let Some(job) = state.queue.pop() else {
@@ -183,6 +210,17 @@ fn work(shared: &Mutex<Shared>, more: &Condvar, mounts: &HashSet<&Path>, old: Op
         }
         state.reading -= 1;
         more.notify_all();
+        if let Some((every, seen)) = watch
+            && state.seen.elapsed() >= every
+        {
+            state.seen = Instant::now();
+            // Entries come after their folders, so a part of them is an index.
+            let mut copy = state.index.clone();
+            drop(state);
+            copy.stamps.clear();
+            seen(copy);
+            state = shared.lock().expect("no walker panicked");
+        }
     }
 }
 
@@ -556,6 +594,25 @@ mod tests {
         tree.file("in/more");
         let new = refresh(&now, &[]).unwrap().unwrap();
         assert_eq!(listed(&new), listed(&walk(&tree.0, &[]).unwrap()));
+    }
+
+    #[test]
+    fn a_first_walk_hands_out_what_it_has() {
+        let tree = Tree::new();
+        tree.file("a/b/c");
+        tree.file("d/e");
+        let parts = Mutex::new(Vec::new());
+        let index = walk_watched(&tree.0, &[], Duration::ZERO, &|part| {
+            let paths: Vec<_> = (0..part.len() as u32).map(|id| part.path(id)).collect();
+            parts.lock().unwrap().push(paths);
+        })
+        .unwrap();
+        let parts = parts.into_inner().unwrap();
+        assert!(!parts.is_empty());
+        let all: Vec<_> = (0..index.len() as u32).map(|id| index.path(id)).collect();
+        for part in parts {
+            assert_eq!(part, all[..part.len()]);
+        }
     }
 
     #[test]

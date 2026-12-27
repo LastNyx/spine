@@ -1,11 +1,13 @@
 //! The big folder name: Anybody outlines, sized and widened to fill the column.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    Bounds, FillOptions, FillRule, IntoElement, Path, PathBuilder, PathStyle, Pixels, Point,
-    SharedString, Styled, canvas, div, point, prelude::*, px, rgb,
+    Bounds, ContentMask, FillOptions, FillRule, FontWeight, IntoElement, Path, PathBuilder,
+    PathStyle, Pixels, Point, SharedString, Styled, TextAlign, TextRun, canvas, div, fill, point,
+    prelude::*, px, rgb,
 };
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
@@ -288,6 +290,131 @@ pub fn title(text: SharedString, cache: Rc<RefCell<Cache>>, color: u32) -> impl 
                 for path in cache.borrow_mut().paths(&text, bounds) {
                     window.paint_path(path.clone(), rgb(color));
                 }
+            },
+        )
+        .size_full(),
+    )
+}
+
+/// The colours of the search field.
+#[derive(Clone, Copy)]
+pub struct FieldColors {
+    pub text: u32,
+    pub hint: u32,
+    pub caret: u32,
+    pub selection: u32,
+}
+
+/// The title as a line being typed.
+pub struct Field {
+    pub text: SharedString,
+    /// Shown, dimmed, while there is no text.
+    pub hint: SharedString,
+    /// Byte positions in `text`.
+    pub caret: usize,
+    pub selection: Range<usize>,
+    /// What an input method is still composing, underlined.
+    pub marked: Option<Range<usize>>,
+}
+
+/// How far a line `width` wide moves left so that the caret at `caret` stays
+/// within `column`.
+fn shift(caret: f32, width: f32, column: f32) -> f32 {
+    if width <= column {
+        0.0
+    } else {
+        (caret - column + CARET).max(0.0)
+    }
+}
+
+const CARET: f32 = 3.0;
+/// The size of the text font, for what Anybody cannot draw.
+const PLAIN_SIZE: f32 = 46.0;
+
+/// The typed text in the title block, stretched like a title, with its caret.
+pub fn field(field: Field, colors: FieldColors) -> impl IntoElement {
+    let block = div().w_full().h(px(HEIGHT)).flex_shrink_0();
+    block.child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                let column = f32::from(bounds.size.width);
+                let hint = field.text.is_empty();
+                let text = if hint { &field.hint } else { &field.text };
+                let color = rgb(if hint { colors.hint } else { colors.text });
+                // Emoji and other letters Anybody lacks: the text font, which
+                // falls back to the system's.
+                let plain = (!covers(text)).then(|| {
+                    let mut face = window.text_style().font();
+                    face.weight = FontWeight::BOLD;
+                    let run = TextRun {
+                        len: text.len(),
+                        font: face,
+                        color: color.into(),
+                        ..Default::default()
+                    };
+                    window
+                        .text_system()
+                        .shape_line(text.clone(), px(PLAIN_SIZE), &[run], None)
+                });
+                let sized = fit(text, column, MAX_SIZE);
+                let x = |at: usize| match &plain {
+                    Some(line) => f32::from(line.x_for_index(at)),
+                    None => text_width(&text[..at], sized),
+                };
+                let size = if plain.is_some() {
+                    PLAIN_SIZE
+                } else {
+                    sized.size
+                };
+                let height = CAP_HEIGHT * size;
+                let baseline = (HEIGHT + height) / 2.0;
+                let caret = if hint { 0.0 } else { x(field.caret) };
+                let origin = bounds.origin - point(px(shift(caret, x(text.len()), column)), px(0.));
+                // A bar from `from` to `to`, `top` below the block's top.
+                let bar = |from: f32, to: f32, top: f32, tall: f32| {
+                    Bounds::new(
+                        origin + point(px(from), px(top)),
+                        gpui::size(px(to - from), px(tall)),
+                    )
+                };
+                let top = baseline - height - 6.0;
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    if !hint && !field.selection.is_empty() {
+                        let (from, to) = (x(field.selection.start), x(field.selection.end));
+                        window.paint_quad(fill(
+                            bar(from, to, top, height + 12.0),
+                            rgb(colors.selection),
+                        ));
+                    }
+                    match &plain {
+                        Some(line) => {
+                            let tall = px(PLAIN_SIZE * 1.3);
+                            let at = origin + point(px(0.), (px(HEIGHT) - tall) / 2.0);
+                            if let Err(error) =
+                                line.paint(at, tall, TextAlign::Left, None, window, cx)
+                            {
+                                eprintln!("title: {error}");
+                            }
+                        }
+                        None => {
+                            let start = origin + point(px(0.), px(baseline));
+                            for glyph in outlines(text, sized) {
+                                if let Some(path) = path(&glyph, start) {
+                                    window.paint_path(path, color);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(marked) = field.marked.clone().filter(|_| !hint) {
+                        let (from, to) = (x(marked.start), x(marked.end));
+                        window.paint_quad(fill(bar(from, to, baseline + 5.0, 2.0), color));
+                    }
+                    window.paint_quad(fill(
+                        bar(caret, caret + CARET, top, height + 12.0),
+                        rgb(colors.caret),
+                    ));
+                });
             },
         )
         .size_full(),
