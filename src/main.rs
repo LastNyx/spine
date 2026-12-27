@@ -1,3 +1,4 @@
+mod archive;
 mod bench;
 mod dnd;
 mod frame;
@@ -5,16 +6,19 @@ mod index;
 mod listing;
 mod mosaic;
 mod open;
+mod pdf;
 mod places;
 mod preview;
 mod preview_cache;
 mod reader;
+mod sandbox;
 mod search;
 mod selection;
 mod stage;
 mod tabs;
 mod title;
 mod ui;
+mod video;
 mod watch;
 
 use std::borrow::Cow;

@@ -4686,6 +4686,7 @@ dependencies = [
  "md-5",
  "notify",
  "rayon",
+ "resvg",
  "rustix",
  "skrifa 0.40.0",
 ]

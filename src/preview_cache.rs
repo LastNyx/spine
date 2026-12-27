@@ -84,12 +84,31 @@ impl Store {
         Some(Entry(self.dir.join(name)))
     }
 
+    /// Where the contact sheet of a video belongs, beside its small version.
+    pub fn sheet_entry(&self, path: &Path) -> Option<Entry> {
+        let Entry(small) = self.entry(path)?;
+        let mut digest = Md5::new();
+        digest.update(small.file_name()?.as_bytes());
+        digest.update(b"sheet");
+        let name: String = digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Some(Entry(self.dir.join(name)))
+    }
+
     pub fn holds(&self, entry: &Entry) -> bool {
         self.is_ours() && fs::symlink_metadata(&entry.0).is_ok_and(|metadata| metadata.is_file())
     }
 
     /// The small version, marked as used now.
     pub fn load(&self, entry: &Entry) -> Option<DynamicImage> {
+        self.load_within(entry, SIDE)
+    }
+
+    /// `load` of a picture stored with a longest side of `most`.
+    pub fn load_within(&self, entry: &Entry, most: u32) -> Option<DynamicImage> {
         if !self.is_ours() {
             return None;
         }
@@ -108,8 +127,8 @@ impl Store {
             .with_guessed_format()
             .ok()?;
         let mut limits = Limits::default();
-        limits.max_image_width = Some(SIDE);
-        limits.max_image_height = Some(SIDE);
+        limits.max_image_width = Some(most);
+        limits.max_image_height = Some(most);
         reader.limits(limits);
         let picture = reader.decode().ok()?;
         // Only decides what is trimmed first.
@@ -119,6 +138,11 @@ impl Store {
 
     /// Stores `picture`, shrunk to `SIDE`, under `entry`.
     pub fn save(&self, entry: &Entry, picture: &DynamicImage) -> io::Result<()> {
+        self.save_within(entry, picture, SIDE)
+    }
+
+    /// `save` with a longest side of `most`.
+    pub fn save_within(&self, entry: &Entry, picture: &DynamicImage, most: u32) -> io::Result<()> {
         static MADE: AtomicUsize = AtomicUsize::new(0);
         let mut folders = fs::DirBuilder::new();
         folders.mode(0o700).recursive(true);
@@ -130,8 +154,8 @@ impl Store {
             }
         }
         let shrunk;
-        let picture = if picture.width() > SIDE || picture.height() > SIDE {
-            shrunk = picture.thumbnail(SIDE, SIDE);
+        let picture = if picture.width() > most || picture.height() > most {
+            shrunk = picture.thumbnail(most, most);
             &shrunk
         } else {
             picture
