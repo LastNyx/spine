@@ -365,6 +365,11 @@ impl Date {
 
     /// `seconds` since 1970 on the local clock.
     pub fn local(seconds: i64) -> Option<Date> {
+        Date::local_to_the_second(seconds).map(|(date, _)| date)
+    }
+
+    /// `local`, and the second of the minute.
+    pub fn local_to_the_second(seconds: i64) -> Option<(Date, u32)> {
         /// `struct tm` of glibc and musl.
         #[repr(C)]
         struct Tm {
@@ -393,13 +398,14 @@ impl Date {
             }
             out.assume_init()
         };
-        Some(Date {
+        let date = Date {
             year: tm.year.checked_add(1900)?,
             month: tm.mon as u32 + 1,
             day: tm.mday as u32,
             hour: tm.hour as u32,
             minute: tm.min as u32,
-        })
+        };
+        Some((date, tm.sec as u32))
     }
 }
 

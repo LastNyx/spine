@@ -43,13 +43,16 @@ pub enum Op {
 }
 
 /// Stands before each such call; does nothing outside tests.
-fn gate(_op: Op, _path: &Path) -> io::Result<()> {
+pub(super) fn gate(_op: Op, _path: &Path) -> io::Result<()> {
     #[cfg(test)]
     inject::check(_op, _path)?;
     Ok(())
 }
 
-fn failed<E: Into<io::Error>>(doing: &'static str, path: &Path) -> impl FnOnce(E) -> Error {
+pub(super) fn failed<E: Into<io::Error>>(
+    doing: &'static str,
+    path: &Path,
+) -> impl FnOnce(E) -> Error {
     let path = path.to_path_buf();
     move |error| Error::Io {
         doing,
@@ -58,11 +61,11 @@ fn failed<E: Into<io::Error>>(doing: &'static str, path: &Path) -> impl FnOnce(E
     }
 }
 
-fn errno(error: &io::Error) -> Option<Errno> {
+pub(super) fn errno(error: &io::Error) -> Option<Errno> {
     Errno::from_io_error(error)
 }
 
-fn parent(path: &Path) -> &Path {
+pub(super) fn parent(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -70,11 +73,11 @@ fn parent(path: &Path) -> &Path {
 }
 
 /// Without a trailing slash, which would follow a link.
-fn plain(path: &Path) -> PathBuf {
+pub(super) fn plain(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-fn lstat(path: &Path) -> Result<Metadata, Error> {
+pub(super) fn lstat(path: &Path) -> Result<Metadata, Error> {
     fs::symlink_metadata(path).map_err(failed("look at", path))
 }
 
@@ -86,7 +89,7 @@ fn refuse_taken(target: &Path) -> Result<(), Error> {
     }
 }
 
-fn sync_dir(dir: &Path) -> Result<(), Error> {
+pub(super) fn sync_dir(dir: &Path) -> Result<(), Error> {
     gate(Op::Sync, dir)
         .and_then(|()| File::open(dir)?.sync_all())
         .map_err(failed("sync", dir))
@@ -110,7 +113,7 @@ fn refuse_into_itself(source: &Path, meta: &Metadata, target: &Path) -> Result<(
 }
 
 /// Removes a temporary file of ours.
-fn discard(temp: &Path, problems: &mut Vec<Problem>) {
+pub(super) fn discard(temp: &Path, problems: &mut Vec<Problem>) {
     let removed = gate(Op::Unlink, temp).and_then(|()| fs::remove_file(temp));
     if removed.is_err_and(|error| error.kind() != io::ErrorKind::NotFound) {
         problems.push(Problem {

@@ -3,6 +3,9 @@
 pub mod fs;
 #[cfg(test)]
 mod tests;
+pub mod trash;
+#[cfg(test)]
+mod trash_tests;
 
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -141,6 +144,13 @@ pub enum Change {
         path: PathBuf,
         copy: PathBuf,
     },
+    /// Now at `path` in a Trash folder, described by `info`.
+    Trashed {
+        from: PathBuf,
+        path: PathBuf,
+        info: PathBuf,
+        id: Identity,
+    },
 }
 
 impl Change {
@@ -151,7 +161,8 @@ impl Change {
             | Change::Created { path, .. }
             | Change::Moved { path, .. }
             | Change::RemovedSource { path, .. }
-            | Change::RemovedDir { path, .. } => path,
+            | Change::RemovedDir { path, .. }
+            | Change::Trashed { path, .. } => path,
         }
     }
 }
@@ -185,6 +196,11 @@ pub enum Error {
     IntoItself(PathBuf),
     /// The filesystem can neither rename without replacing nor link.
     NoAtomicPlace(PathBuf),
+    /// The file stays where it is.
+    TrashUnavailable {
+        path: PathBuf,
+        reason: String,
+    },
     Io {
         doing: &'static str,
         path: PathBuf,
@@ -205,6 +221,9 @@ impl std::fmt::Display for Error {
                 "{}: this filesystem cannot add a file without risk of replacing one",
                 path.display()
             ),
+            Error::TrashUnavailable { path, reason } => {
+                write!(f, "{} cannot go to the Trash: {reason}", path.display())
+            }
             Error::Io { doing, path, error } => {
                 write!(f, "cannot {doing} {}: {error}", path.display())
             }

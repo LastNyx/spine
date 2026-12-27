@@ -17,7 +17,7 @@ use super::fs::{self as ops, Op, inject, remove_moved_source};
 use super::*;
 
 /// A folder of the test's own, removed with it.
-struct Temp(PathBuf);
+pub(super) struct Temp(PathBuf);
 
 impl Temp {
     fn under(base: &Path) -> Temp {
@@ -28,11 +28,11 @@ impl Temp {
         Temp(dir)
     }
 
-    fn new() -> Temp {
+    pub(super) fn new() -> Temp {
         Temp::under(&std::env::temp_dir())
     }
 
-    fn at(&self, name: &str) -> PathBuf {
+    pub(super) fn at(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }
 }
@@ -55,7 +55,7 @@ impl Drop for Temp {
 }
 
 /// Every entry below `root` with what it holds.
-fn tree(root: &Path) -> BTreeMap<PathBuf, String> {
+pub(super) fn tree(root: &Path) -> BTreeMap<PathBuf, String> {
     fn walk(root: &Path, path: &Path, out: &mut BTreeMap<PathBuf, String>) {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return;
