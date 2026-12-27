@@ -1,0 +1,2376 @@
+//! The window's views.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use gpui::{
+    Context, Decorations, ExternalPaths, FocusHandle, Font, FontWeight, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, NavigationDirection, ObjectFit, RenderImage, ScrollEvent,
+    ScrollStrategy, SharedString, TextRun, UniformListScrollHandle, Window, div, font, img, point,
+    prelude::*, px, rgb, uniform_list,
+};
+use image::Frame;
+
+use crate::bench::{
+    Bench, OpenBench, Painted, StageBench, bench_frame, open_bench_frame, stage_bench_frame,
+};
+use crate::listing::{Date, Key, Row, Stat};
+use crate::mosaic::{self, Content, Face, Folder, Previews, Scan, Tile, Wanted};
+use crate::places::{self, Asking, Place};
+use crate::preview_cache::{self, Store, Warm};
+use crate::reader::{Reader, Update};
+use crate::selection::Typed;
+use crate::stage::{Job, Quality, Stage, Steps, Target, Text, Travel, View};
+use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
+use crate::watch::{Change, Follow, Watches};
+use crate::{Args, dnd, frame, listing, open, preview, stage, title, watch};
+
+const BACKGROUND: u32 = 0x0a0a0b;
+const RAISED: u32 = 0x161618;
+const TEXT: u32 = 0xf3f2ef;
+const DIM: u32 = 0xadacb1;
+const ACCENT: u32 = 0xff5a36;
+const ON_ACCENT: u32 = 0x160400;
+/// A selected row that is not the one the keyboard is on.
+const SELECTED: u32 = 0x3a1810;
+/// The miniature of a document, and the lines on it.
+const PAPER: u32 = 0xedebe4;
+const PAPER_LINES: u32 = 0x5b5a56;
+/// The shape of a folder without pictures to show.
+const FOLDER: u32 = 0x6b6a70;
+/// The size of a row's miniature.
+const MINI: (f32, f32) = (28.0, 20.0);
+/// How long the line at the bottom stays.
+const MESSAGE_FOR: Duration = Duration::from_secs(5);
+/// A mosaic's tile, and a folder's frame.
+const TILE: u32 = 0x1d1d20;
+const FRAME: u32 = 0x2b2b2f;
+/// Height of a line of text in a tile, and the space above the first.
+const TILE_LINE: f32 = 19.0;
+const TILE_TOP: f32 = 44.0;
+/// How long a folder that changed on disk waits to be counted again.
+const RESCAN_AFTER: Duration = Duration::from_secs(1);
+/// Paths the drop list shows before it only counts.
+const DROPPED_SHOWN: usize = 100;
+/// Width of the places column.
+const PLACES: f32 = 132.0;
+/// How often the free space of the drives is asked for.
+const SPACE_EVERY: Duration = Duration::from_secs(30);
+/// Width of the files column.
+const COLUMN: f32 = 430.0;
+const TAB_PADDING: f32 = 10.0;
+const TAB_TEXT: f32 = 13.0;
+const ROW_TEXT: f32 = 14.0;
+/// Space left and right of a row, between its parts, and for its size.
+const ROW_LEFT: f32 = 14.0;
+const ROW_RIGHT: f32 = 18.0;
+const ROW_GAP: f32 = 10.0;
+const SIZE_COLUMN: f32 = 68.0;
+const DATE_COLUMN: f32 = 82.0;
+/// How long after the last of repeated keyboard steps the sharp picture is
+/// decoded.
+const SETTLE: Duration = Duration::from_millis(80);
+
+/// The width of `text` on one line. It must hold no line break.
+fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
+    let run = TextRun {
+        len: text.len(),
+        font: face.clone(),
+        ..Default::default()
+    };
+    let line = window
+        .text_system()
+        .layout_line(text, px(size), &[run], None);
+    f32::from(line.width)
+}
+
+/// The stage's width and height.
+fn stage_size(window: &Window) -> (f32, f32) {
+    let viewport = window.viewport_size();
+    (
+        f32::from(viewport.width) - PLACES - COLUMN,
+        f32::from(viewport.height) - frame::HEIGHT,
+    )
+}
+
+/// A right-aligned size or date of a row.
+fn cell(width: f32, selected: bool) -> gpui::Div {
+    div()
+        .w(px(width))
+        .flex_shrink_0()
+        .flex()
+        .justify_end()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_size(px(13.))
+        .when(!selected, |d| d.text_color(rgb(DIM)))
+}
+
+/// How many entries the list holds, as far as it is read.
+fn item_count(count: usize) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{} item{plural}", listing::group(count))
+}
+
+/// What is said of more than one selected row, out of `total`.
+fn selection_text(selected: usize, total: usize, size: mosaic::Size) -> String {
+    let (selected, total) = (listing::group(selected), listing::group(total));
+    let shown = format!("{selected} of {total} selected");
+    if size.over && size.bytes == 0 {
+        shown
+    } else {
+        format!("{shown}, {}", size.text())
+    }
+}
+
+/// What the miniature of a row shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mini {
+    Folder,
+    Picture,
+    /// A document or text, told by its name alone.
+    Paper,
+    Other,
+}
+
+impl Mini {
+    fn of(row: &Row) -> Mini {
+        const DOCUMENTS: [&str; 34] = [
+            "c", "conf", "cpp", "css", "csv", "doc", "docx", "h", "html", "ini", "java", "js",
+            "json", "log", "md", "odp", "ods", "odt", "pdf", "ppt", "pptx", "py", "rs", "rtf",
+            "sh", "tex", "toml", "ts", "txt", "xls", "xlsx", "xml", "yaml", "yml",
+        ];
+        let path = Path::new(row.file_name());
+        if row.is_dir {
+            Mini::Folder
+        } else if stage::is_picture(path) {
+            Mini::Picture
+        } else if path.extension().is_some_and(|extension| {
+            DOCUMENTS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        }) {
+            Mini::Paper
+        } else {
+            Mini::Other
+        }
+    }
+
+    fn view(self, picture: Option<&Arc<RenderImage>>, on_accent: bool) -> gpui::Div {
+        let frame = div()
+            .w(px(MINI.0))
+            .h(px(MINI.1))
+            .flex_shrink_0()
+            .flex()
+            .justify_center()
+            .overflow_hidden();
+        match (self, picture) {
+            // A block with a tab: not to be taken for a picture still to come.
+            (Mini::Folder, None) => {
+                let colour = rgb(if on_accent { ON_ACCENT } else { FOLDER });
+                frame
+                    .flex_col()
+                    .py(px(1.))
+                    .child(div().w(px(12.)).h(px(4.)).flex_shrink_0().bg(colour))
+                    .child(div().w_full().flex_1().bg(colour))
+            }
+            (Mini::Folder | Mini::Picture, Some(picture)) => frame.child(
+                img(picture.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            ),
+            // Not loaded yet.
+            (Mini::Picture, None) => frame.bg(rgb(RAISED)),
+            (Mini::Paper, _) => frame.child(
+                div()
+                    .w(px(16.))
+                    .h_full()
+                    .py(px(4.))
+                    .px(px(3.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .bg(rgb(PAPER))
+                    .children((0..3).map(|_| div().h(px(1.)).bg(rgb(PAPER_LINES)))),
+            ),
+            (Mini::Other, _) => {
+                frame
+                    .border_2()
+                    .border_color(rgb(if on_accent { ON_ACCENT } else { DIM }))
+            }
+        }
+    }
+}
+
+/// The file a row drags.
+struct RowDrag {
+    path: PathBuf,
+    name: SharedString,
+}
+
+/// What follows the pointer while a row is dragged inside the window.
+struct DragName(SharedString);
+
+impl Render for DragName {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.))
+            .py(px(4.))
+            .bg(rgb(RAISED))
+            .text_color(rgb(TEXT))
+            .font_family("Spine Text")
+            .text_size(px(14.))
+            .child(self.0.clone())
+    }
+}
+
+/// The big name of a folder; a root has none, so it shows its path.
+fn folder_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Every parent of `path`, the root first.
+fn crumbs(path: &Path) -> Vec<(PathBuf, String)> {
+    let mut crumbs: Vec<_> = path
+        .ancestors()
+        .skip(1)
+        .map(|parent| (parent.to_path_buf(), folder_name(parent)))
+        .collect();
+    crumbs.reverse();
+    crumbs
+}
+
+/// Where a key moves the cursor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Motion {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Command {
+    /// With `true`, the selection stretches along.
+    Move(Motion, bool),
+    SelectAll,
+    SelectNone,
+    Open,
+    Parent,
+    Back,
+    Forward,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    ToggleHidden,
+    Reload,
+}
+
+/// What a key press asks for.
+fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> {
+    Some(match (control, alt, key) {
+        (true, false, "h") if !shift => Command::ToggleHidden,
+        (true, false, "t") if !shift => Command::NewTab,
+        (true, false, "w") if !shift => Command::CloseTab,
+        (true, false, "tab") if shift => Command::PreviousTab,
+        (true, false, "tab") => Command::NextTab,
+        (false, true, "left") => Command::Back,
+        (false, true, "right") => Command::Forward,
+        (false, true, "up") | (false, false, "backspace") => Command::Parent,
+        (false, false, "f5") => Command::Reload,
+        (false, false, "enter") => Command::Open,
+        (false, false, "up") => Command::Move(Motion::Up, shift),
+        (false, false, "down") => Command::Move(Motion::Down, shift),
+        (false, false, "pageup") => Command::Move(Motion::PageUp, shift),
+        (false, false, "pagedown") => Command::Move(Motion::PageDown, shift),
+        (false, false, "home") => Command::Move(Motion::Home, shift),
+        (false, false, "end") => Command::Move(Motion::End, shift),
+        (true, false, "a") if !shift => Command::SelectAll,
+        (false, false, "escape") => Command::SelectNone,
+        _ => return None,
+    })
+}
+
+pub struct Shell {
+    pub(crate) tabs: Tabs,
+    watches: Arc<Watches>,
+    /// `--rows`: every folder read makes up this many rows instead.
+    generated: Option<usize>,
+    /// Set until the first read starts the bench.
+    bench_scroll: bool,
+    title_cache: Rc<RefCell<title::Cache>>,
+    /// The handle of the list on screen.
+    scroll: UniformListScrollHandle,
+    /// The visit `scroll` was made for.
+    handle_of: Option<u64>,
+    /// The visit whose scroll position `scroll` holds.
+    shown: Option<u64>,
+    focus: FocusHandle,
+    /// `--sample`'s folder: rows may be dragged out of it and nowhere else.
+    sample: Option<PathBuf>,
+    pub(crate) stage: Stage<Arc<RenderImage>>,
+    travel: Travel,
+    /// Keyboard steps taken, and whether they come in a run still going on.
+    steps: u64,
+    stepping: bool,
+    pace: Steps,
+    /// Where the shared thumbnail cache and our preview store are.
+    pub(crate) cache_home: PathBuf,
+    /// The small versions still to make for the open folder.
+    pub(crate) warm: Warm,
+    /// Off while `--bench-stage` measures an empty preview store.
+    pub(crate) warming: bool,
+    /// The system's monospace family.
+    mono: SharedString,
+    number_cache: Rc<RefCell<title::Cache>>,
+    /// The picture the last frame put on the stage.
+    pub(crate) drawn: Option<(PathBuf, Quality)>,
+    /// Paths dropped on the window, with the visit and selection they arrived
+    /// at; they are shown until either changes.
+    dropped: Option<(u64, Option<OsString>, Vec<PathBuf>)>,
+    /// What the last frame's list showed, for `--bench-open`.
+    pub(crate) painted: Option<Painted>,
+    /// Set until the first read starts the bench.
+    bench_stage: bool,
+    strip: Strip,
+    /// A press on the top row that becomes a window move if the pointer moves.
+    moving: bool,
+    places: Vec<Place>,
+    /// Free bytes of the drives that have answered.
+    free: HashMap<PathBuf, u64>,
+    asking: Asking,
+    /// Changes seen on disk; the mosaic reads again after one.
+    changes: u64,
+    /// The stage shows a folder's mosaic.
+    mosaic_on: bool,
+    /// The folder the mosaic was last asked to show.
+    scan_wanted: Option<mosaic::Key>,
+    /// The scan last finished.
+    scanned: Option<mosaic::Key>,
+    scanning: bool,
+    /// The folder on the stage and what it holds; `None` inside if it may not
+    /// be looked into.
+    mosaic: Option<(PathBuf, Option<Folder>)>,
+    tiles: Vec<Tile>,
+    previews: Previews<Arc<RenderImage>>,
+    tile_numbers: Vec<Rc<RefCell<title::Cache>>>,
+    /// The visit and revision the mosaic of selected files was made for.
+    picked_shown: Option<(u64, u64)>,
+    /// The folders among them are still to be looked into.
+    to_look: bool,
+    /// They are being looked into, one selection at a time.
+    looking: bool,
+    /// The miniatures of the rows on screen.
+    row_previews: Previews<Arc<RenderImage>>,
+    typed: Typed,
+    /// The line at the bottom, and how many there have been.
+    message: Option<SharedString>,
+    messages: u64,
+}
+
+impl Shell {
+    pub fn new(args: Args, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        // Breadcrumbs need every parent of a relative path.
+        let path = std::path::absolute(&args.path).unwrap_or(args.path);
+        let mut shell = Shell {
+            tabs: Tabs::new(path),
+            watches: Arc::new(Watches::new()),
+            generated: args.rows,
+            bench_scroll: args.bench_scroll,
+            title_cache: Rc::default(),
+            scroll: UniformListScrollHandle::new(),
+            handle_of: None,
+            shown: None,
+            focus,
+            sample: None,
+            stage: Stage::default(),
+            travel: Travel::default(),
+            steps: 0,
+            stepping: false,
+            pace: Steps::default(),
+            cache_home: preview::cache_home(),
+            warm: Warm::default(),
+            warming: !args.cold,
+            mono: "DejaVu Sans Mono".into(),
+            number_cache: Rc::default(),
+            drawn: None,
+            dropped: None,
+            painted: None,
+            bench_stage: args.bench_stage,
+            strip: Strip::default(),
+            moving: false,
+            places: Vec::new(),
+            free: HashMap::new(),
+            asking: Asking::default(),
+            changes: 0,
+            mosaic_on: false,
+            scan_wanted: None,
+            scanned: None,
+            scanning: false,
+            mosaic: None,
+            tiles: Vec::new(),
+            previews: Previews::default(),
+            tile_numbers: Vec::new(),
+            picked_shown: None,
+            to_look: false,
+            looking: false,
+            row_previews: Previews::default(),
+            typed: Typed::default(),
+            message: None,
+            messages: 0,
+        };
+        if args.sample {
+            shell.sample = Some(shell.tabs.active().path().to_path_buf());
+        }
+        // An empty preview store of its own, hidden in the sample folder.
+        if args.cold {
+            shell.cache_home = shell.tabs.active().path().join(".cache");
+        }
+        shell.trim_previews(cx);
+        if args.bench_open {
+            open_bench_frame(cx.entity(), OpenBench::starting_now(), window);
+        }
+        shell.start_reads(window, cx);
+        shell.follow_places(cx);
+        shell.find_monospace(cx);
+        shell
+    }
+
+    /// Brings the preview store back under its limit, off the UI thread.
+    fn trim_previews(&self, cx: &mut Context<Self>) {
+        let store = Store::under(&self.cache_home);
+        cx.background_spawn(async move { store.trim(preview_cache::LIMIT) })
+            .detach();
+    }
+
+    /// Follows which folder is open, and makes its missing small versions.
+    fn warm_up(&mut self, cx: &mut Context<Self>) {
+        let tab = self.tabs.active();
+        self.warm.open(tab.visit());
+        // Made-up rows have no files behind them.
+        if self.generated.is_some() || !self.warming {
+            return;
+        }
+        if self.warm.wants_first()
+            && let Some(Ok(rows)) = tab.rows()
+            && rows.listed
+        {
+            let first = rows
+                .shown
+                .iter()
+                .filter(|row| Mini::of(row) == Mini::Picture)
+                .take(preview_cache::FIRST)
+                .map(|row| row.file_name().to_os_string())
+                .collect();
+            self.warm.set_first(first);
+        }
+        let folder = tab.path().to_path_buf();
+        for name in self.warm.next() {
+            let (path, cache) = (folder.join(name), self.cache_home.clone());
+            let make = cx.background_spawn(async move { preview::make_small(&path, &cache) });
+            cx.spawn(async move |this, cx| {
+                make.await;
+                this.update(cx, |this, cx| {
+                    this.warm.finished();
+                    this.warm_up(cx);
+                    if this.warm.is_idle() {
+                        this.trim_previews(cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Asks for the system's monospace family, off the UI thread.
+    fn find_monospace(&self, cx: &mut Context<Self>) {
+        let find = cx.background_spawn(async { preview::monospace_family() });
+        cx.spawn(async move |this, cx| {
+            let Some(family) = find.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.mono = family.into();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Keeps the places column and its free space up to date.
+    fn follow_places(&self, cx: &mut Context<Self>) {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|config| config.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        let feed = places::follow(home, config);
+        cx.spawn(async move |this, cx| {
+            loop {
+                let places = feed.next().await;
+                let updated = this.update(cx, |this, cx| {
+                    this.free
+                        .retain(|path, _| places.iter().any(|place| place.path == *path));
+                    this.places = places;
+                    this.measure(cx);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SPACE_EVERY).await;
+                if this.update(cx, |this, cx| this.measure(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Asks every drive for its free space, off the UI thread.
+    fn measure(&self, cx: &mut Context<Self>) {
+        for drive in self.places.iter().filter(|place| place.drive) {
+            let (asking, path) = (self.asking.clone(), drive.path.clone());
+            cx.spawn(async move |this, cx| {
+                let asked = path.clone();
+                let ask = cx.background_spawn(async move {
+                    asking.ask(&asked, places::TIMEOUT, places::free_space)
+                });
+                let free = ask.await;
+                this.update(cx, |this, cx| {
+                    let before = match free {
+                        Some(free) => this.free.insert(path, free),
+                        None => this.free.remove(&path),
+                    };
+                    if before != free {
+                        cx.notify();
+                    }
+                })
+            })
+            .detach();
+        }
+    }
+
+    /// The column of places, the one holding the open folder in bold.
+    fn places_column(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let current = places::current(&self.places, self.tabs.active().path());
+        let first_drive = self.places.iter().position(|place| place.drive);
+        let mut column = div()
+            .id("places")
+            .w(px(PLACES))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .pt(px(17.))
+            .pb(px(9.))
+            .pl(px(20.))
+            .pr(px(8.));
+        for (ix, place) in self.places.iter().enumerate() {
+            let bold = current == Some(ix);
+            let free = self.free.get(&place.path);
+            let (here, behind) = (place.path.clone(), place.path.clone());
+            column = column.child(
+                div()
+                    .id(("place", ix))
+                    .min_h(px(28.))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .when(first_drive == Some(ix), |d| d.mt(px(16.)))
+                    .text_color(rgb(if bold { TEXT } else { DIM }))
+                    .hover(|d| d.text_color(rgb(TEXT)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            if this.tabs.active().path() != here {
+                                let path = here.clone();
+                                this.change(window, cx, |tabs| tabs.navigate(path));
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            let path = behind.clone();
+                            this.change(window, cx, |tabs| tabs.open_path_in_background(path));
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .when(bold, |d| d.font_weight(FontWeight::BOLD))
+                            .child(place.name.replace(char::is_control, " ")),
+                    )
+                    .children(free.map(|&free| {
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgb(DIM))
+                            .child(format!("{} free", listing::format_size(free)))
+                    })),
+            );
+        }
+        column
+    }
+
+    /// Reads, off the UI thread, every folder the tabs have asked for, and then
+    /// keeps each up to date until its tab moves on.
+    fn start_reads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (visit, path) in self.tabs.take_reads() {
+            let Some(ticket) = self.tabs.ticket(visit) else {
+                continue;
+            };
+            let order = self.tabs.order();
+            let mut reader = match self.generated {
+                Some(count) => Reader::generated(count, order, ticket.clone()),
+                None => Reader::new(path.clone(), order, ticket.clone()),
+            };
+            // Made-up rows have no folder to watch.
+            let watches = self.generated.is_none().then(|| self.watches.clone());
+            cx.spawn_in(window, async move |this, cx| {
+                // Watched before it is read, so that no change falls between.
+                let follow = match watches {
+                    Some(watches) => {
+                        let ticket = ticket.clone();
+                        let set =
+                            cx.background_spawn(async move { Follow::new(watches, path, ticket) });
+                        Some(set.await)
+                    }
+                    None => None,
+                };
+                loop {
+                    let load = cx.background_spawn(async move {
+                        let update = reader.next();
+                        (reader, update)
+                    });
+                    let (back, update) = load.await;
+                    reader = back;
+                    let Some(update) = update else {
+                        break;
+                    };
+                    let applied = this.update_in(cx, |this, window, cx| {
+                        this.apply_read(visit, update, window, cx)
+                    });
+                    if !matches!(applied, Ok(true)) {
+                        break;
+                    }
+                }
+                let Some(mut follow) = follow else {
+                    return;
+                };
+                loop {
+                    ticket.changes.ready().await;
+                    cx.background_executor().timer(watch::WINDOW).await;
+                    let collect = cx.background_spawn(async move {
+                        let change = follow.collect();
+                        (follow, change)
+                    });
+                    let (back, change) = collect.await;
+                    follow = back;
+                    let Some(change) = change else {
+                        break;
+                    };
+                    let applied =
+                        this.update_in(cx, |this, _, cx| this.apply_change(visit, change, cx));
+                    if !matches!(applied, Ok(true)) {
+                        break;
+                    }
+                }
+                // Dropping the watch waits for the watcher's thread.
+                cx.background_spawn(async move { drop(follow) }).await;
+            })
+            .detach();
+        }
+    }
+
+    /// Takes what has changed on disk. Returns false if the tab is gone.
+    fn apply_change(&mut self, visit: u64, change: Change, cx: &mut Context<Self>) -> bool {
+        self.save_scroll();
+        if !self.tabs.apply_change(visit, change) {
+            return false;
+        }
+        self.put_scroll();
+        if visit == self.tabs.active().visit() {
+            self.changes += 1;
+        }
+        cx.notify();
+        true
+    }
+
+    /// Takes one batch of a read. Returns false if no tab wants more.
+    fn apply_read(
+        &mut self,
+        visit: u64,
+        update: Result<Update, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let over = update.as_ref().map_or(true, |update| update.done);
+        if (self.bench_scroll || self.bench_stage)
+            && let Err(error) = &update
+        {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        self.save_scroll();
+        if !self.tabs.apply(visit, update) {
+            return false;
+        }
+        self.put_scroll();
+        // These benches measure a whole list.
+        if over && std::mem::take(&mut self.bench_scroll) {
+            bench_frame(cx.entity(), Bench::default(), window);
+        }
+        if over && std::mem::take(&mut self.bench_stage) {
+            stage_bench_frame(cx.entity(), StageBench::default(), window);
+        }
+        cx.notify();
+        true
+    }
+
+    /// The error shown in place of the active tab's list.
+    pub(crate) fn read_error(&self) -> Option<&str> {
+        self.tabs
+            .active()
+            .rows()?
+            .as_ref()
+            .err()
+            .map(String::as_str)
+    }
+
+    /// Points the stage at the selection, at the size it has now.
+    fn sync_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.tabs.active();
+        // While a folder is read, the stage stays as it is.
+        let Some(rows) = tab.rows() else {
+            return;
+        };
+        // Several files are shown as a mosaic, by `sync_mosaic`.
+        if tab.several() {
+            for job in self.stage.want(Target::Nothing, Vec::new(), self.stepping) {
+                self.start(job, window, cx);
+            }
+            return;
+        }
+        let row = tab
+            .selected()
+            .and_then(|ix| rows.as_ref().ok().and_then(|rows| rows.get(ix)));
+        // Nor while the selected file, or its size, is still to come.
+        let coming = tab.selected_name().is_some() && row.is_none() && tab.reading();
+        if coming || row.is_some_and(|row| row.stat == Stat::Pending) {
+            if let Some(name) = tab.selected_name() {
+                self.stage.leave(&tab.path().join(name));
+            }
+            return;
+        }
+        let scale = window.scale_factor();
+        let device = |length: f32| (length * scale).round().max(1.0) as u32;
+        let (width, height) = stage_size(window);
+        let size = (device(width), device(height));
+        let target = Target::of(tab.path(), row, size);
+        let mut ahead = Vec::new();
+        if let (Target::Picture(_), Some(at), Ok(rows)) = (&target, tab.selected(), rows) {
+            self.travel.to(at);
+            ahead = stage::neighbours(rows.len(), at, self.travel.backwards, |ix| {
+                let row = rows.get(ix).filter(|row| row.stat == Stat::Done);
+                match Target::of(tab.path(), row, size) {
+                    Target::Picture(picture) => Some(picture),
+                    _ => None,
+                }
+            });
+        }
+        for job in self.stage.want(target, ahead, self.stepping) {
+            self.start(job, window, cx);
+        }
+    }
+
+    /// Points the mosaic at the open or selected folder, lays it out and asks
+    /// for the previews of its tiles.
+    fn sync_mosaic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.tabs.active();
+        // While a folder is read, the stage stays as it is.
+        let Some(rows) = tab.rows() else {
+            return;
+        };
+        let row = tab
+            .selected()
+            .and_then(|ix| rows.as_ref().ok().and_then(|rows| rows.get(ix)));
+        let folder = match row {
+            Some(row) => row.is_dir,
+            // The open folder waits until it is read.
+            None if tab.reading() && !tab.several() => return,
+            None => true,
+        };
+        let several = tab.several();
+        // A mosaic of selected files is no folder's: it goes at once.
+        if !several && self.picked_shown.take().is_some() {
+            self.mosaic = None;
+        }
+        // Made-up rows have no folder behind them.
+        match rows {
+            Ok(_) if several => {
+                self.mosaic_on = self.generated.is_none();
+                self.scan_wanted = None;
+                self.scanned = None;
+                let made = (tab.visit(), tab.revision());
+                if self.picked_shown != Some(made) {
+                    let mut picked = Folder::of_rows(tab.picked());
+                    if let Some((base, Some(before))) = &self.mosaic
+                        && base == tab.path()
+                        && before.picked
+                    {
+                        picked.keep(before);
+                    }
+                    self.to_look = true;
+                    self.mosaic = Some((tab.path().to_path_buf(), Some(picked)));
+                    self.picked_shown = Some(made);
+                }
+            }
+            Ok(rows) if folder && self.generated.is_none() => {
+                self.mosaic_on = true;
+                self.scan_wanted = Some(mosaic::Key {
+                    open: tab.path().to_path_buf(),
+                    selected: row.map(|row| row.file_name().to_os_string()),
+                    hidden: rows.show_hidden(),
+                    revision: self.changes,
+                });
+            }
+            _ => {
+                self.mosaic_on = false;
+                self.scan_wanted = None;
+                self.scanned = None;
+                self.mosaic = None;
+            }
+        }
+        // A held arrow key passes folders by; they are not all read.
+        if !self.stepping {
+            self.scan(window, cx);
+            self.look(window, cx);
+        }
+
+        let (width, height) = stage_size(window);
+        self.tiles = match &self.mosaic {
+            Some((_, Some(folder))) => mosaic::tiles(folder, width, height),
+            _ => Vec::new(),
+        };
+        self.tile_numbers.resize_with(self.tiles.len(), Rc::default);
+        let scale = window.scale_factor();
+        let device = |length: f32| (length * scale).round().max(1.0) as u32;
+        let base = self.mosaic.as_ref().map(|(base, _)| base.as_path());
+        let files = self.tiles.iter().filter_map(|tile| {
+            let name = tile.name.as_ref()?;
+            if tile.face != Face::File {
+                return None;
+            }
+            let path = base?.join(&tile.within).join(name);
+            let picture = stage::is_picture(&path);
+            if !picture && !mosaic::reads_text(tile.rect) {
+                return None;
+            }
+            Some(Wanted {
+                path,
+                len: tile.size?.bytes,
+                size: if picture {
+                    (device(tile.rect.w), device(tile.rect.h))
+                } else {
+                    (0, 0)
+                },
+                picture,
+            })
+        });
+        // The pictures a folder tile shows, two beside each other at most.
+        let in_folders = self.tiles.iter().flat_map(|tile| {
+            let folder = base
+                .zip(tile.name.as_ref())
+                .map(|(base, name)| base.join(&tile.within).join(name));
+            let count = tile.pictures.len();
+            let columns = count.clamp(1, 2);
+            let size = (
+                device(tile.rect.w / columns as f32),
+                device(tile.rect.h / count.div_ceil(columns).max(1) as f32),
+            );
+            tile.pictures.iter().filter_map(move |(name, len)| {
+                Some(Wanted {
+                    path: folder.as_ref()?.join(name),
+                    len: *len,
+                    size,
+                    picture: true,
+                })
+            })
+        });
+        let wanted = files.chain(in_folders).collect();
+        let (jobs, free) = self.previews.want(wanted);
+        for image in free {
+            cx.drop_image(image, Some(window));
+        }
+        for job in jobs {
+            self.preview(job, false, window, cx);
+        }
+    }
+
+    /// Asks for the miniatures of the pictures and folders among the rows on
+    /// screen.
+    fn row_pictures(&mut self, rows: &[Row], window: &mut Window, cx: &mut Context<Self>) {
+        // Made-up rows have no files behind them.
+        if self.generated.is_some() {
+            return;
+        }
+        self.warm.open(self.tabs.active().visit());
+        self.warm.see(
+            rows.iter()
+                .filter(|row| Mini::of(row) == Mini::Picture)
+                .map(|row| row.file_name().to_os_string())
+                .collect(),
+        );
+        self.warm_up(cx);
+        let folder = self.tabs.active().path();
+        let scale = window.scale_factor();
+        let device = |length: f32| (length * scale).round().max(1.0) as u32;
+        let wanted = rows
+            .iter()
+            .filter(|row| {
+                row.stat == Stat::Done && matches!(Mini::of(row), Mini::Picture | Mini::Folder)
+            })
+            .map(|row| Wanted {
+                path: folder.join(row.file_name()),
+                // A folder has no size; its time tells when to look again.
+                len: if row.is_dir {
+                    row.modified.unwrap_or(0) as u64
+                } else {
+                    row.size
+                },
+                size: (device(MINI.0), device(MINI.1)),
+                // Of a row, what is no picture is a folder.
+                picture: !row.is_dir,
+            })
+            .collect();
+        let (jobs, free) = self.row_previews.want(wanted);
+        for image in free {
+            cx.drop_image(image, Some(window));
+        }
+        for job in jobs {
+            self.preview(job, true, window, cx);
+        }
+    }
+
+    /// Looks into the folders of the selection's mosaic, off the UI thread.
+    fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.looking || !self.to_look || !self.mosaic_on {
+            return;
+        }
+        let (Some(made), Some((base, Some(folder)))) = (self.picked_shown, &self.mosaic) else {
+            return;
+        };
+        let (base, names) = (base.clone(), folder.folder_names());
+        self.to_look = false;
+        if names.is_empty() {
+            return;
+        }
+        let tab = self.tabs.active();
+        let rows = tab.rows().and_then(|rows| rows.as_ref().ok());
+        let hidden = rows.is_some_and(|rows| rows.show_hidden());
+        self.looking = true;
+        let look = cx.background_spawn(async move { mosaic::look_into(&base, names, hidden) });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = look.await;
+            this.update(cx, |this, cx| {
+                this.looking = false;
+                // Dropped if the selection has changed meanwhile.
+                if this.picked_shown == Some(made)
+                    && let Some((_, Some(folder))) = &mut this.mosaic
+                {
+                    folder.fill(found);
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    /// Reads the wanted folder off the UI thread, one scan at a time.
+    fn scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.scan_wanted.clone() else {
+            return;
+        };
+        if self.scanning || self.scanned.as_ref() == Some(&key) {
+            return;
+        }
+        self.scanning = true;
+        // The folder is shown complete already: it is replaced only by another
+        // complete count, so that no tile jumps while this one runs.
+        let refresh = self
+            .scanned
+            .as_ref()
+            .is_some_and(|scanned| scanned.same_folder(&key));
+        let mut scan = Scan::new(key);
+        cx.spawn_in(window, async move |this, cx| {
+            if refresh {
+                cx.background_executor().timer(RESCAN_AFTER).await;
+            }
+            let mut latest = None;
+            loop {
+                let step = cx.background_spawn(async move {
+                    let folder = scan.next();
+                    (scan, folder)
+                });
+                let (back, folder) = step.await;
+                scan = back;
+                let more = this.update_in(cx, |this, window, cx| {
+                    let key = scan.key();
+                    // Dropped if the stage has moved on to another folder. A
+                    // change on disk lets this one finish and then reads again.
+                    let current = this
+                        .scan_wanted
+                        .as_ref()
+                        .is_some_and(|wanted| wanted.same_folder(key));
+                    match folder {
+                        Some(folder) if current => {
+                            if refresh {
+                                latest = Some(folder);
+                            } else {
+                                this.mosaic = Some((key.path(), folder));
+                                // No longer what an earlier scan finished with.
+                                this.scanned = None;
+                                cx.notify();
+                            }
+                            true
+                        }
+                        done => {
+                            this.scanning = false;
+                            if done.is_none() && current {
+                                if let Some(folder) = latest.take() {
+                                    this.mosaic = Some((key.path(), folder));
+                                    cx.notify();
+                                }
+                                this.scanned = Some(key.clone());
+                            }
+                            this.scan(window, cx);
+                            false
+                        }
+                    }
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Loads the preview of one tile, or of a row, off the UI thread.
+    fn preview(
+        &mut self,
+        wanted: Wanted,
+        of_row: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let job = wanted.clone();
+        let cache = self.cache_home.clone();
+        let load = cx.background_spawn(async move {
+            if of_row && !job.picture {
+                let pictures = mosaic::folder_pictures(&job.path);
+                preview::folder_miniature(&pictures, job.size, &cache)
+                    .map_or(Content::Number, |pixels| {
+                        Content::Picture(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
+                    })
+            } else if job.picture {
+                match preview::load(&job.path, job.size, Quality::Small, &cache) {
+                    Ok((_, pixels)) => {
+                        let image = RenderImage::new(vec![Frame::new(pixels)]);
+                        Content::Picture(Arc::new(image))
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        Content::Number
+                    }
+                }
+            } else {
+                preview::read_text(&job.path)
+                    .map_or(Content::Number, |lines| Content::Text(lines.into()))
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let content = load.await;
+            this.update_in(cx, |this, window, cx| {
+                let previews = if of_row {
+                    &mut this.row_previews
+                } else {
+                    &mut this.previews
+                };
+                if let Some(image) = previews.finish(&wanted, content) {
+                    cx.drop_image(image, Some(window));
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    /// Selects what a tile stands for, opening its folder if it is inside one.
+    fn reveal(
+        &mut self,
+        folder: PathBuf,
+        name: Option<OsString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut row = None;
+        self.change(window, cx, |tabs| row = tabs.reveal(folder, name));
+        if let Some(ix) = row {
+            self.shown = self.handle_of;
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
+        }
+    }
+
+    /// The treemap of the folder on the stage.
+    fn mosaic_view(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let area = div().relative().size_full().overflow_hidden();
+        let Some((base, folder)) = &self.mosaic else {
+            return area;
+        };
+        let note = |text: &'static str| {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(DIM))
+                .child(text)
+        };
+        match folder {
+            None => return area.child(note("Not looked into")),
+            Some(folder) if folder.count == 0 => return area.child(note("Empty")),
+            Some(_) => {}
+        }
+        area.children(
+            self.tiles
+                .iter()
+                .enumerate()
+                .flat_map(|(ix, tile)| self.tile(ix, tile, base, window, cx)),
+        )
+    }
+
+    /// What a folder tile without a frame shows: its pictures, or else how
+    /// many it holds.
+    fn folder_inside(&self, tile: &Tile, folder: &Path) -> gpui::Div {
+        let path = tile.name.as_ref().map(|name| folder.join(name));
+        let loaded: Vec<&Arc<RenderImage>> = tile
+            .pictures
+            .iter()
+            .filter_map(
+                |(name, _)| match self.previews.get(&path.as_ref()?.join(name)) {
+                    Some(Content::Picture(picture)) => Some(picture),
+                    _ => None,
+                },
+            )
+            .collect();
+        if !loaded.is_empty() {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .children(loaded.chunks(2).map(|row| {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .children(row.iter().map(|&picture| {
+                            div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                                img(picture.clone())
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                        }))
+                }));
+        }
+        let narrow = tile.rect.w < 80.0;
+        let text = match tile.holds {
+            Some(0) => "Empty".into(),
+            Some(count) if narrow => listing::group(count),
+            Some(count) => item_count(count),
+            // Not looked into: its size, if that much is known.
+            None => tile
+                .size
+                .map_or_else(|| "Folder".into(), mosaic::Size::text),
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(if narrow { 11.0 } else { TAB_TEXT }))
+            .child(text)
+    }
+
+    /// One tile and, over a frame, its lid.
+    fn tile(
+        &self,
+        ix: usize,
+        tile: &Tile,
+        base: &Path,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl Iterator<Item = gpui::Stateful<gpui::Div>> + use<> {
+        let rect = tile.rect;
+        let folder = base.join(&tile.within);
+        let name = tile.name.clone();
+        let shown = name.as_ref().map_or_else(String::new, |name| {
+            name.to_string_lossy().replace(char::is_control, " ")
+        });
+        let frame = tile.face == Face::Frame;
+        let size = tile.size.map_or_else(String::new, mosaic::Size::text);
+        let number = |text: String| {
+            div()
+                .absolute()
+                .top(px(10.))
+                .bottom(px(10.))
+                .left(px(10.))
+                .right(px(10.))
+                .child(title::number(
+                    text.into(),
+                    self.tile_numbers[ix].clone(),
+                    TEXT,
+                ))
+        };
+        let big = rect.w >= 64.0 && rect.h >= 70.0;
+        let content = name
+            .as_ref()
+            .and_then(|name| self.previews.get(&folder.join(name)));
+        let mut body = div()
+            .id(("tile", ix))
+            .absolute()
+            .left(px(rect.x))
+            .top(px(rect.y))
+            .w(px(rect.w))
+            .h(px(rect.h))
+            .overflow_hidden()
+            .bg(rgb(if frame || tile.face == Face::Folder {
+                FRAME
+            } else {
+                TILE
+            }))
+            .border_2()
+            .border_color(rgb(if tile.inner { FRAME } else { BACKGROUND }));
+        let chip = mosaic::chip(rect);
+        let narrow = rect.w < 110.0;
+        body = match (tile.face, content) {
+            (Face::More(rest), _) => body.child(number(format!("+{}", listing::group(rest)))),
+            (Face::File, Some(Content::Picture(picture))) => body.child(
+                img(picture.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            ),
+            (Face::File, Some(Content::Text(lines))) => {
+                let top = if chip { TILE_TOP } else { 6.0 };
+                let room = ((rect.h - top) / TILE_LINE).max(0.0) as usize;
+                body.child(
+                    div()
+                        .size_full()
+                        .pt(px(top))
+                        .px(px(if narrow { 5.0 } else { 14.0 }))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .font_family(self.mono.clone())
+                        .text_size(px(12.))
+                        .text_color(rgb(DIM))
+                        .children(lines.iter().take(room).map(|line| {
+                            div()
+                                .h(px(TILE_LINE))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child(line.clone())
+                        })),
+                )
+            }
+            (Face::File, Some(Content::Number)) if big => body.child(number(size.clone())),
+            // Too small to be worth reading: a picture or text comes later, or
+            // never.
+            (Face::File, None)
+                if big && !mosaic::reads_text(rect) && !stage::is_picture(Path::new(&shown)) =>
+            {
+                body.child(number(size.clone()))
+            }
+            (Face::Folder, _) => body.child(self.folder_inside(tile, &folder)),
+            _ => body,
+        };
+        if !frame {
+            body = body.hover(|d| d.border_color(rgb(ACCENT)));
+            let face = font("Spine Text");
+            let width = |text: &str| line_width(window, &face, TAB_TEXT, text);
+            let padding = if narrow { 5.0 } else { 10.0 };
+            if name.is_some() && chip {
+                body = body.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .px(px(padding))
+                        .py(px(5.))
+                        .bg(rgb(BACKGROUND))
+                        .text_size(px(TAB_TEXT))
+                        .whitespace_nowrap()
+                        .child(mosaic::label(&shown, rect.w - 4.0 - 2.0 * padding, width)),
+                );
+            } else if name.is_some() {
+                // Too low for a label: the name comes with the pointer.
+                let name = SharedString::from(shown.clone());
+                body = body.tooltip(move |_, cx| cx.new(|_| DragName(name.clone())).into());
+            }
+        }
+        // A frame is clicked on its lid; a tile anywhere.
+        let target = (folder, name);
+        let click = cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+            let (folder, name) = target.clone();
+            this.reveal(folder, name, window, cx);
+        });
+        let lid = if frame {
+            let lid = div()
+                .id(("lid", ix))
+                .absolute()
+                .left(px(rect.x + 2.0))
+                .top(px(rect.y + 2.0))
+                .w(px(rect.w - 4.0))
+                .h(px(mosaic::LID))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .hover(|d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
+                .on_mouse_down(MouseButton::Left, click)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::BOLD)
+                        .child(shown),
+                )
+                .child(div().flex_shrink_0().child(match tile.holds {
+                    Some(0) => "Empty".into(),
+                    Some(count) if tile.picked => item_count(count),
+                    // Not looked into (yet): nothing to count.
+                    None if tile.picked => String::new(),
+                    _ => size,
+                }));
+            Some(lid)
+        } else {
+            body = body.on_mouse_down(MouseButton::Left, click);
+            None
+        };
+        [body].into_iter().chain(lid)
+    }
+
+    /// Loads a picture or a text off the UI thread.
+    fn start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
+        match job {
+            Job::Picture(picture, quality) => {
+                let (path, size) = (picture.path.clone(), picture.size);
+                let cache = self.cache_home.clone();
+                let decode = cx.background_spawn(async move {
+                    preview::load(&path, size, quality, &cache).map(|(quality, pixels)| {
+                        let bytes = pixels.len();
+                        let image = RenderImage::new(vec![Frame::new(pixels)]);
+                        (quality, Arc::new(image), bytes)
+                    })
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let decoded = decode.await;
+                    this.update_in(cx, |this, window, cx| {
+                        if let Err(error) = &decoded {
+                            eprintln!("{error}");
+                        }
+                        let (free, next) = this.stage.finish(&picture, quality, decoded.ok());
+                        for image in free {
+                            cx.drop_image(image, Some(window));
+                        }
+                        for job in next {
+                            this.start(job, window, cx);
+                        }
+                        cx.notify();
+                    })
+                })
+                .detach();
+            }
+            Job::Text(file) => {
+                let path = file.path.clone();
+                let read =
+                    cx.background_spawn(async move { preview::read_text(&path).map(Text::from) });
+                cx.spawn_in(window, async move |this, cx| {
+                    let text = read.await;
+                    this.update_in(cx, |this, window, cx| {
+                        for job in this.stage.finish_text(&file, text) {
+                            this.start(job, window, cx);
+                        }
+                        cx.notify();
+                    })
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Empties the stage and its memory, for `--bench-stage`.
+    pub(crate) fn clear_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for image in self.stage.clear() {
+            cx.drop_image(image, Some(window));
+        }
+        self.drawn = None;
+    }
+
+    /// In a run of keyboard steps, puts the sharp decode off until the keyboard
+    /// has been still a moment.
+    fn stepped(&mut self, cx: &mut Context<Self>) {
+        self.steps += 1;
+        self.stepping = self.pace.repeats(Instant::now());
+        if !self.stepping {
+            return;
+        }
+        let step = self.steps;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            this.update(cx, |this, cx| {
+                if this.steps == step {
+                    this.stepping = false;
+                    cx.notify();
+                }
+            })
+        })
+        .detach();
+    }
+
+    /// A file's size across the stage, under its name if given.
+    fn big_size(&self, name: Option<&str>, bytes: u64) -> gpui::Div {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .px(px(32.))
+            .children(name.map(|name| {
+                div()
+                    .w_full()
+                    .truncate()
+                    .font_weight(FontWeight::BOLD)
+                    .child(name.to_string())
+            }))
+            .child(div().w_full().child(title::title(
+                listing::format_size(bytes).into(),
+                self.number_cache.clone(),
+                TEXT,
+            )))
+    }
+
+    /// The right-hand side: the picture or size, the drop list and, while files
+    /// are dragged over the window, an accent border.
+    fn stage_area(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut area = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .bg(rgb(RAISED));
+        area = match self.stage.view() {
+            View::Nothing if self.mosaic_on => area.child(self.mosaic_view(window, cx)),
+            View::Nothing => area,
+            View::Picture(picture) => area.child(
+                img(picture.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            ),
+            View::Text(lines) => area.child(
+                div()
+                    .size_full()
+                    .py(px(40.))
+                    .px(px(32.))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .font_family(self.mono.clone())
+                    .text_size(px(14.))
+                    .children(lines.iter().map(|line| {
+                        div()
+                            .h(px(22.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .child(line.clone())
+                    })),
+            ),
+            View::Number(bytes) => area.child(self.big_size(None, *bytes)),
+            View::Coming(name, bytes) => area.child(self.big_size(Some(name), *bytes)),
+        };
+        let tab = self.tabs.active();
+        if let Some((visit, selected, paths)) = &self.dropped
+            && *visit == tab.visit()
+            && selected.as_deref() == tab.selected_name()
+        {
+            let more = paths.len().saturating_sub(DROPPED_SHOWN);
+            area = area.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .p(px(24.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .overflow_hidden()
+                    .bg(rgb(BACKGROUND))
+                    .child(div().font_weight(FontWeight::BOLD).child("Dropped here"))
+                    .children(paths.iter().take(DROPPED_SHOWN).map(|path| {
+                        let shown = path.to_string_lossy().replace(char::is_control, " ");
+                        div().w_full().flex_shrink_0().truncate().child(shown)
+                    }))
+                    .when(more > 0, |d| {
+                        d.child(format!("and {} more", listing::group(more)))
+                    }),
+            );
+        }
+        area.child(
+            div()
+                // A group of its own, so that it gets a hitbox to be styled by.
+                .group("stage-border")
+                .absolute()
+                .inset_0()
+                .border_2()
+                .border_color(gpui::transparent_black())
+                .group_drag_over::<ExternalPaths>("window", |style| {
+                    style.border_color(rgb(ACCENT))
+                }),
+        )
+    }
+
+    /// Keeps the active tab's scroll position, if its list is the one on screen.
+    fn save_scroll(&mut self) {
+        let tab = self.tabs.active();
+        let state = self.scroll.0.borrow();
+        if self.handle_of != Some(tab.visit()) || state.last_item_size.is_none() {
+            return;
+        }
+        let offset = -f32::from(state.base_handle.offset().y);
+        // A list still waiting for its position counts once it is scrolled.
+        if self.shown == Some(tab.visit()) || offset > 0.0 {
+            self.shown = Some(tab.visit());
+            self.tabs.set_scroll(offset);
+        }
+    }
+
+    /// Moves the list to where the tab says it is, after the rows changed.
+    fn put_scroll(&mut self) {
+        let tab = self.tabs.active();
+        if self.shown == Some(tab.visit())
+            && let Some(offset) = tab.scroll()
+        {
+            let state = self.scroll.0.borrow();
+            state.base_handle.set_offset(point(px(0.), px(-offset)));
+        }
+    }
+
+    /// Once the active tab's rows allow it, puts its list where the tab left it.
+    fn restore_scroll(&mut self) {
+        let tab = self.tabs.active();
+        if self.handle_of != Some(tab.visit()) {
+            // A fresh handle carries nothing over from the last list.
+            self.scroll = UniformListScrollHandle::new();
+            self.handle_of = Some(tab.visit());
+        }
+        let has_rows = matches!(tab.rows(), Some(Ok(rows)) if !rows.is_empty());
+        if self.shown == Some(tab.visit()) || !has_rows || tab.holding() {
+            return;
+        }
+        match (tab.scroll(), tab.selected()) {
+            (Some(offset), _) => {
+                let state = self.scroll.0.borrow();
+                state.base_handle.set_offset(point(px(0.), px(-offset)));
+            }
+            (None, Some(ix)) => self.scroll.scroll_to_item(ix, ScrollStrategy::Center),
+            (None, None) => {}
+        }
+        self.shown = Some(tab.visit());
+    }
+
+    /// Changes which folder or tab is shown.
+    fn change(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Tabs),
+    ) {
+        self.save_scroll();
+        change(&mut self.tabs);
+        self.put_scroll();
+        self.start_reads(window, cx);
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut last = false;
+        self.change(window, cx, |tabs| last = tabs.close(ix));
+        if last {
+            window.remove_window();
+        }
+    }
+
+    /// Moves the cursor with the keyboard and brings it into view.
+    fn travel_to(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
+        let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+        // One row stays in sight from page to page.
+        let page = ((f32::from(height) / ROW_HEIGHT) as isize - 1).max(1);
+        let delta = match motion {
+            Motion::Up => -1,
+            Motion::Down => 1,
+            Motion::PageUp => -page,
+            Motion::PageDown => page,
+            Motion::Home | Motion::End => 0,
+        };
+        let ix = match motion {
+            Motion::Home => self.tabs.go_end(false, extend),
+            Motion::End => self.tabs.go_end(true, extend),
+            _ if extend => self.tabs.extend_step(delta),
+            _ => self.tabs.step(delta),
+        };
+        if let Some(ix) = ix {
+            self.stepped(cx);
+            self.show_row(ix, cx);
+        }
+    }
+
+    fn show_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.shown = self.handle_of;
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Enters the selected folder, or opens the selected file.
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut file = None;
+        self.change(window, cx, |tabs| file = tabs.open_selected());
+        // Made-up rows have no files behind them.
+        let Some(path) = file.filter(|_| self.generated.is_none()) else {
+            return;
+        };
+        let run = cx.background_spawn(async move { open::open(&path) });
+        cx.spawn(async move |this, cx| {
+            if let Err(reason) = run.await {
+                this.update(cx, |this, cx| this.say(&reason, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Shows `text` in the line at the bottom for a while.
+    fn say(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.message = Some(text.replace(char::is_control, " ").into());
+        self.messages += 1;
+        let said = self.messages;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MESSAGE_FOR).await;
+            this.update(cx, |this, cx| {
+                if this.messages == said {
+                    this.message = None;
+                    cx.notify();
+                }
+            })
+        })
+        .detach();
+    }
+
+    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::Move(motion, extend) => self.travel_to(motion, extend, cx),
+            Command::SelectAll => {
+                self.tabs.select_all();
+                cx.notify();
+            }
+            Command::SelectNone => {
+                self.tabs.select_none();
+                cx.notify();
+            }
+            Command::Open => self.open_selected(window, cx),
+            Command::Parent => self.change(window, cx, Tabs::up),
+            Command::Back => self.change(window, cx, |tabs| {
+                tabs.back();
+            }),
+            Command::Forward => self.change(window, cx, |tabs| {
+                tabs.forward();
+            }),
+            Command::NewTab => self.change(window, cx, Tabs::duplicate),
+            Command::CloseTab => self.close_tab(self.tabs.active_index(), window, cx),
+            Command::NextTab => self.change(window, cx, |tabs| tabs.cycle(1)),
+            Command::PreviousTab => self.change(window, cx, |tabs| tabs.cycle(-1)),
+            Command::ToggleHidden => self.change(window, cx, Tabs::toggle_hidden),
+            // The tab's own task does the reading.
+            Command::Reload => self.tabs.reload(),
+        }
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let held = event.keystroke.modifiers;
+        if let Some(command) = command(key, held.control, held.alt, held.shift) {
+            self.run(command, window, cx);
+        } else if !(held.control || held.alt || held.platform)
+            && let Some(text) = &event.keystroke.key_char
+            && !text.is_empty()
+            && !text.chars().any(char::is_control)
+        {
+            let prefix = self.typed.push(text, Instant::now());
+            if let Some(ix) = self.tabs.jump(prefix) {
+                self.show_row(ix, cx);
+            }
+        }
+    }
+
+    /// Whether there are rows that no frame has laid out yet.
+    pub(crate) fn awaits_layout(&self) -> bool {
+        let rows = self.tabs.active().rows();
+        matches!(rows, Some(Ok(rows)) if !rows.is_empty())
+            && self.scroll.0.borrow().last_item_size.is_none()
+    }
+
+    /// Moves the list to `progress` (0 to 1) of the way from top to bottom.
+    pub(crate) fn scroll_to_progress(&self, progress: f32) {
+        let state = self.scroll.0.borrow();
+        if let Some(size) = state.last_item_size {
+            let end = (size.contents.height - size.item.height).max(px(0.));
+            state.base_handle.set_offset(point(px(0.), -end * progress));
+        }
+    }
+
+    fn row(
+        &self,
+        ix: usize,
+        row: &Row,
+        visit: u64,
+        now: Option<Date>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let tab = self.tabs.active();
+        let picked = tab.is_picked(row.file_name());
+        // The accent marks the selected row the keyboard is on.
+        let selected = picked && tab.cursor() == Some(ix);
+        let kind = Mini::of(row);
+        let preview = matches!(kind, Mini::Picture | Mini::Folder)
+            .then(|| self.row_previews.get(&tab.path().join(row.file_name())))
+            .flatten();
+        let mini = match preview {
+            Some(Content::Picture(picture)) => kind.view(Some(picture), selected),
+            // A picture that cannot be read is like any other file.
+            Some(Content::Number) if kind == Mini::Picture => Mini::Other.view(None, selected),
+            _ => kind.view(None, selected),
+        };
+        // A folder has no size, so its name gets that column too.
+        let size = (!row.is_dir).then(|| match row.stat {
+            Stat::Done => listing::format_size(row.size),
+            Stat::Pending | Stat::Failed => String::new(),
+        });
+        let date = row
+            .modified
+            .and_then(Date::local)
+            .zip(now)
+            .map_or_else(String::new, |(then, now)| listing::format_date(then, now));
+        let taken = size.as_ref().map_or(0.0, |_| ROW_GAP + SIZE_COLUMN) + ROW_GAP + DATE_COLUMN;
+        let room = COLUMN - ROW_LEFT - ROW_RIGHT - MINI.0 - ROW_GAP - taken;
+        let id = row.id;
+        let face = if row.is_dir {
+            font("Spine Text").bold()
+        } else {
+            font("Spine Text")
+        };
+        let name = row.name.replace(char::is_control, " ");
+        let shown = listing::cut_tail(&name, room, |text| {
+            line_width(window, &face, ROW_TEXT, text)
+        });
+        let folder = self.tabs.active().path();
+        // Compared as text only; `dnd::payload` checks the file itself.
+        let drag = self
+            .sample
+            .clone()
+            .filter(|sample| sample == folder && !row.is_dir)
+            .map(|sample| {
+                let drag = RowDrag {
+                    path: folder.join(row.file_name()),
+                    name: row.name.clone().into(),
+                };
+                (sample, drag)
+            });
+        div()
+            .id(id as usize)
+            .when_some(drag, |d, (sample, drag)| {
+                d.on_drag(drag, |drag, _, _, cx| {
+                    cx.new(|_| DragName(drag.name.clone()))
+                })
+                .external_drag_payload(move |drag: &RowDrag, _, _| {
+                    dnd::payload(Some(&sample), &drag.path)
+                })
+            })
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .pl(px(ROW_LEFT))
+            .pr(px(ROW_RIGHT))
+            .flex()
+            .items_center()
+            .gap(px(ROW_GAP))
+            .when(selected, |d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
+            .when(picked && !selected, |d| d.bg(rgb(SELECTED)))
+            .when(!picked, |d| d.hover(|d| d.bg(rgb(RAISED))))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    // The list may have changed since this row was drawn.
+                    let tab = this.tabs.active();
+                    let Some(ix) = tab.index_of(id).filter(|_| tab.visit() == visit) else {
+                        return;
+                    };
+                    // Used where it is: do not move it later.
+                    this.shown = Some(visit);
+                    if event.modifiers.control {
+                        this.tabs.toggle(ix);
+                    } else if event.modifiers.shift {
+                        this.tabs.extend_to(ix);
+                    } else {
+                        this.tabs.select(ix);
+                        if event.click_count == 2 {
+                            this.open_selected(window, cx);
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, window, cx| {
+                    let tab = this.tabs.active();
+                    if let Some(ix) = tab.index_of(id).filter(|_| tab.visit() == visit) {
+                        this.change(window, cx, |tabs| tabs.open_in_background(ix));
+                    }
+                }),
+            )
+            .child(mini)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .when(row.is_dir, |d| d.font_weight(FontWeight::BOLD))
+                    .child(shown),
+            )
+            .children(size.map(|size| cell(SIZE_COLUMN, selected).child(size)))
+            .child(cell(DATE_COLUMN, selected).child(date))
+    }
+
+    /// The column names; a click sorts by one, a second click turns it round.
+    fn columns(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let order = self.tabs.order();
+        let column = |key: Key, name: &'static str| {
+            let sorted = order.key == key;
+            let mark = match (sorted, order.reverse) {
+                (false, _) => "",
+                (true, false) => " ↑",
+                (true, true) => " ↓",
+            };
+            div()
+                .id(name)
+                .when(sorted, |d| d.text_color(rgb(TEXT)))
+                .hover(|d| d.text_color(rgb(TEXT)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.change(window, cx, |tabs| tabs.sort_by(key));
+                    }),
+                )
+                .child(format!("{name}{mark}"))
+        };
+        div()
+            .h(px(30.))
+            .flex_shrink_0()
+            .pl(px(ROW_LEFT))
+            .pr(px(ROW_RIGHT))
+            .flex()
+            .items_center()
+            .gap(px(ROW_GAP))
+            .text_size(px(13.))
+            .text_color(rgb(DIM))
+            .child(div().flex_1().flex().child(column(Key::Name, "Name")))
+            .child(
+                div()
+                    .w(px(SIZE_COLUMN))
+                    .flex()
+                    .justify_end()
+                    .child(column(Key::Size, "Size")),
+            )
+            .child(
+                div()
+                    .w(px(DATE_COLUMN))
+                    .flex()
+                    .justify_end()
+                    .child(column(Key::Modified, "Changed")),
+            )
+    }
+
+    fn list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let note = |text: SharedString| {
+            div()
+                .px(px(14.))
+                .text_color(rgb(DIM))
+                .child(text)
+                .into_any_element()
+        };
+        let visit = self.tabs.active().visit();
+        let reading = self.tabs.active().reading();
+        match self.tabs.active().rows() {
+            None => note("Reading…".into()),
+            Some(Err(error)) => note(error.clone().into()),
+            Some(Ok(rows)) if rows.is_empty() && reading => note("Reading…".into()),
+            Some(Ok(rows)) if rows.is_empty() => note("Empty".into()),
+            Some(Ok(rows)) => {
+                let rows = rows.shown.clone();
+                uniform_list(
+                    "rows",
+                    rows.len(),
+                    cx.processor(
+                        move |this: &mut Self, range: std::ops::Range<usize>, window, cx| {
+                            // Their sizes are read before the others'.
+                            this.tabs.want(range.clone());
+                            // The list also asks for its first row alone, to
+                            // measure it: that is not what is on screen.
+                            if range != (0..1) || rows.len() == 1 {
+                                this.row_pictures(&rows[range.clone()], window, cx);
+                            }
+                            let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+                            let now = now.and_then(|now| Date::local(now.as_secs() as i64));
+                            range
+                                .map(|ix| this.row(ix, &rows[ix], visit, now, window, cx))
+                                .collect::<Vec<_>>()
+                        },
+                    ),
+                )
+                .track_scroll(&self.scroll)
+                .size_full()
+                .into_any_element()
+            }
+        }
+    }
+
+    /// The tabs, `room` pixels at most, scrolled by the wheel; a lone tab is
+    /// just its name. Names are cut in the middle.
+    fn tab_strip(
+        &mut self,
+        room: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let count = self.tabs.len();
+        let (width, offset) = self.strip.layout(count, self.tabs.active_index(), room);
+        let mut strip = div()
+            .id("tabs")
+            .relative()
+            .w(px((count as f32 * width).min(room)))
+            .h_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .text_size(px(TAB_TEXT))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(40.));
+                let (x, y) = (f32::from(delta.x), f32::from(delta.y));
+                this.strip.wheel(if x.abs() > y.abs() { x } else { y });
+                cx.notify();
+            }));
+        for (ix, tab) in self.tabs.tabs().iter().enumerate() {
+            let active = ix == self.tabs.active_index();
+            let marked = active && count > 1;
+            let face = if marked {
+                font("Spine Text").bold()
+            } else {
+                font("Spine Text")
+            };
+            let name = folder_name(tab.path()).replace(char::is_control, " ");
+            let shown = listing::cut_middle(&name, width - 2.0 * TAB_PADDING, |text| {
+                line_width(window, &face, TAB_TEXT, text)
+            });
+            strip = strip.child(
+                div()
+                    .id(("tab", ix))
+                    .absolute()
+                    .left(px(ix as f32 * width - offset))
+                    .top_0()
+                    .w(px(width))
+                    .h_full()
+                    .px(px(TAB_PADDING))
+                    .flex()
+                    .items_center()
+                    .when(count > 1, |d| d.justify_center())
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .when(marked, |d| d.bg(rgb(RAISED)).font_weight(FontWeight::BOLD))
+                    .when(!active, |d| {
+                        d.text_color(rgb(DIM)).hover(|d| d.text_color(rgb(TEXT)))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.change(window, cx, |tabs| tabs.switch(ix));
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| this.close_tab(ix, window, cx)),
+                    )
+                    .child(shown)
+                    // A thin line between inactive tabs.
+                    .when(!active, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .top(px(10.))
+                                .bottom(px(10.))
+                                .w(px(1.))
+                                .bg(rgb(FRAME)),
+                        )
+                    }),
+            );
+        }
+        strip
+    }
+
+    /// The row across the top of the window: the tabs, empty space and, unless
+    /// the server draws a frame, the window buttons. It moves the window.
+    fn top_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let own_frame = matches!(window.window_decorations(), Decorations::Client { .. });
+        let buttons = if own_frame { frame::BUTTONS } else { 0.0 };
+        let room = (f32::from(window.viewport_size().width) - buttons - frame::GRIP).max(0.0);
+        let release = |this: &mut Self| this.moving = false;
+        div()
+            .w_full()
+            .h(px(frame::HEIGHT))
+            .flex()
+            .flex_shrink_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                    this.moving = event.click_count == 1;
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, _| release(this)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, _| release(this)),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, _| {
+                if event.pressed_button == Some(MouseButton::Left)
+                    && std::mem::take(&mut this.moving)
+                {
+                    window.start_window_move();
+                }
+            }))
+            .child(self.tab_strip(room, window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .on_mouse_down(MouseButton::Left, |event, window, _| {
+                        if event.click_count == 2 {
+                            window.zoom_window();
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Right, |event, window, _| {
+                        window.show_window_menu(event.position);
+                    }),
+            )
+            .when(own_frame, |d| d.child(frame::buttons()))
+    }
+
+    /// Every parent folder, wrapping so that each stays clickable.
+    fn breadcrumbs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut line = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .gap_x(px(4.))
+            .text_size(px(13.))
+            .text_color(rgb(DIM));
+        for (ix, (path, name)) in crumbs(self.tabs.active().path()).into_iter().enumerate() {
+            // The root is a slash itself.
+            if ix > 1 {
+                line = line.child("/");
+            }
+            line = line.child(
+                div()
+                    .id(("crumb", ix))
+                    .max_w_full()
+                    .truncate()
+                    .hover(|d| d.text_color(rgb(TEXT)).underline())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.change(window, cx, |tabs| tabs.go_up_to(&path));
+                        }),
+                    )
+                    .child(name.replace(char::is_control, " ")),
+            );
+        }
+        let tab = self.tabs.active();
+        let count = tab.rows().and_then(|rows| rows.as_ref().ok()).map(|rows| {
+            if !tab.several() {
+                return item_count(rows.len());
+            }
+            let mut size = mosaic::Size::default();
+            let mut selected = 0;
+            for row in tab.picked() {
+                selected += 1;
+                if !row.is_dir && row.stat == Stat::Done {
+                    size.bytes += row.size;
+                } else {
+                    size.over = true;
+                }
+            }
+            selection_text(selected, rows.len(), size)
+        });
+        div()
+            .min_h(px(20.))
+            .flex()
+            .items_start()
+            .gap(px(ROW_GAP))
+            .text_size(px(13.))
+            .text_color(rgb(DIM))
+            .child(line)
+            .children(count.map(|count| div().flex_shrink_0().child(count)))
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.restore_scroll();
+        // A folder that was left gets no more small versions made.
+        self.warm.open(self.tabs.active().visit());
+        self.sync_stage(window, cx);
+        self.sync_mosaic(window, cx);
+        let rows = self.tabs.active().rows();
+        self.painted = rows.and_then(|rows| {
+            let rows = rows.as_ref().ok()?;
+            Some(Painted {
+                rows: rows.len(),
+                listed: rows.listed,
+                done: rows.done,
+            })
+        });
+        self.drawn = self
+            .stage
+            .showing()
+            .map(|(picture, quality)| (picture.path.clone(), quality));
+        let dropped = cx.listener(|this, paths: &ExternalPaths, _, cx| {
+            // Listed only: nothing is copied, moved or opened.
+            let tab = this.tabs.active();
+            let selected = tab.selected_name().map(OsString::from);
+            this.dropped = Some((tab.visit(), selected, paths.paths().to_vec()));
+            cx.notify();
+        });
+        let top_row = self.top_row(window, cx);
+        let resizable = frame::resizable(
+            window.window_decorations(),
+            window.is_maximized() || window.is_fullscreen(),
+        );
+        let title = folder_name(self.tabs.active().path()).into();
+        let back = cx.listener(|this, _: &MouseDownEvent, window, cx| {
+            this.run(Command::Back, window, cx);
+        });
+        let forward = cx.listener(|this, _: &MouseDownEvent, window, cx| {
+            this.run(Command::Forward, window, cx);
+        });
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(rgb(BACKGROUND))
+            .text_color(rgb(TEXT))
+            .font_family("Spine Text")
+            .text_size(px(14.))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .group("window")
+            .on_drop(dropped)
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), back)
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), forward)
+            .child(top_row)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.places_column(cx))
+                    .child(
+                        div()
+                            .w(px(COLUMN))
+                            .h_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .pt(px(20.))
+                                    .pl(px(ROW_LEFT))
+                                    .pr(px(ROW_RIGHT))
+                                    .child(self.breadcrumbs(cx))
+                                    .child(title::title(title, self.title_cache.clone(), TEXT)),
+                            )
+                            .child(self.columns(cx))
+                            .child(div().flex_1().min_h_0().child(self.list(cx)))
+                            .children(self.message.clone().map(|message| {
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(ROW_LEFT))
+                                    .py(px(10.))
+                                    .bg(rgb(TEXT))
+                                    .text_color(rgb(BACKGROUND))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(message)
+                            })),
+                    )
+                    .child(self.stage_area(window, cx)),
+            )
+            // Last, so that it lies over everything.
+            .when(resizable, |d| d.child(frame::resize_zone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_names() {
+        assert_eq!(
+            folder_name(Path::new("/home/someone/Documents/")),
+            "Documents"
+        );
+        assert_eq!(folder_name(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn rows_get_the_miniature_of_their_kind() {
+        let mini = |name: &str, is_dir| Mini::of(&Row::new(0, name.into(), is_dir));
+        assert_eq!(mini("photos.jpg", true), Mini::Folder);
+        assert_eq!(mini("a.JPG", false), Mini::Picture);
+        assert_eq!(mini("notes.MD", false), Mini::Paper);
+        assert_eq!(mini("report.pdf", false), Mini::Paper);
+        assert_eq!(mini("disk.iso", false), Mini::Other);
+        assert_eq!(mini("README", false), Mini::Other);
+    }
+
+    #[test]
+    fn items_are_counted() {
+        assert_eq!(item_count(0), "0 items");
+        assert_eq!(item_count(1), "1 item");
+        assert_eq!(item_count(999), "999 items");
+        assert_eq!(item_count(1000), "1,000 items");
+        assert_eq!(item_count(100_000), "100,000 items");
+        assert_eq!(item_count(1_234_567), "1,234,567 items");
+    }
+
+    #[test]
+    fn a_selection_is_told_with_its_size() {
+        let size = |bytes, over| mosaic::Size { bytes, over };
+        let mb = 41 * 1_000_000;
+        let shown = listing::format_size(mb);
+        assert_eq!(
+            selection_text(3, 6, size(mb, false)),
+            format!("3 of 6 selected, {shown}")
+        );
+        // Folders are not counted: there is at least this much.
+        assert_eq!(
+            selection_text(3, 6, size(mb, true)),
+            format!("3 of 6 selected, over {shown}")
+        );
+        assert_eq!(selection_text(2, 6, size(0, true)), "2 of 6 selected");
+        assert_eq!(
+            selection_text(1_000, 2_000, size(0, false)),
+            format!("1,000 of 2,000 selected, {}", listing::format_size(0))
+        );
+    }
+
+    #[test]
+    fn keys() {
+        let ctrl = |key, shift| command(key, true, false, shift);
+        let alt = |key| command(key, false, true, false);
+        let plain = |key| command(key, false, false, false);
+        assert_eq!(ctrl("h", false), Some(Command::ToggleHidden));
+        assert_eq!(ctrl("t", false), Some(Command::NewTab));
+        assert_eq!(ctrl("w", false), Some(Command::CloseTab));
+        assert_eq!(ctrl("tab", false), Some(Command::NextTab));
+        assert_eq!(ctrl("tab", true), Some(Command::PreviousTab));
+        assert_eq!(alt("left"), Some(Command::Back));
+        assert_eq!(alt("right"), Some(Command::Forward));
+        assert_eq!(alt("up"), Some(Command::Parent));
+        assert_eq!(plain("backspace"), Some(Command::Parent));
+        assert_eq!(plain("enter"), Some(Command::Open));
+        assert_eq!(plain("f5"), Some(Command::Reload));
+        for (key, motion) in [
+            ("up", Motion::Up),
+            ("down", Motion::Down),
+            ("pageup", Motion::PageUp),
+            ("pagedown", Motion::PageDown),
+            ("home", Motion::Home),
+            ("end", Motion::End),
+        ] {
+            assert_eq!(plain(key), Some(Command::Move(motion, false)), "{key}");
+            let shifted = command(key, false, false, true);
+            assert_eq!(shifted, Some(Command::Move(motion, true)), "{key}");
+        }
+        assert_eq!(ctrl("a", false), Some(Command::SelectAll));
+        assert_eq!(plain("escape"), Some(Command::SelectNone));
+        assert_eq!(plain("a"), None);
+        for key in ["t", "w", "tab", "left"] {
+            assert_eq!(plain(key), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn breadcrumbs_list_every_parent_from_the_root() {
+        let crumbs = crumbs(Path::new("/a/b/c"));
+        let shown: Vec<_> = crumbs
+            .iter()
+            .map(|(path, name)| (path.to_str().unwrap(), name.as_str()))
+            .collect();
+        assert_eq!(shown, [("/", "/"), ("/a", "a"), ("/a/b", "b")]);
+        assert!(super::crumbs(Path::new("/")).is_empty());
+    }
+}

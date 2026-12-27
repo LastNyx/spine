@@ -231,6 +231,35 @@ impl Cache {
     }
 }
 
+/// The most a number in a tile grows to.
+const NUMBER_SIZE: f32 = 150.0;
+
+/// A size as big as its block allows, standing on the block's bottom edge.
+pub fn number(text: SharedString, cache: Rc<RefCell<Cache>>, color: u32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let mut cache = cache.borrow_mut();
+            let key = Some((text.clone(), bounds));
+            if cache.key != key {
+                let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                let max = (height / CAP_HEIGHT).clamp(MIN_SIZE, NUMBER_SIZE);
+                let shown = shorten(&text, width);
+                let origin = bounds.origin + point(px(0.), px(height));
+                cache.paths = outlines(&shown, fit(&shown, width, max))
+                    .iter()
+                    .filter_map(|glyph| path(glyph, origin))
+                    .collect();
+                cache.key = key;
+            }
+            for path in &cache.paths {
+                window.paint_path(path.clone(), rgb(color));
+            }
+        },
+    )
+    .size_full()
+}
+
 /// The title block: full column width, painted in `color`.
 pub fn title(text: SharedString, cache: Rc<RefCell<Cache>>, color: u32) -> impl IntoElement {
     let block = div().w_full().h(px(HEIGHT)).flex_shrink_0();

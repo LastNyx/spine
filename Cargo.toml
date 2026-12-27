@@ -9,6 +9,11 @@ anyhow = "1"
 gpui = { version = "=0.3.0", default-features = false }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+jpeg-decoder = { version = "0.3.2", default-features = false }
+kamadak-exif = "0.6.2"
+md-5 = "0.11.0"
+notify = { version = "9.0.1", default-features = false }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "event"] }
 skrifa = "0.40"
 
 [profile.dev.package."*"]
