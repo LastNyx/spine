@@ -616,6 +616,18 @@ impl History {
             }
         };
         let report = run(plan, choices, trash, journal, control);
+        self.record(plan, choices, &report);
+        report
+    }
+
+    /// A journal for a `run` made without holding the history, which is then
+    /// told of it by `record`.
+    pub fn start(&self) -> Result<Arc<Journal>, Error> {
+        self.journal()
+    }
+
+    /// Adds what a run of `plan` did as a new step.
+    pub fn record(&mut self, plan: &Plan, choices: &HashMap<PathBuf, Choice>, report: &Report) {
         let action = Action::Transfer {
             sources: plan.sources(),
             folder: plan.folder.clone(),
@@ -623,7 +635,6 @@ impl History {
             choices: remembered(plan, choices),
         };
         self.push(action, &report.outcome.changes);
-        report
     }
 
     /// Does what needs no plan, recording it.

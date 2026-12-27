@@ -3,10 +3,12 @@ mod bench;
 mod dnd;
 mod frame;
 mod index;
+mod jobs;
 mod listing;
 mod mosaic;
+mod naming;
 mod open;
-// Its callers come with the Trash, the plan and the shelf.
+// Undo, redo and the Trash view get their callers with the history strip.
 #[allow(dead_code)]
 mod ops;
 mod pdf;
@@ -17,6 +19,7 @@ mod reader;
 mod sandbox;
 mod search;
 mod selection;
+mod shelf;
 mod stage;
 mod tabs;
 mod title;

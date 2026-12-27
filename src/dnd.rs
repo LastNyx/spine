@@ -1,4 +1,5 @@
-//! Dragging out: the sample folder, the only place files may be dragged from.
+//! Drag and drop: what a drop does, what a drag offers other programs, and
+//! the sample folder of `--sample`.
 
 use std::fs;
 use std::io;
@@ -7,6 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpui::{ExternalDragPayload, FileDragPaths};
+
+use crate::jobs::How;
 
 const PICTURES: [(&str, &[u8]); 4] = [
     ("metal.webp", include_bytes!("../assets/sample/metal.webp")),
@@ -59,28 +62,60 @@ impl Drop for Sample {
     }
 }
 
-/// What a drag of `path` offers other programs: nothing, unless it is a file
-/// inside the `sample` folder.
-pub fn payload(sample: Option<&Path>, path: &Path) -> Option<ExternalDragPayload> {
-    let sample = sample?;
-    if path.components().any(|part| part == Component::ParentDir) {
+/// Why a drop does nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Refusal {
+    Itself,
+    OwnChild,
+    AlreadyThere,
+}
+
+/// What dropping `sources` on `folder` does. Compares paths only; the step
+/// itself looks again, through links.
+pub fn rule(
+    sources: &[impl AsRef<Path>],
+    folder: &Path,
+    outside: bool,
+    control: bool,
+    shift: bool,
+) -> Result<How, Refusal> {
+    if sources.iter().any(|source| source.as_ref() == folder) {
+        return Err(Refusal::Itself);
+    }
+    if sources.iter().any(|source| folder.starts_with(source)) {
+        return Err(Refusal::OwnChild);
+    }
+    if sources
+        .iter()
+        .all(|source| source.as_ref().parent() == Some(folder))
+    {
+        return Err(Refusal::AlreadyThere);
+    }
+    Ok(match (outside, control, shift) {
+        (true, ..) | (false, true, _) => How::Copy,
+        (false, false, true) => How::Move,
+        (false, false, false) => How::Drag,
+    })
+}
+
+/// What a drag of `paths`, each with whether it is a folder, offers other
+/// programs.
+pub fn payload(paths: &[(PathBuf, bool)]) -> Option<ExternalDragPayload> {
+    let plain = |path: &Path| {
+        path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
+    };
+    if paths.is_empty() || !paths.iter().all(|(path, _)| plain(path)) {
         return None;
     }
-    // Follows every link, so one that leads out is seen to be out.
-    let real = fs::canonicalize(path).ok()?;
-    if !path.is_absolute() || !real.starts_with(sample) || !real.is_file() {
-        return None;
-    }
-    Some(ExternalDragPayload::Files(FileDragPaths::new([(
-        real, false,
-    )])))
+    Some(ExternalDragPayload::Files(FileDragPaths::new(
+        paths.iter().cloned(),
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::symlink;
 
     #[test]
     fn the_sample_folder_is_fresh_and_removed_on_drop() {
@@ -96,41 +131,57 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_of_the_sample_folder_can_be_dragged() {
-        let sample = Sample::create().unwrap();
-        let path = sample.dir().join("metal.webp");
+    fn any_absolute_path_can_be_dragged_out() {
+        let all = [
+            (PathBuf::from("/a/x"), false),
+            (PathBuf::from("/a/d"), true),
+        ];
         assert_eq!(
-            payload(Some(sample.dir()), &path),
-            Some(ExternalDragPayload::Files(FileDragPaths::new([(
-                path, false
-            )])))
+            payload(&all),
+            Some(ExternalDragPayload::Files(FileDragPaths::new(all.clone())))
         );
+        assert_eq!(payload(&[]), None);
+        for bad in ["x", "/a/../x"] {
+            assert_eq!(payload(&[(bad.into(), false)]), None, "{bad}");
+        }
     }
 
     #[test]
-    fn nothing_outside_the_sample_folder_can_be_dragged() {
-        let sample = Sample::create().unwrap();
-        let outside = Sample::create().unwrap();
-        let dir = sample.dir();
-        let theirs = outside.dir().join("moon.webp");
-        let name = outside.dir().file_name().unwrap();
-        symlink(&theirs, dir.join("link.webp")).unwrap();
-        symlink(outside.dir(), dir.join("folder")).unwrap();
-        for path in [
-            theirs.clone(),
-            dir.join("..").join(name).join("moon.webp"),
-            // Back inside, but by way of `..`.
-            dir.join("..")
-                .join(dir.file_name().unwrap())
-                .join("moon.webp"),
-            dir.join("link.webp"),
-            dir.join("folder/moon.webp"),
-            dir.to_path_buf(),
-            dir.join("missing.webp"),
-            "moon.webp".into(),
-        ] {
-            assert_eq!(payload(Some(dir), &path), None, "{}", path.display());
+    fn the_drop_rules() {
+        let inside = |source: &str, folder: &str, control, shift| {
+            rule(
+                &[PathBuf::from(source)],
+                Path::new(folder),
+                false,
+                control,
+                shift,
+            )
+        };
+        // Which drive it is decides a drag without keys, in the step.
+        assert_eq!(inside("/a/x", "/b", false, false), Ok(How::Drag));
+        assert_eq!(inside("/a/x", "/mnt/usb", false, false), Ok(How::Drag));
+        assert_eq!(inside("/a/x", "/b", true, false), Ok(How::Copy));
+        assert_eq!(inside("/a/x", "/b", false, true), Ok(How::Move));
+        assert_eq!(inside("/a/x", "/b", true, true), Ok(How::Copy));
+        for keys in [(false, false), (true, false), (false, true)] {
+            let (c, s) = keys;
+            assert_eq!(inside("/a/x", "/a/x", c, s), Err(Refusal::Itself));
+            assert_eq!(inside("/a/x", "/a/x/y/z", c, s), Err(Refusal::OwnChild));
+            assert_eq!(inside("/a/x", "/a", c, s), Err(Refusal::AlreadyThere));
         }
-        assert_eq!(payload(None, &dir.join("moon.webp")), None);
+        // A longer name is another folder.
+        assert_eq!(inside("/a/x", "/a/xy", false, false), Ok(How::Drag));
+        // From outside it is a copy, whatever the keys say.
+        for (c, s) in [(false, false), (true, false), (false, true)] {
+            let dropped = rule(&[PathBuf::from("/o/x")], Path::new("/b"), true, c, s);
+            assert_eq!(dropped, Ok(How::Copy));
+        }
+        // One source that cannot go refuses the drop.
+        let two = [PathBuf::from("/c/y"), PathBuf::from("/a/x")];
+        let into = rule(&two, Path::new("/a/x/in"), false, false, false);
+        assert_eq!(into, Err(Refusal::OwnChild));
+        // Some already there: the others still go.
+        let some = rule(&two, Path::new("/a"), false, false, false);
+        assert_eq!(some, Ok(How::Drag));
     }
 }
