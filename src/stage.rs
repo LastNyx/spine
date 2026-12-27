@@ -30,6 +30,15 @@ pub struct File {
     pub modified: Option<i64>,
 }
 
+/// Whether the name says it is a picture that can be decoded.
+pub fn is_picture(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        ["png", "jpg", "jpeg", "webp"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
 /// What the selection asks the stage to show.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Target {
@@ -46,12 +55,7 @@ impl Target {
             return Target::Nothing;
         };
         let path = folder.join(row.file_name());
-        let is_picture = path.extension().is_some_and(|extension| {
-            ["png", "jpg", "jpeg", "webp"]
-                .iter()
-                .any(|known| extension.eq_ignore_ascii_case(known))
-        });
-        if is_picture {
+        if is_picture(&path) {
             Target::Picture(Picture {
                 path,
                 len: row.size,

@@ -112,6 +112,19 @@ impl Mount {
     }
 }
 
+/// Every mount point of a `mountinfo` table, and whether it is a network or
+/// FUSE mount.
+pub fn mounts(table: &[u8]) -> Vec<(PathBuf, bool)> {
+    table
+        .split(|&byte| byte == b'\n')
+        .filter_map(Mount::parse)
+        .map(|mount| {
+            let remote = mount.network() || mount.kind.starts_with(b"fuse");
+            (mount.point, remote)
+        })
+        .collect()
+}
+
 /// Undoes the `\040` kind of escape of the mount table.
 fn unescape(field: &[u8]) -> Vec<u8> {
     decode(field, b"\\", 3, 8)

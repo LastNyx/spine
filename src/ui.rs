@@ -20,6 +20,7 @@ use crate::bench::{
     Bench, OpenBench, Painted, StageBench, bench_frame, open_bench_frame, stage_bench_frame,
 };
 use crate::listing::{Date, Key, Row, Stat};
+use crate::mosaic::{self, Content, Face, Folder, Previews, Scan, Tile, Wanted};
 use crate::places::{self, Asking, Place};
 use crate::reader::{Reader, Update};
 use crate::stage::{Job, Quality, Stage, Target, Text, Travel, View};
@@ -33,6 +34,14 @@ const TEXT: u32 = 0xf3f2ef;
 const DIM: u32 = 0xadacb1;
 const ACCENT: u32 = 0xff5a36;
 const ON_ACCENT: u32 = 0x160400;
+/// A mosaic's tile, and a folder's frame.
+const TILE: u32 = 0x1d1d20;
+const FRAME: u32 = 0x2b2b2f;
+/// Height of a line of text in a tile, and the space above the first.
+const TILE_LINE: f32 = 19.0;
+const TILE_TOP: f32 = 44.0;
+/// How long a folder that changed on disk waits to be counted again.
+const RESCAN_AFTER: Duration = Duration::from_secs(1);
 /// Paths the drop list shows before it only counts.
 const DROPPED_SHOWN: usize = 100;
 /// Width of the places column.
@@ -64,6 +73,15 @@ fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
         .text_system()
         .layout_line(text, px(size), &[run], None);
     f32::from(line.width)
+}
+
+/// The stage's width and height.
+fn stage_size(window: &Window) -> (f32, f32) {
+    let viewport = window.viewport_size();
+    (
+        f32::from(viewport.width) - PLACES - COLUMN,
+        f32::from(viewport.height) - frame::HEIGHT,
+    )
 }
 
 /// A right-aligned size or date of a row.
@@ -203,6 +221,21 @@ pub struct Shell {
     /// Free bytes of the drives that have answered.
     free: HashMap<PathBuf, u64>,
     asking: Asking,
+    /// Changes seen on disk; the mosaic reads again after one.
+    changes: u64,
+    /// The stage shows a folder's mosaic.
+    mosaic_on: bool,
+    /// The folder the mosaic was last asked to show.
+    scan_wanted: Option<mosaic::Key>,
+    /// The scan last finished.
+    scanned: Option<mosaic::Key>,
+    scanning: bool,
+    /// The folder on the stage and what it holds; `None` inside if it may not
+    /// be looked into.
+    mosaic: Option<(PathBuf, Option<Folder>)>,
+    tiles: Vec<Tile>,
+    previews: Previews<Arc<RenderImage>>,
+    tile_numbers: Vec<Rc<RefCell<title::Cache>>>,
 }
 
 impl Shell {
@@ -238,6 +271,15 @@ impl Shell {
             places: Vec::new(),
             free: HashMap::new(),
             asking: Asking::default(),
+            changes: 0,
+            mosaic_on: false,
+            scan_wanted: None,
+            scanned: None,
+            scanning: false,
+            mosaic: None,
+            tiles: Vec::new(),
+            previews: Previews::default(),
+            tile_numbers: Vec::new(),
         };
         if args.sample {
             shell.sample = Some(shell.tabs.active().path().to_path_buf());
@@ -470,6 +512,9 @@ impl Shell {
             return false;
         }
         self.put_scroll();
+        if visit == self.tabs.active().visit() {
+            self.changes += 1;
+        }
         cx.notify();
         true
     }
@@ -530,13 +575,10 @@ impl Shell {
         if coming || row.is_some_and(|row| row.stat == Stat::Pending) {
             return;
         }
-        let viewport = window.viewport_size();
         let scale = window.scale_factor();
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
-        let size = (
-            device(f32::from(viewport.width) - PLACES - COLUMN),
-            device(f32::from(viewport.height) - frame::HEIGHT),
-        );
+        let (width, height) = stage_size(window);
+        let size = (device(width), device(height));
         let target = Target::of(tab.path(), row, size);
         let mut ahead = Vec::new();
         if let (Target::Picture(_), Some(at), Ok(rows)) = (&target, tab.selected(), rows) {
@@ -552,6 +594,390 @@ impl Shell {
         for job in self.stage.want(target, ahead, self.stepping) {
             self.start(job, window, cx);
         }
+    }
+
+    /// Points the mosaic at the open or selected folder, lays it out and asks
+    /// for the previews of its tiles.
+    fn sync_mosaic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.tabs.active();
+        // While a folder is read, the stage stays as it is.
+        let Some(rows) = tab.rows() else {
+            return;
+        };
+        let row = tab
+            .selected()
+            .and_then(|ix| rows.as_ref().ok().and_then(|rows| rows.get(ix)));
+        let folder = match row {
+            Some(row) => row.is_dir,
+            // The open folder waits until it is read.
+            None if tab.reading() => return,
+            None => true,
+        };
+        // Made-up rows have no folder behind them.
+        match rows {
+            Ok(rows) if folder && self.generated.is_none() => {
+                self.mosaic_on = true;
+                self.scan_wanted = Some(mosaic::Key {
+                    open: tab.path().to_path_buf(),
+                    selected: row.map(|row| row.file_name().to_os_string()),
+                    hidden: rows.show_hidden(),
+                    revision: self.changes,
+                });
+            }
+            _ => {
+                self.mosaic_on = false;
+                self.scan_wanted = None;
+                self.scanned = None;
+                self.mosaic = None;
+            }
+        }
+        // A held arrow key passes folders by; they are not all read.
+        if !self.stepping {
+            self.scan(window, cx);
+        }
+
+        let (width, height) = stage_size(window);
+        self.tiles = match &self.mosaic {
+            Some((_, Some(folder))) => mosaic::tiles(folder, width, height),
+            _ => Vec::new(),
+        };
+        self.tile_numbers.resize_with(self.tiles.len(), Rc::default);
+        let scale = window.scale_factor();
+        let device = |length: f32| (length * scale).round().max(1.0) as u32;
+        let base = self.mosaic.as_ref().map(|(base, _)| base.as_path());
+        let wanted = self
+            .tiles
+            .iter()
+            .filter_map(|tile| {
+                let name = tile.name.as_ref()?;
+                if tile.face != Face::File {
+                    return None;
+                }
+                let path = base?.join(&tile.within).join(name);
+                let picture = stage::is_picture(&path);
+                let (w, h) = (tile.rect.w, tile.rect.h);
+                if !picture && !(w > 110.0 && h > 80.0) {
+                    return None;
+                }
+                Some(Wanted {
+                    path,
+                    len: tile.size?.bytes,
+                    size: if picture {
+                        (device(w), device(h))
+                    } else {
+                        (0, 0)
+                    },
+                    picture,
+                })
+            })
+            .collect();
+        let (jobs, free) = self.previews.want(wanted);
+        for image in free {
+            cx.drop_image(image, Some(window));
+        }
+        for job in jobs {
+            self.preview(job, window, cx);
+        }
+    }
+
+    /// Reads the wanted folder off the UI thread, one scan at a time.
+    fn scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.scan_wanted.clone() else {
+            return;
+        };
+        if self.scanning || self.scanned.as_ref() == Some(&key) {
+            return;
+        }
+        self.scanning = true;
+        // The folder is shown complete already: it is replaced only by another
+        // complete count, so that no tile jumps while this one runs.
+        let refresh = self
+            .scanned
+            .as_ref()
+            .is_some_and(|scanned| scanned.same_folder(&key));
+        let mut scan = Scan::new(key);
+        cx.spawn_in(window, async move |this, cx| {
+            if refresh {
+                cx.background_executor().timer(RESCAN_AFTER).await;
+            }
+            let mut latest = None;
+            loop {
+                let step = cx.background_spawn(async move {
+                    let folder = scan.next();
+                    (scan, folder)
+                });
+                let (back, folder) = step.await;
+                scan = back;
+                let more = this.update_in(cx, |this, window, cx| {
+                    let key = scan.key();
+                    // Dropped if the stage has moved on to another folder. A
+                    // change on disk lets this one finish and then reads again.
+                    let current = this
+                        .scan_wanted
+                        .as_ref()
+                        .is_some_and(|wanted| wanted.same_folder(key));
+                    match folder {
+                        Some(folder) if current => {
+                            if refresh {
+                                latest = Some(folder);
+                            } else {
+                                this.mosaic = Some((key.path(), folder));
+                                // No longer what an earlier scan finished with.
+                                this.scanned = None;
+                                cx.notify();
+                            }
+                            true
+                        }
+                        done => {
+                            this.scanning = false;
+                            if done.is_none() && current {
+                                if let Some(folder) = latest.take() {
+                                    this.mosaic = Some((key.path(), folder));
+                                    cx.notify();
+                                }
+                                this.scanned = Some(key.clone());
+                            }
+                            this.scan(window, cx);
+                            false
+                        }
+                    }
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Loads the preview of one tile off the UI thread.
+    fn preview(&mut self, wanted: Wanted, window: &mut Window, cx: &mut Context<Self>) {
+        let job = wanted.clone();
+        let cache = self.cache_home.clone();
+        let load = cx.background_spawn(async move {
+            if job.picture {
+                match preview::load(&job.path, job.size, Quality::Small, &cache) {
+                    Ok((_, pixels)) => {
+                        let image = RenderImage::new(vec![Frame::new(pixels)]);
+                        Content::Picture(Arc::new(image))
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        Content::Number
+                    }
+                }
+            } else {
+                preview::read_text(&job.path)
+                    .map_or(Content::Number, |lines| Content::Text(lines.into()))
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let content = load.await;
+            this.update_in(cx, |this, window, cx| {
+                if let Some(image) = this.previews.finish(&wanted, content) {
+                    cx.drop_image(image, Some(window));
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    /// Selects what a tile stands for, opening its folder if it is inside one.
+    fn reveal(
+        &mut self,
+        folder: PathBuf,
+        name: Option<OsString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut row = None;
+        self.change(window, cx, |tabs| row = tabs.reveal(folder, name));
+        if let Some(ix) = row {
+            self.shown = self.handle_of;
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
+        }
+    }
+
+    /// The treemap of the folder on the stage.
+    fn mosaic_view(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let area = div().relative().size_full().overflow_hidden();
+        let Some((base, folder)) = &self.mosaic else {
+            return area;
+        };
+        let note = |text: &'static str| {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(DIM))
+                .child(text)
+        };
+        match folder {
+            None => return area.child(note("Not looked into")),
+            Some(folder) if folder.count == 0 => return area.child(note("Empty")),
+            Some(_) => {}
+        }
+        area.children(
+            self.tiles
+                .iter()
+                .enumerate()
+                .flat_map(|(ix, tile)| self.tile(ix, tile, base, window, cx)),
+        )
+    }
+
+    /// One tile and, over a frame, its lid.
+    fn tile(
+        &self,
+        ix: usize,
+        tile: &Tile,
+        base: &Path,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl Iterator<Item = gpui::Stateful<gpui::Div>> + use<> {
+        let rect = tile.rect;
+        let folder = base.join(&tile.within);
+        let name = tile.name.clone();
+        let shown = name.as_ref().map_or_else(String::new, |name| {
+            name.to_string_lossy().replace(char::is_control, " ")
+        });
+        let frame = tile.face == Face::Frame;
+        let size = tile.size.map_or_else(String::new, mosaic::Size::text);
+        let number = |text: String| {
+            div()
+                .absolute()
+                .top(px(10.))
+                .bottom(px(10.))
+                .left(px(10.))
+                .right(px(10.))
+                .child(title::number(
+                    text.into(),
+                    self.tile_numbers[ix].clone(),
+                    TEXT,
+                ))
+        };
+        let big = rect.w >= 64.0 && rect.h >= 70.0;
+        let content = name
+            .as_ref()
+            .and_then(|name| self.previews.get(&folder.join(name)));
+        let mut body = div()
+            .id(("tile", ix))
+            .absolute()
+            .left(px(rect.x))
+            .top(px(rect.y))
+            .w(px(rect.w))
+            .h(px(rect.h))
+            .overflow_hidden()
+            .bg(rgb(if frame || tile.face == Face::Folder {
+                FRAME
+            } else {
+                TILE
+            }))
+            .border_2()
+            .border_color(rgb(if tile.inner { FRAME } else { BACKGROUND }));
+        body = match (tile.face, content) {
+            (Face::More(rest), _) => body.child(number(format!("+{rest}"))),
+            (Face::File, Some(Content::Picture(picture))) => body.child(
+                img(picture.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            ),
+            (Face::File, Some(Content::Text(lines))) => {
+                let room = ((rect.h - TILE_TOP) / TILE_LINE).max(0.0) as usize;
+                body.child(
+                    div()
+                        .size_full()
+                        .pt(px(TILE_TOP))
+                        .px(px(14.))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .font_family(self.mono.clone())
+                        .text_size(px(12.))
+                        .text_color(rgb(DIM))
+                        .children(lines.iter().take(room).map(|line| {
+                            div()
+                                .h(px(TILE_LINE))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child(line.clone())
+                        })),
+                )
+            }
+            (Face::File, Some(Content::Number)) if big => body.child(number(size.clone())),
+            // Too small to be worth reading: a picture or text comes later, or
+            // never.
+            (Face::File, None)
+                if big
+                    && !(rect.w > 110.0 && rect.h > 80.0)
+                    && !stage::is_picture(Path::new(&shown)) =>
+            {
+                body.child(number(size.clone()))
+            }
+            (Face::Folder, _) if tile.empty && rect.w >= 80.0 => body.child(number("Empty".into())),
+            _ => body,
+        };
+        if !frame {
+            body = body.hover(|d| d.border_color(rgb(ACCENT)));
+            let face = font("Spine Text");
+            let width = |text: &str| line_width(window, &face, TAB_TEXT, text);
+            let room = rect.w - 24.0;
+            if name.is_some() && rect.h > 40.0 && room >= 60.0 {
+                body = body.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .px(px(10.))
+                        .py(px(5.))
+                        .bg(rgb(BACKGROUND))
+                        .text_size(px(TAB_TEXT))
+                        .whitespace_nowrap()
+                        .child(mosaic::label(&shown, room, width)),
+                );
+            }
+        }
+        // A frame is clicked on its lid; a tile anywhere.
+        let target = (folder, name);
+        let click = cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+            let (folder, name) = target.clone();
+            this.reveal(folder, name, window, cx);
+        });
+        let lid = if frame {
+            let lid = div()
+                .id(("lid", ix))
+                .absolute()
+                .left(px(rect.x + 2.0))
+                .top(px(rect.y + 2.0))
+                .w(px(rect.w - 4.0))
+                .h(px(mosaic::LID))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .hover(|d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
+                .on_mouse_down(MouseButton::Left, click)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::BOLD)
+                        .child(shown),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(if tile.empty { "Empty".into() } else { size }),
+                );
+            Some(lid)
+        } else {
+            body = body.on_mouse_down(MouseButton::Left, click);
+            None
+        };
+        [body].into_iter().chain(lid)
     }
 
     /// Loads a picture or a text off the UI thread.
@@ -630,7 +1056,7 @@ impl Shell {
 
     /// The right-hand side: the picture or size, the drop list and, while files
     /// are dragged over the window, an accent border.
-    fn stage_area(&self) -> impl IntoElement + use<> {
+    fn stage_area(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut area = div()
             .relative()
             .flex_1()
@@ -639,6 +1065,7 @@ impl Shell {
             .overflow_hidden()
             .bg(rgb(RAISED));
         area = match self.stage.view() {
+            View::Nothing if self.mosaic_on => area.child(self.mosaic_view(window, cx)),
             View::Nothing => area,
             View::Picture(picture) => area.child(
                 img(picture.clone())
@@ -1197,6 +1624,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.restore_scroll();
         self.sync_stage(window, cx);
+        self.sync_mosaic(window, cx);
         let rows = self.tabs.active().rows();
         self.painted = rows.and_then(|rows| {
             let rows = rows.as_ref().ok()?;
@@ -1269,7 +1697,7 @@ impl Render for Shell {
                             .child(self.columns(cx))
                             .child(div().flex_1().min_h_0().child(self.list(cx))),
                     )
-                    .child(self.stage_area()),
+                    .child(self.stage_area(window, cx)),
             )
             // Last, so that it lies over everything.
             .when(resizable, |d| d.child(frame::resize_zone()))

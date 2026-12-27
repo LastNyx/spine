@@ -472,6 +472,20 @@ impl Tabs {
         }
     }
 
+    /// Selects `name` in `folder`, opening that folder first if it is not the
+    /// one shown. Returns the row to bring into view, if it is already there.
+    pub fn reveal(&mut self, folder: PathBuf, name: Option<OsString>) -> Option<usize> {
+        if self.active().path() != folder {
+            self.go(Place::new(folder, name));
+            return None;
+        }
+        let name = name?;
+        let mut rows = self.active().list().iter();
+        let ix = rows.position(|row| row.file_name() == name)?;
+        self.select(ix);
+        Some(ix)
+    }
+
     /// Moves the selection `delta` rows and returns where it is now.
     pub fn step(&mut self, delta: isize) -> Option<usize> {
         let tab = self.active();
@@ -674,6 +688,23 @@ mod tests {
 
     fn path(tabs: &Tabs) -> &Path {
         tabs.active().path()
+    }
+
+    #[test]
+    fn revealing_selects_here_or_opens_the_folder_first() {
+        let mut tabs = Tabs::new("/a".into());
+        load(&mut tabs, &["one", "two"]);
+        assert_eq!(tabs.reveal("/a".into(), Some("two".into())), Some(1));
+        assert_eq!(tabs.active().selected(), Some(1));
+        assert_eq!(tabs.reveal("/a".into(), None), None);
+        assert_eq!(path(&tabs), Path::new("/a"));
+
+        assert_eq!(tabs.reveal("/a/two".into(), Some("in".into())), None);
+        assert_eq!(path(&tabs), Path::new("/a/two"));
+        load(&mut tabs, &["at", "in"]);
+        assert_eq!(tabs.active().selected(), Some(1));
+        assert!(tabs.back());
+        assert_eq!(path(&tabs), Path::new("/a"));
     }
 
     #[test]

@@ -2,6 +2,7 @@ mod bench;
 mod dnd;
 mod frame;
 mod listing;
+mod mosaic;
 mod places;
 mod preview;
 mod reader;
