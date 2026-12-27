@@ -10,6 +10,7 @@ use crate::archive;
 use crate::listing::Row;
 use crate::mosaic::Folder;
 use crate::sandbox::{Cancel, Ticket};
+use crate::video;
 
 /// Bytes of decoded pictures kept.
 const LIMIT: usize = 256 << 20;
@@ -290,13 +291,23 @@ pub struct Stage<T> {
     framing: Vec<(Picture, Ticket)>,
     /// The frames of the video on the stage have been asked for.
     framed: bool,
-    /// Pictures of the target alone, outside the cache: the frames of a video
-    /// or the cover of a sound.
+    /// The video the selection is on.
+    film: Option<PathBuf>,
+    /// Which selection of a video this is, for its wait.
+    visit: u64,
+    /// Its wait has been started.
+    timed: bool,
+    /// The pointer has been over it, or it has been selected long enough: its
+    /// frames are wanted.
+    ripe: bool,
+    /// Its frames, as far as they have arrived, each at its place.
+    frames: Vec<Option<T>>,
+    /// The cover of a sound: like the frames, outside the cache.
     own: Vec<T>,
     /// Such pictures that are to be freed.
     spent: Vec<T>,
-    /// The frame the pointer is at.
-    step: Option<usize>,
+    /// Where the pointer is over the video, from 0 to 1.
+    across: Option<f32>,
     /// Not to be tried again while they stay wanted.
     failed: Vec<Picture>,
 }
@@ -328,9 +339,14 @@ impl<T: Clone> Stage<T> {
             lengths: HashMap::new(),
             framing: Vec::new(),
             framed: false,
+            film: None,
+            visit: 0,
+            timed: false,
+            ripe: false,
+            frames: Vec::new(),
             own: Vec::new(),
             spent: Vec::new(),
-            step: None,
+            across: None,
             failed: Vec::new(),
         }
     }
@@ -408,22 +424,49 @@ impl<T: Clone> Stage<T> {
             .unwrap_or_default()
     }
 
-    /// Takes the frames of a video, none if they could not be made, or `None`
-    /// if it was stopped. Returns what to load now.
-    pub fn finish_frames(&mut self, picture: &Picture, frames: Option<Vec<T>>) -> Vec<Job> {
-        self.framing.retain(|(running, _)| running != picture);
+    /// Takes one frame of a video as it is made, with its place among them.
+    pub fn add_frame(&mut self, picture: &Picture, place: usize, frame: T) {
         let wanted = matches!(&self.target, Target::Picture(wanted) if wanted == picture);
-        match frames {
-            Some(frames) if wanted && self.own.is_empty() => {
-                self.framed = true;
-                self.own = frames;
-            }
-            Some(frames) => self.spent.extend(frames),
-            // Stopped, and wanted again since.
-            None if wanted => self.framed = false,
-            None => {}
+        if !wanted || place >= video::FRAMES as usize {
+            self.spent.push(frame);
+            return;
+        }
+        self.frames.resize(video::FRAMES as usize, None);
+        self.spent.extend(self.frames[place].replace(frame));
+    }
+
+    /// Takes that no more frames of a video will come, and whether that is
+    /// because making them was stopped. Returns what to load now.
+    pub fn finish_frames(&mut self, picture: &Picture, stopped: bool) -> Vec<Job> {
+        self.framing.retain(|(running, _)| running != picture);
+        // Stopped, and wanted again since.
+        if stopped && matches!(&self.target, Target::Picture(wanted) if wanted == picture) {
+            self.framed = false;
         }
         self.jobs()
+    }
+
+    /// Starts the wait of a video that has just been selected: what to give
+    /// `dwelt` once it has lasted. `None` if no wait is to be started.
+    pub fn dwell(&mut self) -> Option<u64> {
+        if self.film.is_none() || self.timed || self.ripe {
+            return None;
+        }
+        self.timed = true;
+        Some(self.visit)
+    }
+
+    /// Takes that a wait has ended; if its video is still selected, the next
+    /// `want` asks for the frames.
+    pub fn dwelt(&mut self, visit: u64) {
+        if visit == self.visit {
+            self.ripe = true;
+        }
+    }
+
+    /// Whether the selection is on a video.
+    pub fn on_video(&self) -> bool {
+        self.film.is_some()
     }
 
     /// Pictures no longer shown, to be freed.
@@ -446,23 +489,34 @@ impl<T: Clone> Stage<T> {
     }
 
     /// Takes where the pointer is, from 0 at the left edge of the stage to 1
-    /// at the right, or `None` once it has left. True if another frame shows.
+    /// at the right, or `None` once it has left. True if that is elsewhere
+    /// than before. Over a video it asks for the frames.
     pub fn point(&mut self, across: Option<f32>) -> bool {
-        let count = match &self.target {
-            Target::Picture(picture) if is_video(&picture.path) => self.own.len(),
-            _ => 0,
-        };
-        let step = across
-            .filter(|_| count > 0)
-            .map(|across| ((across * count as f32).max(0.0) as usize).min(count - 1));
-        let changed = step != self.step;
-        self.step = step;
+        let across = across
+            .filter(|_| self.film.is_some())
+            .map(|across| across.clamp(0.0, 1.0));
+        self.ripe |= across.is_some();
+        let changed = across != self.across;
+        self.across = across;
         changed
     }
 
-    /// The frame to show over the video.
+    /// Where the pointer is over the video.
+    pub fn pointed(&self) -> Option<f32> {
+        self.across
+    }
+
+    /// The frame to show over the video: of those there are, the nearest to
+    /// the pointer.
     pub fn frame(&self) -> Option<&T> {
-        self.own.get(self.step?)
+        let last = video::FRAMES as usize - 1;
+        let step = ((self.across? * video::FRAMES as f32) as usize).min(last);
+        self.frames
+            .iter()
+            .enumerate()
+            .filter_map(|(place, frame)| Some((place.abs_diff(step), frame.as_ref()?)))
+            .min_by_key(|&(away, _)| away)
+            .map(|(_, frame)| frame)
     }
 
     /// Forgets every picture, and returns them to be freed.
@@ -473,9 +527,8 @@ impl<T: Clone> Stage<T> {
         self.quality = None;
         self.ahead.clear();
         self.drop_unwanted();
-        self.spent.append(&mut self.own);
-        self.step = None;
-        self.framed = false;
+        self.forget_own();
+        self.follow_film();
         let mut all = self.spent();
         all.extend(self.cache.kept.drain(..).map(|kept| kept.value));
         all
@@ -606,12 +659,34 @@ impl<T: Clone> Stage<T> {
         }
     }
 
+    /// Lets go of the pictures that are the target's alone.
+    fn forget_own(&mut self) {
+        self.framed = false;
+        self.across = None;
+        self.spent.append(&mut self.own);
+        self.spent.extend(self.frames.drain(..).flatten());
+    }
+
+    /// Starts anew for another video; the same one at another size keeps its
+    /// wait.
+    fn follow_film(&mut self) {
+        let film = match &self.target {
+            Target::Picture(picture) if is_video(&picture.path) => Some(&picture.path),
+            _ => None,
+        };
+        if film != self.film.as_ref() {
+            self.film = film.cloned();
+            self.visit += 1;
+            self.timed = false;
+            self.ripe = false;
+        }
+    }
+
     fn show_target(&mut self) {
         self.quality = None;
         self.read = false;
-        self.framed = false;
-        self.step = None;
-        self.spent.append(&mut self.own);
+        self.forget_own();
+        self.follow_film();
         let wanted = match &self.target {
             Target::Picture(picture) => Some(picture),
             _ => None,
@@ -769,11 +844,11 @@ impl<T: Clone> Stage<T> {
             }
             Target::Picture(wanted) => {
                 // One at a time: they are twelve runs.
-                if !self.framed
+                if self.ripe
+                    && !self.framed
                     && !self.held
                     && self.quality == Some(Quality::Sharp)
                     && self.framing.is_empty()
-                    && is_video(&wanted.path)
                     && self.lengths.contains_key(&wanted.path)
                 {
                     self.framed = true;
@@ -1279,15 +1354,91 @@ mod tests {
         stage.finish(&picture(name), Small, answer).1
     }
 
+    /// Selects a video and puts the pointer over it: its frames are asked for.
+    fn pointed(stage: &mut Stage<u32>, name: &str) {
+        assert_eq!(filmed(stage, name), []);
+        assert!(stage.point(Some(0.5)));
+        assert_eq!(want(stage, name), [Job::Frames(picture(name))]);
+    }
+
+    fn arrive(stage: &mut Stage<u32>, name: &str, places: &[usize]) {
+        for &place in places {
+            stage.add_frame(&picture(name), place, 100 + place as u32);
+        }
+    }
+
+    #[test]
+    fn frames_arrive_and_the_step_shows_the_nearest_there_is() {
+        let mut stage = Stage::default();
+        pointed(&mut stage, "a.mp4");
+        assert_eq!(stage.frame(), None);
+        let shows = |stage: &mut Stage<u32>, place: usize| {
+            stage.point(Some((place as f32 + 0.5) / 12.0));
+            stage.frame().copied()
+        };
+        arrive(&mut stage, "a.mp4", &[6]);
+        assert_eq!(shows(&mut stage, 0), Some(106));
+        assert_eq!(shows(&mut stage, 11), Some(106));
+        arrive(&mut stage, "a.mp4", &[3, 9]);
+        assert_eq!(shows(&mut stage, 0), Some(103));
+        assert_eq!(shows(&mut stage, 4), Some(103));
+        assert_eq!(shows(&mut stage, 5), Some(106));
+        assert_eq!(shows(&mut stage, 8), Some(109));
+        arrive(&mut stage, "a.mp4", &[0, 11]);
+        assert_eq!(shows(&mut stage, 1), Some(100));
+        assert_eq!(shows(&mut stage, 11), Some(111));
+        assert!(stage.spent().is_empty());
+    }
+
+    #[test]
+    fn frames_arrive_only_once_pointed_at_or_selected_a_while() {
+        let mut stage = Stage::default();
+        assert_eq!(filmed(&mut stage, "a.mp4"), []);
+        let first = stage.dwell().unwrap();
+        assert_eq!(stage.dwell(), None);
+        // Passed by: the wait of the first is of no use to the second.
+        assert_eq!(filmed(&mut stage, "b.mp4"), []);
+        stage.dwelt(first);
+        assert_eq!(want(&mut stage, "b.mp4"), []);
+        let second = stage.dwell().unwrap();
+        stage.dwelt(second);
+        assert_eq!(want(&mut stage, "b.mp4"), [Job::Frames(picture("b.mp4"))]);
+        // Another size is the same selection: no new wait.
+        let bigger = Picture {
+            size: (20, 20),
+            ..picture("b.mp4")
+        };
+        stage.want(Target::Picture(bigger), vec![], false);
+        assert_eq!(stage.dwell(), None);
+        // Only a video waits.
+        want(&mut stage, "c");
+        assert_eq!(stage.dwell(), None);
+    }
+
+    #[test]
+    fn frames_arrive_no_more_once_the_selection_moves_on() {
+        let mut stage = Stage::default();
+        pointed(&mut stage, "a.mp4");
+        arrive(&mut stage, "a.mp4", &[6]);
+        let cancel = stage.cancel_of_frames(&picture("a.mp4"));
+        want(&mut stage, "b.mp4");
+        assert!(cancel.is_cancelled());
+        assert_eq!(stage.spent(), [106]);
+        // A late one is freed, not shown.
+        arrive(&mut stage, "a.mp4", &[3]);
+        assert_eq!(stage.spent(), [103]);
+        stage.point(Some(0.5));
+        assert_eq!(stage.frame(), None);
+        assert_eq!(stage.finish_frames(&picture("a.mp4"), true), []);
+    }
+
     #[test]
     fn a_video_gets_its_frames_and_the_pointer_steps_through_them() {
         let mut stage = Stage::default();
-        let frames = || Job::Frames(picture("a.mp4"));
-        assert_eq!(filmed(&mut stage, "a.mp4"), [frames()]);
+        pointed(&mut stage, "a.mp4");
         assert_eq!(stage.length(), Some(760.0));
-        // Nothing to step through yet.
-        assert!(!stage.point(Some(0.5)));
-        stage.finish_frames(&picture("a.mp4"), Some((100..112).collect()));
+        arrive(&mut stage, "a.mp4", &(0..12).collect::<Vec<_>>());
+        stage.finish_frames(&picture("a.mp4"), false);
         assert_eq!(want(&mut stage, "a.mp4"), []);
         for (across, frame) in [(0.0, 100), (0.5, 106), (1.0, 111), (-1.0, 100)] {
             stage.point(Some(across));
@@ -1304,15 +1455,18 @@ mod tests {
     #[test]
     fn frames_of_a_video_left_behind_are_stopped_and_freed() {
         let mut stage = Stage::default();
-        filmed(&mut stage, "a.mp4");
+        pointed(&mut stage, "a.mp4");
         let cancel = stage.cancel_of_frames(&picture("a.mp4"));
         want(&mut stage, "b.mp4");
         assert!(cancel.is_cancelled());
-        assert_eq!(stage.finish_frames(&picture("a.mp4"), Some(vec![7])), []);
+        stage.add_frame(&picture("a.mp4"), 0, 7);
+        assert_eq!(stage.finish_frames(&picture("a.mp4"), true), []);
         assert_eq!(stage.spent(), [7]);
         // Not while an arrow key is held.
         let held = stage.want(target("a.mp4"), vec![], true);
         assert_eq!(held, []);
+        stage.point(Some(0.5));
+        assert_eq!(stage.want(target("a.mp4"), vec![], true), []);
         assert_eq!(want(&mut stage, "a.mp4"), [Job::Frames(picture("a.mp4"))]);
     }
 

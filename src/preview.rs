@@ -303,38 +303,75 @@ pub fn film(
     .unwrap_or_else(|_| Err(format!("{}: could not be drawn", path.display())))
 }
 
-/// The frames to step through a video, each as `film` gives one, from the
-/// contact sheet kept in our store or made now.
-pub fn frames(
-    path: &Path,
+/// The frames to step through a video, each as `film` gives one, handed over
+/// one at a time: from the contact sheet kept in our store, or as they are
+/// made, the sheet being kept once it is complete.
+pub struct Frames {
+    path: PathBuf,
     size: (u32, u32),
-    cache: &Path,
-    cancel: &Cancel,
-) -> Result<Vec<RgbaImage>, String> {
-    catch_unwind(AssertUnwindSafe(|| {
-        let store = Store::under(cache);
-        let entry = store.sheet_entry(path);
-        let kept = entry
-            .as_ref()
-            .and_then(|entry| store.load_within(entry, video::SHEET_SIDE));
-        let sheet = match kept {
-            Some(sheet) => sheet,
-            None => {
-                let info = video::probe(path, cancel)?;
-                let sheet = video::contact_sheet(path, &info, cancel)?;
-                if let Some(entry) = &entry {
-                    // A failed write only means it is made again next time.
-                    let _ = store.save_within(entry, &sheet, video::SHEET_SIDE);
+    cache: PathBuf,
+    state: Making,
+}
+
+enum Making {
+    New,
+    Kept(std::iter::Enumerate<std::vec::IntoIter<DynamicImage>>),
+    Drawing(video::Sheet, Option<preview_cache::Entry>),
+    Done,
+}
+
+impl Frames {
+    pub fn new(path: &Path, size: (u32, u32), cache: &Path) -> Frames {
+        Frames {
+            path: path.to_path_buf(),
+            size,
+            cache: cache.to_path_buf(),
+            state: Making::New,
+        }
+    }
+
+    /// The next frame and its place among them, or `None` after the last.
+    pub fn draw(&mut self, cancel: &Cancel) -> Result<Option<(usize, RgbaImage)>, String> {
+        catch_unwind(AssertUnwindSafe(|| self.step(cancel)))
+            .unwrap_or_else(|_| Err(format!("{}: could not be drawn", self.path.display())))
+    }
+
+    fn step(&mut self, cancel: &Cancel) -> Result<Option<(usize, RgbaImage)>, String> {
+        let store = Store::under(&self.cache);
+        if matches!(self.state, Making::New) {
+            let entry = store.sheet_entry(&self.path);
+            let kept = entry
+                .as_ref()
+                .and_then(|entry| store.load_within(entry, video::SHEET_SIDE));
+            self.state = match kept {
+                Some(sheet) => Making::Kept(video::cut(&sheet).into_iter().enumerate()),
+                None => {
+                    let info = video::probe(&self.path, cancel)?;
+                    Making::Drawing(video::Sheet::of(&info)?, entry)
                 }
-                sheet
-            }
+            };
+        }
+        let next = match &mut self.state {
+            Making::Kept(frames) => frames.next(),
+            Making::Drawing(sheet, _) => sheet.draw(&self.path, cancel),
+            Making::New | Making::Done => None,
         };
-        Ok(video::cut(&sheet)
-            .into_iter()
-            .map(|frame| fit(frame, size))
-            .collect())
-    }))
-    .unwrap_or_else(|_| Err(format!("{}: could not be drawn", path.display())))
+        if let Some((ix, frame)) = next {
+            return Ok(Some((ix, fit(frame, self.size))));
+        }
+        // A sheet that was not finished is not kept.
+        if cancel.is_cancelled() {
+            return Err("no longer wanted".into());
+        }
+        if let Making::Drawing(sheet, entry) = std::mem::replace(&mut self.state, Making::Done) {
+            let sheet = sheet.whole()?;
+            if let Some(entry) = &entry {
+                // A failed write only means it is made again next time.
+                let _ = store.save_within(entry, &sheet, video::SHEET_SIDE);
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// What a sound file says of itself, and its cover, just fitting `size`, in
@@ -1056,15 +1093,20 @@ mod tests {
         );
         let store = Store::under(&cache);
         assert!(store.holds(&store.entry(&path).unwrap()));
-        let stepped = frames(&path, (100, 100), &cache, &cancel).unwrap();
+        let all = |cancel: &Cancel| {
+            let mut frames = Frames::new(&path, (100, 100), &cache);
+            std::iter::from_fn(|| frames.draw(cancel).unwrap()).collect::<Vec<_>>()
+        };
+        let stepped = all(&cancel);
         assert_eq!(stepped.len(), 12);
-        assert_eq!(stepped[0].dimensions(), (100, 100));
+        assert_eq!(stepped[0].0, 6);
+        assert_eq!(stepped[0].1.dimensions(), (100, 100));
         assert!(store.holds(&store.sheet_entry(&path).unwrap()));
         // From the store: nothing is run for a request already dropped.
         let ticket = crate::sandbox::Ticket::default();
         ticket.cancel();
-        let again = frames(&path, (100, 100), &cache, &ticket.watch()).unwrap();
-        assert_eq!(again.len(), 12);
+        let mut kept = Frames::new(&path, (100, 100), &cache);
+        assert_eq!(kept.draw(&ticket.watch()).unwrap().unwrap().0, 0);
     }
 
     #[test]

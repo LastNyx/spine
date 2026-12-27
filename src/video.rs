@@ -246,38 +246,71 @@ pub fn within(size: (u32, u32), side: u32) -> (u32, u32) {
     (part(size.0), part(size.1))
 }
 
-/// `FRAMES` frames from all over the video in one picture, row by row. A frame
-/// that cannot be read, past a broken end, is the one before it.
-pub fn contact_sheet(path: &Path, info: &Info, cancel: &Cancel) -> Result<DynamicImage, String> {
-    let (Some(size), Some(seconds)) = (info.size, info.seconds) else {
-        return Err("no length to step through".into());
-    };
-    let cell = within(size, CELL);
-    let mut frames: Vec<Option<DynamicImage>> = Vec::new();
-    for ix in 0..FRAMES {
-        let at = seconds * (f64::from(ix) + 0.5) / f64::from(FRAMES);
-        let found = frame(path, Source::Film, at, cell, cancel);
-        if cancel.is_cancelled() {
-            return Err("no longer wanted".into());
+/// The order the frames are made in, so that the whole length is covered
+/// early.
+const ORDER: [usize; FRAMES as usize] = [6, 3, 9, 0, 11, 1, 2, 4, 5, 7, 8, 10];
+
+/// A contact sheet in the making: `FRAMES` frames from all over the video.
+pub struct Sheet {
+    cell: (u32, u32),
+    seconds: f64,
+    drawn: Vec<Option<DynamicImage>>,
+    tried: usize,
+}
+
+impl Sheet {
+    pub fn of(info: &Info) -> Result<Sheet, String> {
+        let (Some(size), Some(seconds)) = (info.size, info.seconds) else {
+            return Err("no length to step through".into());
+        };
+        Ok(Sheet {
+            cell: within(size, CELL),
+            seconds,
+            drawn: vec![None; FRAMES as usize],
+            tried: 0,
+        })
+    }
+
+    /// The next frame that can be read, with its place; `None` once all have
+    /// been tried or it is no longer wanted.
+    pub fn draw(&mut self, path: &Path, cancel: &Cancel) -> Option<(usize, DynamicImage)> {
+        while let Some(&ix) = ORDER.get(self.tried) {
+            let at = self.seconds * (ix as f64 + 0.5) / f64::from(FRAMES);
+            let found = frame(path, Source::Film, at, self.cell, cancel);
+            if cancel.is_cancelled() {
+                return None;
+            }
+            self.tried += 1;
+            if let Ok(found) = found {
+                self.drawn[ix] = Some(found.clone());
+                return Some((ix, found));
+            }
         }
-        frames.push(found.ok());
+        None
     }
-    let mut before = frames
-        .iter()
-        .flatten()
-        .next()
-        .cloned()
-        .ok_or("no frame could be read")?;
-    let mut sheet = RgbaImage::new(cell.0 * COLUMNS, cell.1 * FRAMES.div_ceil(COLUMNS));
-    for (ix, found) in (0..).zip(frames) {
-        before = found.unwrap_or(before);
-        let (x, y) = (cell.0 * (ix % COLUMNS), cell.1 * (ix / COLUMNS));
-        image::imageops::replace(&mut sheet, &before.to_rgba8(), x.into(), y.into());
+
+    /// All in one picture, row by row. A frame that could not be read, past a
+    /// broken end, is the one before it.
+    pub fn whole(self) -> Result<DynamicImage, String> {
+        let cell = self.cell;
+        let mut before = self
+            .drawn
+            .iter()
+            .flatten()
+            .next()
+            .cloned()
+            .ok_or("no frame could be read")?;
+        let mut sheet = RgbaImage::new(cell.0 * COLUMNS, cell.1 * FRAMES.div_ceil(COLUMNS));
+        for (ix, found) in (0..).zip(self.drawn) {
+            before = found.unwrap_or(before);
+            let (x, y) = (cell.0 * (ix % COLUMNS), cell.1 * (ix / COLUMNS));
+            image::imageops::replace(&mut sheet, &before.to_rgba8(), x.into(), y.into());
+        }
+        // Without alpha it is kept as a JPEG.
+        Ok(DynamicImage::ImageRgb8(
+            DynamicImage::ImageRgba8(sheet).to_rgb8(),
+        ))
     }
-    // Without alpha it is kept as a JPEG.
-    Ok(DynamicImage::ImageRgb8(
-        DynamicImage::ImageRgba8(sheet).to_rgb8(),
-    ))
 }
 
 /// The frames of a contact sheet, in their order.
@@ -350,6 +383,54 @@ pub mod tests {
         make(dir, name, &args)
     }
 
+    /// Every frame of a sheet, in the order they arrive, and the sheet.
+    fn contact_sheet(
+        path: &Path,
+        info: &Info,
+        cancel: &Cancel,
+    ) -> Result<(Vec<usize>, DynamicImage), String> {
+        let mut sheet = Sheet::of(info)?;
+        let places = std::iter::from_fn(|| sheet.draw(path, cancel))
+            .map(|(ix, _)| ix)
+            .collect();
+        Ok((places, sheet.whole()?))
+    }
+
+    #[test]
+    fn frames_arrive_from_all_over_the_video_first() {
+        let temp = Sample::create().unwrap();
+        let Some(path) = film(temp.dir(), "film.mp4", "160x120") else {
+            return;
+        };
+        let cancel = Cancel::default();
+        let info = probe(&path, &cancel).unwrap();
+        let places = contact_sheet(&path, &info, &cancel).unwrap().0;
+        assert_eq!(places, [6, 3, 9, 0, 11, 1, 2, 4, 5, 7, 8, 10]);
+        // Nothing more for a request dropped on the way.
+        let ticket = crate::sandbox::Ticket::default();
+        let mut sheet = Sheet::of(&info).unwrap();
+        assert_eq!(sheet.draw(&path, &ticket.watch()).unwrap().0, 6);
+        ticket.cancel();
+        assert!(sheet.draw(&path, &ticket.watch()).is_none());
+    }
+
+    #[test]
+    fn frames_arrive_from_a_video_with_a_broken_end() {
+        let temp = Sample::create().unwrap();
+        let Some(path) = film(temp.dir(), "film.mp4", "160x120") else {
+            return;
+        };
+        let whole = fs::read(&path).unwrap();
+        let cut_short = temp.dir().join("cut.mp4");
+        fs::write(&cut_short, &whole[..whole.len() * 2 / 3]).unwrap();
+        let cancel = Cancel::default();
+        let info = probe(&cut_short, &cancel).unwrap();
+        let (places, sheet) = contact_sheet(&cut_short, &info, &cancel).unwrap();
+        // The end is not handed over, and the sheet is complete all the same.
+        assert!(places.contains(&0) && !places.contains(&11), "{places:?}");
+        assert_eq!(cut(&sheet).len(), 12);
+    }
+
     #[test]
     fn a_video_is_measured_and_its_frames_are_drawn() {
         let temp = Sample::create().unwrap();
@@ -362,7 +443,7 @@ pub mod tests {
         assert!((info.seconds.unwrap() - 1.0).abs() < 0.1);
         let one = frame(&path, Source::Film, 0.1, (160, 120), &cancel).unwrap();
         assert_eq!((one.width(), one.height()), (160, 120));
-        let sheet = contact_sheet(&path, &info, &cancel).unwrap();
+        let sheet = contact_sheet(&path, &info, &cancel).unwrap().1;
         assert_eq!((sheet.width(), sheet.height()), (1280, 720));
         let frames = cut(&sheet);
         assert_eq!(frames.len(), 12);
@@ -378,7 +459,10 @@ pub mod tests {
         };
         let info = probe(&tall, &cancel).unwrap();
         assert_eq!(info.size, Some((120, 320)));
-        assert_eq!(contact_sheet(&tall, &info, &cancel).unwrap().height(), 960);
+        assert_eq!(
+            contact_sheet(&tall, &info, &cancel).unwrap().1.height(),
+            960
+        );
 
         let whole = fs::read(&tall).unwrap();
         let cut_short = temp.dir().join("cut.mp4");
@@ -386,7 +470,7 @@ pub mod tests {
         let info = probe(&cut_short, &cancel).unwrap();
         assert!(frame(&cut_short, Source::Film, 0.0, (60, 160), &cancel).is_ok());
         assert_eq!(
-            cut(&contact_sheet(&cut_short, &info, &cancel).unwrap()).len(),
+            cut(&contact_sheet(&cut_short, &info, &cancel).unwrap().1).len(),
             12
         );
 

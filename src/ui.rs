@@ -15,7 +15,7 @@ use gpui::{
     Context, Decorations, ExternalPaths, FocusHandle, Font, FontWeight, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, NavigationDirection, ObjectFit, RenderImage, ScrollEvent,
     ScrollStrategy, SharedString, TextRun, UniformListScrollHandle, Window, div, font, img, point,
-    prelude::*, px, rgb, uniform_list,
+    prelude::*, px, relative, rgb, uniform_list,
 };
 use image::Frame;
 
@@ -126,6 +126,26 @@ fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
 /// Kept free around a sheet on the stage.
 const SHEET_MARGIN: f32 = 32.0;
 
+/// How long a video is selected before its frames are made without the
+/// pointer.
+const DWELL: Duration = Duration::from_millis(500);
+/// How thick the line is that shows where the pointer is in a video.
+const SCRUB_LINE: f32 = 3.0;
+/// The artist and length of a sound.
+const SONG_TEXT: f32 = 19.0;
+
+/// The length of a video, or with the pointer `across` it the time there too.
+fn time_at(across: Option<f32>, length: f64) -> String {
+    match across {
+        Some(across) => format!(
+            "{} / {}",
+            video::clock(f64::from(across) * length),
+            video::clock(length)
+        ),
+        None => video::clock(length),
+    }
+}
+
 /// A note in the lower right corner of the stage.
 fn corner(text: String) -> gpui::Div {
     div()
@@ -185,6 +205,8 @@ enum Mini {
     Picture,
     /// A document or text, told by its name alone.
     Paper,
+    Archive,
+    Sound,
     Other,
 }
 
@@ -206,6 +228,10 @@ impl Mini {
                 .any(|known| extension.eq_ignore_ascii_case(known))
         }) {
             Mini::Paper
+        } else if archive::is_archive(path) {
+            Mini::Archive
+        } else if stage::is_sound(path) {
+            Mini::Sound
         } else {
             Mini::Other
         }
@@ -248,6 +274,46 @@ impl Mini {
                     .bg(rgb(PAPER))
                     .children((0..3).map(|_| div().h(px(1.)).bg(rgb(PAPER_LINES)))),
             ),
+            // A box with a band around it.
+            (Mini::Archive, _) => {
+                let (colour, band) = if on_accent {
+                    (ON_ACCENT, ACCENT)
+                } else {
+                    (DIM, BACKGROUND)
+                };
+                frame.items_center().child(
+                    div()
+                        .w(px(18.))
+                        .h(px(16.))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .bg(rgb(colour))
+                        .child(div().w_full().h(px(3.)).bg(rgb(band))),
+                )
+            }
+            // A note: its head, stem and flag.
+            (Mini::Sound, _) => {
+                let colour = rgb(if on_accent { ON_ACCENT } else { DIM });
+                let part = |left, top, width, height| {
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(width))
+                        .h(px(height))
+                        .bg(colour)
+                };
+                frame.child(
+                    div()
+                        .relative()
+                        .w(px(14.))
+                        .h_full()
+                        .child(part(2., 12., 7., 6.).rounded_full())
+                        .child(part(7., 2., 2., 13.))
+                        .child(part(9., 2., 4., 4.)),
+                )
+            }
             (Mini::Other, _) => {
                 frame
                     .border_2()
@@ -424,8 +490,8 @@ pub struct Shell {
     /// The mosaic of the archive on the stage: names that are no paths.
     archive_tiles: Vec<Tile>,
     archive_numbers: Vec<Rc<RefCell<title::Cache>>>,
-    /// The title, artist and length of a sound without a cover.
-    song_caches: [Rc<RefCell<title::Cache>>; 3],
+    /// The title of a sound without a cover.
+    song_cache: Rc<RefCell<title::Cache>>,
     /// The mosaic of selected files on show and the one being chosen.
     choosing: Choosing,
     /// The folders among them are still to be looked into.
@@ -516,7 +582,7 @@ impl Shell {
             tile_numbers: Vec::new(),
             archive_tiles: Vec::new(),
             archive_numbers: Vec::new(),
-            song_caches: Default::default(),
+            song_cache: Rc::default(),
             choosing: Choosing::default(),
             to_look: false,
             looking: false,
@@ -974,6 +1040,21 @@ impl Shell {
         for job in self.stage.want(target, ahead, self.stepping) {
             self.start(job, window, cx);
         }
+    }
+
+    /// Asks for the frames of a video that stays selected.
+    fn wait_on_video(&mut self, cx: &mut Context<Self>) {
+        let Some(visit) = self.stage.dwell() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DWELL).await;
+            this.update(cx, |this, cx| {
+                this.stage.dwelt(visit);
+                cx.notify();
+            })
+        })
+        .detach();
     }
 
     /// Points the stage at the selected result.
@@ -1511,7 +1592,8 @@ impl Shell {
         )
     }
 
-    /// The cover of a sound, or else what it says of itself in large type.
+    /// The cover of a sound, or else what it says of itself: the title in large
+    /// type, the artist and length below it.
     fn song_view(&self, song: &Song<Shown>) -> gpui::Div {
         let area = div().size_full().overflow_hidden();
         if let Some((cover, _)) = &song.cover {
@@ -1521,31 +1603,30 @@ impl Shell {
                     .object_fit(ObjectFit::Contain),
             );
         }
-        let lines = [
-            Some(&song.title),
-            song.artist.as_ref(),
-            song.length.as_ref(),
-        ];
+        let title = title::title(song.title.clone().into(), self.song_cache.clone(), TEXT);
+        let below = |line: &String| {
+            div()
+                .w_full()
+                .truncate()
+                .text_size(px(SONG_TEXT))
+                .child(line.replace(char::is_control, " "))
+        };
         area.flex()
             .flex_col()
             .justify_center()
             .px(px(32.))
+            .child(div().w_full().child(title))
+            .children(song.artist.as_ref().map(below))
             .children(
-                lines
-                    .into_iter()
-                    .zip(&self.song_caches)
-                    .filter_map(|(line, cache)| {
-                        let title = title::title(line?.clone().into(), cache.clone(), TEXT);
-                        Some(div().w_full().child(title))
-                    }),
+                song.length
+                    .as_ref()
+                    .map(|line| below(line).text_color(rgb(DIM))),
             )
     }
 
-    /// Over a video: the frame under the pointer and the length.
+    /// Over a video: the frame under the pointer, a line that shows where that
+    /// is, and the time there or else the length.
     fn video_view(&self, area: gpui::Div, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
-        let Some(length) = self.stage.length() else {
-            return area;
-        };
         let scale = window.scale_factor();
         let frame = self
             .stage
@@ -1563,8 +1644,21 @@ impl Shell {
                 cx.notify();
             }
         });
+        let across = self.stage.pointed();
+        let line = across.map(|across| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(SCRUB_LINE))
+                .bg(rgb(BACKGROUND))
+                .child(div().h_full().w(relative(across)).bg(rgb(ACCENT)))
+        });
+        let time = self.stage.length().map(|length| time_at(across, length));
         area.children(frame)
-            .child(corner(video::clock(length)))
+            .children(time.map(corner))
+            .children(line.filter(|_| self.stage.length().is_some()))
             .child(
                 div()
                     .id("video")
@@ -1915,33 +2009,48 @@ impl Shell {
                 .detach();
             }
             Job::Frames(picture) => {
-                let (path, size) = (picture.path.clone(), picture.size);
-                let cache = self.cache_home.clone();
+                let mut frames =
+                    preview::Frames::new(&picture.path, picture.size, &self.cache_home);
                 let cancel = self.stage.cancel_of_frames(&picture);
-                let stop = cancel.clone();
-                let make = cx.background_spawn(async move {
-                    preview::frames(&path, size, &cache, &stop).map(|frames| {
-                        let shown =
-                            |pixels| (Arc::new(RenderImage::new(vec![Frame::new(pixels)])), false);
-                        frames.into_iter().map(shown).collect::<Vec<Shown>>()
-                    })
-                });
                 cx.spawn_in(window, async move |this, cx| {
-                    let made = make.await;
-                    this.update_in(cx, |this, window, cx| {
-                        let frames = match made {
-                            Ok(frames) => Some(frames),
-                            Err(_) if cancel.is_cancelled() => None,
-                            Err(error) => {
-                                eprintln!("{}: {error}", picture.path.display());
-                                Some(Vec::new())
+                    loop {
+                        let stop = cancel.clone();
+                        let draw = cx.background_spawn(async move {
+                            let drawn = frames.draw(&stop).map(|frame| {
+                                frame.map(|(place, pixels)| {
+                                    let image = RenderImage::new(vec![Frame::new(pixels)]);
+                                    (place, (Arc::new(image), false))
+                                })
+                            });
+                            (frames, drawn)
+                        });
+                        let (back, drawn) = draw.await;
+                        frames = back;
+                        let more = this.update_in(cx, |this, window, cx| {
+                            cx.notify();
+                            match drawn {
+                                Ok(Some((place, frame))) if !cancel.is_cancelled() => {
+                                    this.stage.add_frame(&picture, place, frame);
+                                    true
+                                }
+                                drawn => {
+                                    if let Err(error) = drawn
+                                        && !cancel.is_cancelled()
+                                    {
+                                        eprintln!("{}: {error}", picture.path.display());
+                                    }
+                                    let stopped = cancel.is_cancelled();
+                                    for job in this.stage.finish_frames(&picture, stopped) {
+                                        this.start(job, window, cx);
+                                    }
+                                    false
+                                }
                             }
-                        };
-                        for job in this.stage.finish_frames(&picture, frames) {
-                            this.start(job, window, cx);
+                        });
+                        if !matches!(more, Ok(true)) {
+                            break;
                         }
-                        cx.notify();
-                    })
+                    }
                 })
                 .detach();
             }
@@ -2040,10 +2149,7 @@ impl Shell {
                         .page()
                         .map(|(page, pages)| corner(format!("{page} of {pages}"))),
                 ),
-            View::Picture(picture) => {
-                let area = area.child(picture_view(picture, window.scale_factor()));
-                self.video_view(area, window, cx)
-            }
+            View::Picture(picture) => area.child(picture_view(picture, window.scale_factor())),
             View::Found(Found::Archive(_)) => area.child(self.archive_view(window, cx)),
             View::Found(Found::Song(song)) => area.child(self.song_view(song)),
             View::Text(lines) => area.child(
@@ -2078,6 +2184,10 @@ impl Shell {
                     .child(why.clone()),
             ),
         };
+        // Also before the first picture: the pointer asks for the frames.
+        if self.stage.on_video() {
+            area = self.video_view(area, window, cx);
+        }
         if self.stage.page().is_some() {
             area = area.on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 // Down the wheel is on through the pages.
@@ -2762,6 +2872,7 @@ impl Render for Shell {
         // A folder that was left gets no more small versions made.
         self.warm.open(self.tabs.active().visit());
         self.sync_stage(window, cx);
+        self.wait_on_video(cx);
         self.sync_mosaic(window, cx);
         self.sync_archive(window);
         let rows = self.tabs.active().rows();
@@ -2888,8 +2999,20 @@ mod tests {
         assert_eq!(mini("a.JPG", false), Mini::Picture);
         assert_eq!(mini("notes.MD", false), Mini::Paper);
         assert_eq!(mini("report.pdf", false), Mini::Paper);
-        assert_eq!(mini("disk.iso", false), Mini::Other);
+        assert_eq!(mini("disk.iso", false), Mini::Archive);
+        assert_eq!(mini("disk.bin", false), Mini::Other);
         assert_eq!(mini("README", false), Mini::Other);
+        assert_eq!(mini("a.tar.xz", false), Mini::Archive);
+        assert_eq!(mini("a.ZIP", false), Mini::Archive);
+        assert_eq!(mini("a.flac", false), Mini::Sound);
+        assert_eq!(mini("a.zip", true), Mini::Folder);
+    }
+
+    #[test]
+    fn a_video_tells_the_time_under_the_pointer() {
+        assert_eq!(time_at(None, 760.0), "12:40");
+        assert_eq!(time_at(Some(0.0), 760.0), "0:00 / 12:40");
+        assert_eq!(time_at(Some(0.329), 760.0), "4:10 / 12:40");
     }
 
     #[test]
