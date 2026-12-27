@@ -22,6 +22,7 @@ use crate::pdf;
 use crate::preview_cache::{self, Store};
 use crate::sandbox::Cancel;
 use crate::stage::{self, Quality};
+use crate::video;
 
 const MAX_PIXELS: u64 = 200_000_000;
 /// Enough for `MAX_PIXELS` of RGBA.
@@ -283,11 +284,117 @@ pub fn sheet(
     .unwrap_or_else(|_| Err(format!("{}: could not be drawn", path.display())))
 }
 
-/// Page 1 of a PDF, or an SVG, for a tile or a row: cropped to `size`.
+/// The frame at a tenth of a video, cropped to a `size` stage, in BGRA, with
+/// its length in seconds.
+pub fn film(
+    path: &Path,
+    size: (u32, u32),
+    cancel: &Cancel,
+) -> Result<(RgbaImage, Option<f64>), String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let info = video::probe(path, cancel)?;
+        let room = video::covering(info.size.ok_or("no picture in it")?, size);
+        let at = info.seconds.unwrap_or(0.0) / 10.0;
+        let draw = |at| video::frame(path, video::Source::Film, at, room, cancel);
+        // A broken end may leave nothing there.
+        let picture = draw(at).or_else(|_| draw(0.0))?;
+        Ok((fit(picture, size), info.seconds))
+    }))
+    .unwrap_or_else(|_| Err(format!("{}: could not be drawn", path.display())))
+}
+
+/// The frames to step through a video, each as `film` gives one, from the
+/// contact sheet kept in our store or made now.
+pub fn frames(
+    path: &Path,
+    size: (u32, u32),
+    cache: &Path,
+    cancel: &Cancel,
+) -> Result<Vec<RgbaImage>, String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let store = Store::under(cache);
+        let entry = store.sheet_entry(path);
+        let kept = entry
+            .as_ref()
+            .and_then(|entry| store.load_within(entry, video::SHEET_SIDE));
+        let sheet = match kept {
+            Some(sheet) => sheet,
+            None => {
+                let info = video::probe(path, cancel)?;
+                let sheet = video::contact_sheet(path, &info, cancel)?;
+                if let Some(entry) = &entry {
+                    // A failed write only means it is made again next time.
+                    let _ = store.save_within(entry, &sheet, video::SHEET_SIDE);
+                }
+                sheet
+            }
+        };
+        Ok(video::cut(&sheet)
+            .into_iter()
+            .map(|frame| fit(frame, size))
+            .collect())
+    }))
+    .unwrap_or_else(|_| Err(format!("{}: could not be drawn", path.display())))
+}
+
+/// What a sound file says of itself, and its cover, just fitting `size`, in
+/// BGRA.
+pub struct Song {
+    pub title: String,
+    pub artist: Option<String>,
+    pub seconds: Option<f64>,
+    pub cover: Option<RgbaImage>,
+}
+
+pub fn song(path: &Path, size: (u32, u32), cancel: &Cancel) -> Result<Song, String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let info = video::probe(path, cancel)?;
+        let cover = info.cover.and_then(|cover| {
+            let room = video::within(cover, size.0.min(size.1).clamp(1, THUMBNAIL_SIDE));
+            video::frame(path, video::Source::Cover, 0.0, room, cancel)
+                .ok()
+                .map(bgra)
+        });
+        let name = || {
+            let stem = path.file_stem().unwrap_or_default();
+            stem.to_string_lossy().replace(char::is_control, " ")
+        };
+        Ok(Song {
+            title: info.title.unwrap_or_else(name),
+            artist: info.artist,
+            seconds: info.seconds,
+            cover,
+        })
+    }))
+    .unwrap_or_else(|_| Err(format!("{}: could not be read", path.display())))
+}
+
+/// The first frame of a video, kept as its small version.
+fn first_frame(path: &Path, cache: &Path, cancel: &Cancel) -> Result<DynamicImage, String> {
+    let store = Store::under(cache);
+    let entry = store.entry(path);
+    if let Some(picture) = entry.as_ref().and_then(|entry| store.load(entry)) {
+        return Ok(picture);
+    }
+    let info = video::probe(path, cancel)?;
+    let room = video::within(info.size.ok_or("no picture in it")?, preview_cache::SIDE);
+    let picture = video::frame(path, video::Source::Film, 0.0, room, cancel)?;
+    if let Some(entry) = &entry {
+        let _ = store.save(entry, &picture);
+    }
+    Ok(picture)
+}
+
+/// Page 1 of a PDF, an SVG, or the first frame of a video, for a tile or a
+/// row: cropped to `size`.
 pub fn thumb(path: &Path, size: (u32, u32), cache: &Path) -> Result<RgbaImage, String> {
     catch_unwind(AssertUnwindSafe(|| {
         let cancel = Cancel::default();
         let room = (preview_cache::SIDE, preview_cache::SIDE);
+        // Not from the shared cache: its frame of a video is not the first.
+        if stage::is_video(path) {
+            return Ok(fit(first_frame(path, cache, &cancel)?, size));
+        }
         let picture = small(path, cache, || {
             if stage::is_pdf(path) {
                 let info = pdf::info(path, 1, &cancel)?;
@@ -930,6 +1037,34 @@ mod tests {
         let path = temp.dir().join("huge.svg");
         fs::write(&path, vec![b' '; SVG_BYTES as usize + 1]).unwrap();
         assert!(drawing(&path, (8, 8)).unwrap_err().contains("too big"));
+    }
+
+    #[test]
+    fn a_video_gives_a_frame_for_the_stage_a_thumb_and_a_kept_sheet() {
+        let temp = Sample::create().unwrap();
+        let cache = temp.dir().join("cache");
+        let Some(path) = crate::video::tests::film(temp.dir(), "film.mp4", "320x240") else {
+            return;
+        };
+        let cancel = Cancel::default();
+        let (shown, seconds) = film(&path, (100, 100), &cancel).unwrap();
+        assert_eq!(shown.dimensions(), (100, 100));
+        assert!(seconds.is_some());
+        assert_eq!(
+            thumb(&path, (40, 20), &cache).unwrap().dimensions(),
+            (40, 20)
+        );
+        let store = Store::under(&cache);
+        assert!(store.holds(&store.entry(&path).unwrap()));
+        let stepped = frames(&path, (100, 100), &cache, &cancel).unwrap();
+        assert_eq!(stepped.len(), 12);
+        assert_eq!(stepped[0].dimensions(), (100, 100));
+        assert!(store.holds(&store.sheet_entry(&path).unwrap()));
+        // From the store: nothing is run for a request already dropped.
+        let ticket = crate::sandbox::Ticket::default();
+        ticket.cancel();
+        let again = frames(&path, (100, 100), &cache, &ticket.watch()).unwrap();
+        assert_eq!(again.len(), 12);
     }
 
     #[test]

@@ -30,10 +30,10 @@ use crate::places::{self, Asking, Place};
 use crate::preview_cache::{self, Store, Warm};
 use crate::reader::{Reader, Update};
 use crate::search::{self, Engine, Queries, Search};
-use crate::stage::{Job, Quality, Stage, Steps, Target, Text, Travel, View, Wheel};
+use crate::stage::{Found, Job, Quality, Song, Stage, Steps, Target, Text, Travel, View, Wheel};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
-use crate::{Args, dnd, frame, listing, open, preview, stage, title, watch};
+use crate::{Args, archive, dnd, frame, listing, open, preview, stage, title, video, watch};
 use search_view::How;
 
 const BACKGROUND: u32 = 0x0a0a0b;
@@ -126,6 +126,19 @@ fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
 /// Kept free around a sheet on the stage.
 const SHEET_MARGIN: f32 = 32.0;
 
+/// A note in the lower right corner of the stage.
+fn corner(text: String) -> gpui::Div {
+    div()
+        .absolute()
+        .right(px(10.))
+        .bottom(px(8.))
+        .px(px(6.))
+        .bg(rgb(BACKGROUND))
+        .text_size(px(13.))
+        .text_color(rgb(DIM))
+        .child(text)
+}
+
 /// The stage's width and height.
 fn stage_size(window: &Window) -> (f32, f32) {
     let viewport = window.viewport_size();
@@ -185,7 +198,7 @@ impl Mini {
         let path = Path::new(row.file_name());
         if row.is_dir {
             Mini::Folder
-        } else if stage::is_picture(path) || (stage::is_document(path) && !stage::is_pdf(path)) {
+        } else if stage::has_picture(path) && !stage::is_pdf(path) {
             Mini::Picture
         } else if path.extension().is_some_and(|extension| {
             DOCUMENTS
@@ -408,6 +421,11 @@ pub struct Shell {
     tiles: Vec<Tile>,
     previews: Previews<Shown>,
     tile_numbers: Vec<Rc<RefCell<title::Cache>>>,
+    /// The mosaic of the archive on the stage: names that are no paths.
+    archive_tiles: Vec<Tile>,
+    archive_numbers: Vec<Rc<RefCell<title::Cache>>>,
+    /// The title, artist and length of a sound without a cover.
+    song_caches: [Rc<RefCell<title::Cache>>; 3],
     /// The mosaic of selected files on show and the one being chosen.
     choosing: Choosing,
     /// The folders among them are still to be looked into.
@@ -496,6 +514,9 @@ impl Shell {
             tiles: Vec::new(),
             previews: Previews::default(),
             tile_numbers: Vec::new(),
+            archive_tiles: Vec::new(),
+            archive_numbers: Vec::new(),
+            song_caches: Default::default(),
             choosing: Choosing::default(),
             to_look: false,
             looking: false,
@@ -900,6 +921,9 @@ impl Shell {
 
     /// Points the stage at the selection, at the size it has now.
     fn sync_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (image, _) in self.stage.spent() {
+            cx.drop_image(image, Some(window));
+        }
         if self.showing_results() {
             self.sync_result_stage(window, cx);
             return;
@@ -980,6 +1004,17 @@ impl Shell {
         for job in self.stage.want(target, Vec::new(), self.stepping) {
             self.start(job, window, cx);
         }
+    }
+
+    /// Lays out the mosaic of the archive on the stage, if it is one.
+    fn sync_archive(&mut self, window: &Window) {
+        let (width, height) = stage_size(window);
+        self.archive_tiles = match self.stage.view() {
+            View::Found(Found::Archive(folder)) => mosaic::tiles(folder, width, height),
+            _ => Vec::new(),
+        };
+        self.archive_numbers
+            .resize_with(self.archive_tiles.len(), Rc::default);
     }
 
     /// Says which folder the mosaic is to show for the tab. Returns false
@@ -1354,7 +1389,7 @@ impl Shell {
                         Content::Picture((Arc::new(image), false))
                     },
                 )
-            } else if stage::is_document(&job.path) {
+            } else if stage::is_document(&job.path) || stage::is_video(&job.path) {
                 // No program is run, and nothing read, for one far away.
                 if mosaic::is_remote(&job.path) {
                     return Content::Number;
@@ -1447,12 +1482,97 @@ impl Shell {
             Some(folder) if folder.count == 0 => return area.child(note("Empty")),
             Some(_) => {}
         }
+        area.children(self.tiles.iter().enumerate().flat_map(|(ix, tile)| {
+            let numbers = self.tile_numbers[ix].clone();
+            self.tile(ix, tile, Some(base), numbers, window, cx)
+        }))
+    }
+
+    /// The treemap of what an archive holds. Its tiles lead nowhere: nothing
+    /// in it is a file.
+    fn archive_view(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let area = div().relative().size_full().overflow_hidden();
+        if self.archive_tiles.is_empty() {
+            return area
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(DIM))
+                .child("Empty");
+        }
         area.children(
-            self.tiles
+            self.archive_tiles
                 .iter()
                 .enumerate()
-                .flat_map(|(ix, tile)| self.tile(ix, tile, base, window, cx)),
+                .flat_map(|(ix, tile)| {
+                    let numbers = self.archive_numbers[ix].clone();
+                    self.tile(ix, tile, None, numbers, window, cx)
+                }),
         )
+    }
+
+    /// The cover of a sound, or else what it says of itself in large type.
+    fn song_view(&self, song: &Song<Shown>) -> gpui::Div {
+        let area = div().size_full().overflow_hidden();
+        if let Some((cover, _)) = &song.cover {
+            return area.p(px(SHEET_MARGIN)).child(
+                img(cover.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            );
+        }
+        let lines = [
+            Some(&song.title),
+            song.artist.as_ref(),
+            song.length.as_ref(),
+        ];
+        area.flex()
+            .flex_col()
+            .justify_center()
+            .px(px(32.))
+            .children(
+                lines
+                    .into_iter()
+                    .zip(&self.song_caches)
+                    .filter_map(|(line, cache)| {
+                        let title = title::title(line?.clone().into(), cache.clone(), TEXT);
+                        Some(div().w_full().child(title))
+                    }),
+            )
+    }
+
+    /// Over a video: the frame under the pointer and the length.
+    fn video_view(&self, area: gpui::Div, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(length) = self.stage.length() else {
+            return area;
+        };
+        let scale = window.scale_factor();
+        let frame = self
+            .stage
+            .frame()
+            .map(|frame| picture_view(frame, scale).absolute().inset_0());
+        let pointer = cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+            let left = PLACES + COLUMN;
+            let across = (f32::from(event.position.x) - left) / stage_size(window).0;
+            if this.stage.point(Some(across)) {
+                cx.notify();
+            }
+        });
+        let left = cx.listener(|this, over: &bool, _, cx| {
+            if !over && this.stage.point(None) {
+                cx.notify();
+            }
+        });
+        area.children(frame)
+            .child(corner(video::clock(length)))
+            .child(
+                div()
+                    .id("video")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_move(pointer)
+                    .on_hover(left),
+            )
     }
 
     /// What a folder tile without a frame shows: its pictures, or else how
@@ -1516,12 +1636,16 @@ impl Shell {
         &self,
         ix: usize,
         tile: &Tile,
-        base: &Path,
+        // `None` for an archive: its tiles are told, not looked into.
+        base: Option<&Path>,
+        numbers: Rc<RefCell<title::Cache>>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl Iterator<Item = gpui::Stateful<gpui::Div>> + use<> {
         let rect = tile.rect;
-        let folder = base.join(&tile.within);
+        let real = base.is_some();
+        // Relative for an archive, so that no preview is found under it.
+        let folder = base.unwrap_or(Path::new("")).join(&tile.within);
         let name = tile.name.clone();
         let shown = name.as_ref().map_or_else(String::new, |name| {
             name.to_string_lossy().replace(char::is_control, " ")
@@ -1535,15 +1659,12 @@ impl Shell {
                 .bottom(px(10.))
                 .left(px(10.))
                 .right(px(10.))
-                .child(title::number(
-                    text.into(),
-                    self.tile_numbers[ix].clone(),
-                    TEXT,
-                ))
+                .child(title::number(text.into(), numbers.clone(), TEXT))
         };
         let big = rect.w >= 64.0 && rect.h >= 70.0;
         let content = name
             .as_ref()
+            .filter(|_| real)
             .and_then(|name| self.previews.get(&folder.join(name)));
         let mut body = div()
             .id(("tile", ix))
@@ -1594,7 +1715,9 @@ impl Shell {
             // Too small to be worth reading: a picture or text comes later, or
             // never.
             (Face::File, None)
-                if big && !mosaic::reads_text(rect) && !stage::has_picture(Path::new(&shown)) =>
+                if big
+                    && (!real
+                        || !mosaic::reads_text(rect) && !stage::has_picture(Path::new(&shown))) =>
             {
                 body.child(number(size.clone()))
             }
@@ -1604,7 +1727,9 @@ impl Shell {
             _ => body,
         };
         if !frame {
-            body = body.hover(|d| d.border_color(rgb(ACCENT)));
+            if real {
+                body = body.hover(|d| d.border_color(rgb(ACCENT)));
+            }
             let face = font("Spine Text");
             let width = |text: &str| line_width(window, &face, TAB_TEXT, text);
             let padding = if narrow { 5.0 } else { 10.0 };
@@ -1630,6 +1755,9 @@ impl Shell {
         // A frame is clicked on its lid; a tile anywhere.
         let target = (folder, name);
         let click = cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+            if !real {
+                return;
+            }
             let (folder, name) = target.clone();
             this.reveal(folder, name, window, cx);
         });
@@ -1647,7 +1775,9 @@ impl Shell {
                 .gap(px(6.))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .hover(|d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
+                .when(real, |d| {
+                    d.hover(|d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
+                })
                 .on_mouse_down(MouseButton::Left, click)
                 .child(
                     div()
@@ -1680,9 +1810,16 @@ impl Shell {
                 let cancel = self.stage.cancel_of(&picture, quality);
                 let stop = cancel.clone();
                 let decode = cx.background_spawn(async move {
+                    let mut length = None;
                     let loaded = if stage::is_document(&path) {
                         preview::sheet(&path, page, size, quality, &cache, &stop)
                             .map(|(quality, pixels, pages)| (quality, pixels, false, pages))
+                    } else if stage::is_video(&path) {
+                        // One frame, sharp at once.
+                        preview::film(&path, size, &stop).map(|(pixels, seconds)| {
+                            length = seconds;
+                            (Quality::Sharp, pixels, false, None)
+                        })
                     } else {
                         // A small one is as sharp as it gets.
                         match preview::zoomed(&path, size) {
@@ -1694,14 +1831,17 @@ impl Shell {
                     loaded.map(|(quality, pixels, as_is, pages)| {
                         let bytes = pixels.len();
                         let image = RenderImage::new(vec![Frame::new(pixels)]);
-                        ((quality, (Arc::new(image), as_is), bytes), pages)
+                        ((quality, (Arc::new(image), as_is), bytes), pages, length)
                     })
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     let decoded = decode.await;
                     this.update_in(cx, |this, window, cx| {
                         let (free, next) = match decoded {
-                            Ok((decoded, pages)) => {
+                            Ok((decoded, pages, length)) => {
+                                if let Some(length) = length {
+                                    this.stage.timed(&picture.path, length);
+                                }
                                 if let Some(pages) = pages {
                                     this.stage.counted(&picture.path, pages);
                                 }
@@ -1712,7 +1852,8 @@ impl Shell {
                             }
                             Err(error) => {
                                 eprintln!("{}: {error}", picture.path.display());
-                                let next = if stage::is_document(&picture.path) {
+                                // What a program could not draw says why.
+                                let next = if !stage::is_picture(&picture.path) {
                                     this.stage.refuse(&picture, quality, error)
                                 } else {
                                     this.stage.finish(&picture, quality, None).1
@@ -1724,6 +1865,79 @@ impl Shell {
                             cx.drop_image(image, Some(window));
                         }
                         for job in next {
+                            this.start(job, window, cx);
+                        }
+                        cx.notify();
+                    })
+                })
+                .detach();
+            }
+            Job::Look(file) => {
+                let path = file.path.clone();
+                let cancel = self.stage.cancel_of_look(&file);
+                let stop = cancel.clone();
+                let scale = window.scale_factor();
+                let device = |length: f32| (length * scale).round().max(1.0) as u32;
+                let (width, height) = stage_size(window);
+                let size = (device(width), device(height));
+                let look = cx.background_spawn(async move {
+                    if stage::is_sound(&path) {
+                        preview::song(&path, size, &stop).map(|song| {
+                            let cover = song.cover.map(|pixels| {
+                                (Arc::new(RenderImage::new(vec![Frame::new(pixels)])), false)
+                            });
+                            Found::Song(Song {
+                                title: song.title,
+                                artist: song.artist,
+                                length: song.seconds.map(video::clock),
+                                cover,
+                            })
+                        })
+                    } else {
+                        archive::list(&path, &stop).map(|folder| Found::Archive(Arc::new(folder)))
+                    }
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let found = look.await;
+                    this.update_in(cx, |this, window, cx| {
+                        if let Err(error) = &found
+                            && !cancel.is_cancelled()
+                        {
+                            eprintln!("{}: {error}", file.path.display());
+                        }
+                        let found = (!cancel.is_cancelled()).then_some(found);
+                        for job in this.stage.finish_look(&file, found) {
+                            this.start(job, window, cx);
+                        }
+                        cx.notify();
+                    })
+                })
+                .detach();
+            }
+            Job::Frames(picture) => {
+                let (path, size) = (picture.path.clone(), picture.size);
+                let cache = self.cache_home.clone();
+                let cancel = self.stage.cancel_of_frames(&picture);
+                let stop = cancel.clone();
+                let make = cx.background_spawn(async move {
+                    preview::frames(&path, size, &cache, &stop).map(|frames| {
+                        let shown =
+                            |pixels| (Arc::new(RenderImage::new(vec![Frame::new(pixels)])), false);
+                        frames.into_iter().map(shown).collect::<Vec<Shown>>()
+                    })
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let made = make.await;
+                    this.update_in(cx, |this, window, cx| {
+                        let frames = match made {
+                            Ok(frames) => Some(frames),
+                            Err(_) if cancel.is_cancelled() => None,
+                            Err(error) => {
+                                eprintln!("{}: {error}", picture.path.display());
+                                Some(Vec::new())
+                            }
+                        };
+                        for job in this.stage.finish_frames(&picture, frames) {
                             this.start(job, window, cx);
                         }
                         cx.notify();
@@ -1821,18 +2035,17 @@ impl Shell {
                             .object_fit(ObjectFit::Contain),
                     ),
                 )
-                .children(self.stage.page().map(|(page, pages)| {
-                    div()
-                        .absolute()
-                        .right(px(10.))
-                        .bottom(px(8.))
-                        .px(px(6.))
-                        .bg(rgb(BACKGROUND))
-                        .text_size(px(13.))
-                        .text_color(rgb(DIM))
-                        .child(format!("{page} of {pages}"))
-                })),
-            View::Picture(picture) => area.child(picture_view(picture, window.scale_factor())),
+                .children(
+                    self.stage
+                        .page()
+                        .map(|(page, pages)| corner(format!("{page} of {pages}"))),
+                ),
+            View::Picture(picture) => {
+                let area = area.child(picture_view(picture, window.scale_factor()));
+                self.video_view(area, window, cx)
+            }
+            View::Found(Found::Archive(_)) => area.child(self.archive_view(window, cx)),
+            View::Found(Found::Song(song)) => area.child(self.song_view(song)),
             View::Text(lines) => area.child(
                 div()
                     .size_full()
@@ -2550,6 +2763,7 @@ impl Render for Shell {
         self.warm.open(self.tabs.active().visit());
         self.sync_stage(window, cx);
         self.sync_mosaic(window, cx);
+        self.sync_archive(window);
         let rows = self.tabs.active().rows();
         self.painted = rows.and_then(|rows| {
             let rows = rows.as_ref().ok()?;

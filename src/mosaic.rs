@@ -17,8 +17,8 @@ use crate::stage::{self, Text};
 use crate::tabs::Tally;
 
 /// Tiles of the folder on the stage, and of a folder framed inside it.
-const TILES: usize = 16;
-const INNER_TILES: usize = 9;
+pub const TILES: usize = 16;
+pub const INNER_TILES: usize = 9;
 /// Area one tile inside a frame wants.
 const INNER_AREA: f32 = 11_000.0;
 /// A folder tile bigger than this is a frame around its contents.

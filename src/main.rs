@@ -1,3 +1,4 @@
+mod archive;
 mod bench;
 mod dnd;
 mod frame;
@@ -17,6 +18,7 @@ mod stage;
 mod tabs;
 mod title;
 mod ui;
+mod video;
 mod watch;
 
 use std::borrow::Cow;

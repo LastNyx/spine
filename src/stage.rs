@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::archive;
 use crate::listing::Row;
+use crate::mosaic::Folder;
 use crate::sandbox::{Cancel, Ticket};
 
 /// Bytes of decoded pictures kept.
@@ -58,9 +60,48 @@ pub fn is_document(path: &Path) -> bool {
     is_pdf(path) || is_named(path, "svg")
 }
 
+fn is_one_of(path: &Path, extensions: &[&str]) -> bool {
+    extensions.iter().any(|known| is_named(path, known))
+}
+
+pub fn is_video(path: &Path) -> bool {
+    // Not `ts`: that is far more often TypeScript.
+    is_one_of(
+        path,
+        &[
+            "mp4", "mkv", "webm", "mov", "avi", "m4v", "mpg", "mpeg", "wmv", "flv", "ogv", "3gp",
+        ],
+    )
+}
+
+pub fn is_sound(path: &Path) -> bool {
+    is_one_of(
+        path,
+        &[
+            "mp3", "flac", "ogg", "oga", "opus", "m4a", "wav", "aac", "wma",
+        ],
+    )
+}
+
 /// Whether there is a picture to show of the file.
 pub fn has_picture(path: &Path) -> bool {
-    is_picture(path) || is_document(path)
+    is_picture(path) || is_document(path) || is_video(path)
+}
+
+/// What a file looked into holds: an archive's content, or what a sound says
+/// of itself.
+#[derive(Clone)]
+pub enum Found<T> {
+    Archive(Arc<Folder>),
+    Song(Song<T>),
+}
+
+#[derive(Clone)]
+pub struct Song<T> {
+    pub title: String,
+    pub artist: Option<String>,
+    pub length: Option<String>,
+    pub cover: Option<T>,
 }
 
 /// What the selection asks the stage to show.
@@ -71,6 +112,8 @@ pub enum Target {
     /// Text, or else its size.
     File(File),
     Picture(Picture),
+    /// An archive or a sound.
+    Look(File),
 }
 
 impl Target {
@@ -87,11 +130,17 @@ impl Target {
                 page: 1,
             })
         } else {
-            Target::File(File {
+            let look = is_sound(&path) || archive::is_archive(&path);
+            let file = File {
                 path,
                 len: row.size,
                 modified: row.modified,
-            })
+            };
+            if look {
+                Target::Look(file)
+            } else {
+                Target::File(file)
+            }
         }
     }
 }
@@ -120,6 +169,11 @@ pub enum Job {
     /// The answer to `Small` may be sharp, if nothing quicker is to be had.
     Picture(Picture, Quality),
     Text(File),
+    /// Asked for with `Stage::cancel_of_look`.
+    Look(File),
+    /// The frames to step through the video on the stage; asked for with
+    /// `Stage::cancel_of_frames`.
+    Frames(Picture),
 }
 
 /// The first lines of a text file.
@@ -137,6 +191,7 @@ pub enum View<T> {
     Coming(String, u64),
     Text(Text),
     Picture(T),
+    Found(Found<T>),
 }
 
 struct Kept<T> {
@@ -229,6 +284,19 @@ pub struct Stage<T> {
     /// How many pages the PDFs seen have.
     counts: HashMap<PathBuf, u32>,
     reading: Vec<File>,
+    looking: Vec<(File, Ticket)>,
+    /// How long the videos seen are, in seconds.
+    lengths: HashMap<PathBuf, f64>,
+    framing: Vec<(Picture, Ticket)>,
+    /// The frames of the video on the stage have been asked for.
+    framed: bool,
+    /// Pictures of the target alone, outside the cache: the frames of a video
+    /// or the cover of a sound.
+    own: Vec<T>,
+    /// Such pictures that are to be freed.
+    spent: Vec<T>,
+    /// The frame the pointer is at.
+    step: Option<usize>,
     /// Not to be tried again while they stay wanted.
     failed: Vec<Picture>,
 }
@@ -256,6 +324,13 @@ impl<T: Clone> Stage<T> {
             decoding: Vec::new(),
             counts: HashMap::new(),
             reading: Vec::new(),
+            looking: Vec::new(),
+            lengths: HashMap::new(),
+            framing: Vec::new(),
+            framed: false,
+            own: Vec::new(),
+            spent: Vec::new(),
+            step: None,
             failed: Vec::new(),
         }
     }
@@ -281,7 +356,113 @@ impl<T: Clone> Stage<T> {
 
     /// Nothing is being loaded.
     pub fn is_idle(&self) -> bool {
-        self.decoding.is_empty() && self.reading.is_empty()
+        self.decoding.is_empty()
+            && self.reading.is_empty()
+            && self.looking.is_empty()
+            && self.framing.is_empty()
+    }
+
+    /// What tells the look into a file to stop.
+    pub fn cancel_of_look(&self, file: &File) -> Cancel {
+        self.looking
+            .iter()
+            .find(|(running, _)| running == file)
+            .map(|(_, ticket)| ticket.watch())
+            .unwrap_or_default()
+    }
+
+    /// Takes what was found in a file, or why nothing was; `None` if it was
+    /// stopped. Returns what to load now.
+    pub fn finish_look(
+        &mut self,
+        file: &File,
+        found: Option<Result<Found<T>, String>>,
+    ) -> Vec<Job> {
+        self.looking.retain(|(running, _)| running != file);
+        let wanted = matches!(&self.target, Target::Look(wanted) if wanted == file);
+        let cover = match &found {
+            Some(Ok(Found::Song(song))) => song.cover.clone(),
+            _ => None,
+        };
+        match found {
+            Some(found) if wanted && !self.read => {
+                self.read = true;
+                self.own.extend(cover);
+                self.view = match found {
+                    Ok(found) => View::Found(found),
+                    Err(why) => View::Refused(file.len, why),
+                };
+                self.shown = None;
+            }
+            _ => self.spent.extend(cover),
+        }
+        self.jobs()
+    }
+
+    /// What tells the making of a video's frames to stop.
+    pub fn cancel_of_frames(&self, picture: &Picture) -> Cancel {
+        self.framing
+            .iter()
+            .find(|(running, _)| running == picture)
+            .map(|(_, ticket)| ticket.watch())
+            .unwrap_or_default()
+    }
+
+    /// Takes the frames of a video, none if they could not be made, or `None`
+    /// if it was stopped. Returns what to load now.
+    pub fn finish_frames(&mut self, picture: &Picture, frames: Option<Vec<T>>) -> Vec<Job> {
+        self.framing.retain(|(running, _)| running != picture);
+        let wanted = matches!(&self.target, Target::Picture(wanted) if wanted == picture);
+        match frames {
+            Some(frames) if wanted && self.own.is_empty() => {
+                self.framed = true;
+                self.own = frames;
+            }
+            Some(frames) => self.spent.extend(frames),
+            // Stopped, and wanted again since.
+            None if wanted => self.framed = false,
+            None => {}
+        }
+        self.jobs()
+    }
+
+    /// Pictures no longer shown, to be freed.
+    pub fn spent(&mut self) -> Vec<T> {
+        std::mem::take(&mut self.spent)
+    }
+
+    /// Takes how long a video is, before the answer that found out.
+    pub fn timed(&mut self, path: &Path, seconds: f64) {
+        self.lengths.insert(path.to_path_buf(), seconds);
+    }
+
+    /// The length of the video on the stage.
+    pub fn length(&self) -> Option<f64> {
+        let (picture, _) = self.showing()?;
+        self.lengths
+            .get(&picture.path)
+            .copied()
+            .filter(|_| is_video(&picture.path))
+    }
+
+    /// Takes where the pointer is, from 0 at the left edge of the stage to 1
+    /// at the right, or `None` once it has left. True if another frame shows.
+    pub fn point(&mut self, across: Option<f32>) -> bool {
+        let count = match &self.target {
+            Target::Picture(picture) if is_video(&picture.path) => self.own.len(),
+            _ => 0,
+        };
+        let step = across
+            .filter(|_| count > 0)
+            .map(|across| ((across * count as f32).max(0.0) as usize).min(count - 1));
+        let changed = step != self.step;
+        self.step = step;
+        changed
+    }
+
+    /// The frame to show over the video.
+    pub fn frame(&self) -> Option<&T> {
+        self.own.get(self.step?)
     }
 
     /// Forgets every picture, and returns them to be freed.
@@ -292,7 +473,12 @@ impl<T: Clone> Stage<T> {
         self.quality = None;
         self.ahead.clear();
         self.drop_unwanted();
-        self.cache.kept.drain(..).map(|kept| kept.value).collect()
+        self.spent.append(&mut self.own);
+        self.step = None;
+        self.framed = false;
+        let mut all = self.spent();
+        all.extend(self.cache.kept.drain(..).map(|kept| kept.value));
+        all
     }
 
     /// Takes the selection's target, the pictures likely to be next, and
@@ -341,6 +527,16 @@ impl<T: Clone> Stage<T> {
         for (picture, _, ticket) in &self.decoding {
             let wanted = matches!(&self.target, Target::Picture(wanted) if wanted == picture);
             if !wanted && !self.ahead.contains(picture) {
+                ticket.cancel();
+            }
+        }
+        for (file, ticket) in &self.looking {
+            if !matches!(&self.target, Target::Look(wanted) if wanted == file) {
+                ticket.cancel();
+            }
+        }
+        for (picture, ticket) in &self.framing {
+            if !matches!(&self.target, Target::Picture(wanted) if wanted == picture) {
                 ticket.cancel();
             }
         }
@@ -413,6 +609,9 @@ impl<T: Clone> Stage<T> {
     fn show_target(&mut self) {
         self.quality = None;
         self.read = false;
+        self.framed = false;
+        self.step = None;
+        self.spent.append(&mut self.own);
         let wanted = match &self.target {
             Target::Picture(picture) => Some(picture),
             _ => None,
@@ -437,6 +636,12 @@ impl<T: Clone> Stage<T> {
                     self.view = View::Number(file.len);
                     self.shown = None;
                 }
+            }
+            Target::Look(file) => {
+                let name = file.path.file_name().unwrap_or_default();
+                let name = name.to_string_lossy().replace(char::is_control, " ");
+                self.view = View::Coming(name, file.len);
+                self.shown = None;
             }
             Target::Picture(picture) => {
                 self.cache.touch(&picture.path);
@@ -554,7 +759,27 @@ impl<T: Clone> Stage<T> {
                     jobs.push(Job::Text(file.clone()));
                 }
             }
+            Target::Look(file) => {
+                let running = self.looking.iter().any(|(running, _)| running == file);
+                // A held arrow key passes files by; no program is run for them.
+                if !self.read && !self.held && !running && self.looking.len() < LOADING {
+                    self.looking.push((file.clone(), Ticket::default()));
+                    jobs.push(Job::Look(file.clone()));
+                }
+            }
             Target::Picture(wanted) => {
+                // One at a time: they are twelve runs.
+                if !self.framed
+                    && !self.held
+                    && self.quality == Some(Quality::Sharp)
+                    && self.framing.is_empty()
+                    && is_video(&wanted.path)
+                    && self.lengths.contains_key(&wanted.path)
+                {
+                    self.framed = true;
+                    self.framing.push((wanted.clone(), Ticket::default()));
+                    jobs.push(Job::Frames(wanted.clone()));
+                }
                 let next = match self.quality {
                     _ if self.failed.contains(wanted) => None,
                     // Later pages of a PDF have no small version.
@@ -1042,6 +1267,88 @@ mod tests {
         assert_eq!((room("a.svg"), room("a.png")), ((1, 1), (5, 5)));
     }
 
+    /// Selects a video and shows its frame.
+    fn filmed(stage: &mut Stage<u32>, name: &str) -> Vec<Job> {
+        assert_eq!(want(stage, name), [job(name, Small)]);
+        stage.timed(Path::new(name), 760.0);
+        done_with(stage, name, Sharp)
+    }
+
+    fn done_with(stage: &mut Stage<u32>, name: &str, quality: Quality) -> Vec<Job> {
+        let answer = Some((quality, 1, 100));
+        stage.finish(&picture(name), Small, answer).1
+    }
+
+    #[test]
+    fn a_video_gets_its_frames_and_the_pointer_steps_through_them() {
+        let mut stage = Stage::default();
+        let frames = || Job::Frames(picture("a.mp4"));
+        assert_eq!(filmed(&mut stage, "a.mp4"), [frames()]);
+        assert_eq!(stage.length(), Some(760.0));
+        // Nothing to step through yet.
+        assert!(!stage.point(Some(0.5)));
+        stage.finish_frames(&picture("a.mp4"), Some((100..112).collect()));
+        assert_eq!(want(&mut stage, "a.mp4"), []);
+        for (across, frame) in [(0.0, 100), (0.5, 106), (1.0, 111), (-1.0, 100)] {
+            stage.point(Some(across));
+            assert_eq!(stage.frame(), Some(&frame), "{across}");
+        }
+        assert!(stage.point(None));
+        assert_eq!(stage.frame(), None);
+        assert!(stage.spent().is_empty());
+        want(&mut stage, "b");
+        assert_eq!(stage.spent(), (100..112).collect::<Vec<_>>());
+        assert!(!stage.point(Some(0.5)));
+    }
+
+    #[test]
+    fn frames_of_a_video_left_behind_are_stopped_and_freed() {
+        let mut stage = Stage::default();
+        filmed(&mut stage, "a.mp4");
+        let cancel = stage.cancel_of_frames(&picture("a.mp4"));
+        want(&mut stage, "b.mp4");
+        assert!(cancel.is_cancelled());
+        assert_eq!(stage.finish_frames(&picture("a.mp4"), Some(vec![7])), []);
+        assert_eq!(stage.spent(), [7]);
+        // Not while an arrow key is held.
+        let held = stage.want(target("a.mp4"), vec![], true);
+        assert_eq!(held, []);
+        assert_eq!(want(&mut stage, "a.mp4"), [Job::Frames(picture("a.mp4"))]);
+    }
+
+    #[test]
+    fn archives_and_sounds_are_looked_into() {
+        let mut stage = Stage::<u32>::default();
+        let look =
+            |stage: &mut Stage<u32>, name| stage.want(Target::Look(file(name)), vec![], false);
+        let song = |cover| {
+            Found::Song(Song {
+                title: "t".into(),
+                artist: None,
+                length: None,
+                cover: Some(cover),
+            })
+        };
+        assert_eq!(look(&mut stage, "a.mp3"), [Job::Look(file("a.mp3"))]);
+        assert!(matches!(stage.view(), View::Coming(name, 7) if name == "a.mp3"));
+        let cancel = stage.cancel_of_look(&file("a.mp3"));
+        assert_eq!(look(&mut stage, "b.zip"), [Job::Look(file("b.zip"))]);
+        assert!(cancel.is_cancelled());
+        // A late answer changes nothing, and its cover is freed.
+        stage.finish_look(&file("a.mp3"), Some(Ok(song(1))));
+        assert_eq!(stage.spent(), [1]);
+        let found = Found::Archive(Arc::new(Folder::default()));
+        stage.finish_look(&file("b.zip"), Some(Ok(found)));
+        assert!(matches!(stage.view(), View::Found(Found::Archive(_))));
+        assert_eq!(look(&mut stage, "b.zip"), []);
+        look(&mut stage, "c.mp3");
+        stage.finish_look(&file("c.mp3"), Some(Ok(song(2))));
+        look(&mut stage, "d.7z");
+        assert_eq!(stage.spent(), [2]);
+        stage.finish_look(&file("d.7z"), Some(Err("locked".into())));
+        assert!(matches!(stage.view(), View::Refused(7, why) if why == "locked"));
+    }
+
     #[test]
     fn only_pictures_are_decoded() {
         let row = |name: &str, is_dir| {
@@ -1050,7 +1357,9 @@ mod tests {
             row
         };
         let of = |row: &Row| Target::of(Path::new("/d"), Some(row), (10, 20));
-        for name in ["a.png", "a.JPG", "a.jpeg", "a.WebP", "a.PDF", "a.svg"] {
+        for name in [
+            "a.png", "a.JPG", "a.jpeg", "a.WebP", "a.PDF", "a.svg", "a.MKV",
+        ] {
             let expected = Picture {
                 path: Path::new("/d").join(name),
                 len: 7,
@@ -1066,6 +1375,9 @@ mod tests {
                 modified: None,
             };
             assert_eq!(of(&row(name, false)), Target::File(expected), "{name}");
+        }
+        for name in ["a.zip", "a.tar.xz", "a.FLAC"] {
+            assert!(matches!(of(&row(name, false)), Target::Look(_)), "{name}");
         }
         assert_eq!(of(&row("a.png", true)), Target::Nothing);
         assert_eq!(Target::of(Path::new("/d"), None, (1, 1)), Target::Nothing);

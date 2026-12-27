@@ -60,6 +60,8 @@ impl Drop for Ticket {
 pub struct Limits {
     /// Bytes of output.
     pub output: usize,
+    /// Lines of output.
+    pub lines: usize,
     /// Time on the clock: a program that only waits uses no processor.
     pub time: Duration,
 }
@@ -68,6 +70,7 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             output: 64 << 20,
+            lines: usize::MAX,
             time: Duration::from_secs(20),
         }
     }
@@ -156,6 +159,32 @@ pub fn run<A: AsRef<OsStr>>(
     limits: Limits,
     cancel: &Cancel,
 ) -> Result<Vec<u8>, Error> {
+    let (output, ended) = run_partial(program, args, input, limits, cancel);
+    ended.map(|()| output)
+}
+
+/// `run`, which also returns what was printed before it went wrong. Output is
+/// `TooMuch` past either limit.
+pub fn run_partial<A: AsRef<OsStr>>(
+    program: &str,
+    args: &[A],
+    input: &Path,
+    limits: Limits,
+    cancel: &Cancel,
+) -> (Vec<u8>, Result<(), Error>) {
+    let mut output = Vec::new();
+    let ended = collect(program, args, input, limits, cancel, &mut output);
+    (output, ended)
+}
+
+fn collect<A: AsRef<OsStr>>(
+    program: &str,
+    args: &[A],
+    input: &Path,
+    limits: Limits,
+    cancel: &Cancel,
+    output: &mut Vec<u8>,
+) -> Result<(), Error> {
     let failed = |why: io::Error| Error::Failed(why.to_string());
     // Binding a folder would show all that is in it.
     if !std::fs::metadata(input).map_err(failed)?.is_file() {
@@ -200,7 +229,7 @@ pub fn run<A: AsRef<OsStr>>(
     };
     let mut out = child.child.stdout.take();
     let mut err = child.child.stderr.take();
-    let (mut output, mut complaint) = (Vec::new(), Vec::new());
+    let (mut lines, mut complaint) = (0, Vec::new());
     let deadline = Instant::now() + limits.time;
     let mut chunk = [0; 16 << 10];
     let wait = Timespec {
@@ -234,7 +263,13 @@ pub fn run<A: AsRef<OsStr>>(
             match pipe.read(&mut chunk).map_err(failed)? {
                 0 => out = None,
                 read if output.len() + read > limits.output => return Err(Error::TooMuch),
-                read => output.extend_from_slice(&chunk[..read]),
+                read => {
+                    output.extend_from_slice(&chunk[..read]);
+                    lines += chunk[..read].iter().filter(|&&b| b == b'\n').count();
+                    if lines > limits.lines {
+                        return Err(Error::TooMuch);
+                    }
+                }
             }
         }
         if err_ready && let Some(pipe) = &mut err {
@@ -252,7 +287,7 @@ pub fn run<A: AsRef<OsStr>>(
         if let Some(status) = child.child.try_wait().map_err(failed)? {
             child.reaped = true;
             return if status.success() {
-                Ok(output)
+                Ok(())
             } else {
                 Err(Error::Failed(
                     String::from_utf8_lossy(&complaint).trim().to_string(),
@@ -328,6 +363,19 @@ mod tests {
         let none: [&str; 0] = [];
         assert_eq!(call("yes", &none, &input, small), Err(Error::TooMuch));
         assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn a_listing_cut_at_its_line_limit_keeps_what_was_read() {
+        let (_temp, input) = sample();
+        let few = Limits {
+            lines: 3,
+            ..Limits::default()
+        };
+        let none: [&str; 0] = [];
+        let (said, ended) = run_partial("yes", &none, &input, few, &Cancel::default());
+        assert_eq!(ended, Err(Error::TooMuch));
+        assert!(said.starts_with(b"y\ny\ny\ny\n"));
     }
 
     /// Whether a process has `argument` on its command line.
