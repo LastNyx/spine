@@ -9,13 +9,18 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage, metadata::Orientation};
 use jpeg_decoder::PixelFormat;
 use md5::{Digest, Md5};
+use resvg::{tiny_skia, usvg};
 
+use crate::pdf;
 use crate::preview_cache::{self, Store};
+use crate::sandbox::Cancel;
 use crate::stage::{self, Quality};
 
 const MAX_PIXELS: u64 = 200_000_000;
@@ -31,6 +36,14 @@ const TEXT_BYTES: u64 = 256 << 10;
 const TEXT_LINES: usize = 200;
 /// Characters of a line that are kept; no stage is wider.
 const LINE_CHARS: usize = 500;
+/// The biggest SVG that is drawn; it is parsed and drawn in this process.
+const SVG_BYTES: u64 = 8 << 20;
+const SVG_DEPTH: usize = 128;
+const SVG_ELEMENTS: usize = 100_000;
+/// Pixels of all the pictures held inside one SVG.
+const SVG_EMBEDDED: u64 = 40_000_000;
+/// Parsing and drawing recurse as deep as the file nests.
+const SVG_STACK: usize = 64 << 20;
 
 /// Reads a picture, cropped to the shape of a `width` by `height` stage and no
 /// bigger than it, in the BGRA order GPUI draws. A small version comes from the
@@ -236,6 +249,220 @@ fn whole(path: &Path) -> Result<DynamicImage, String> {
         DynamicImage::from_decoder(decoder).map_err(|e| format!("{}: {e}", path.display()))?;
     picture.apply_orientation(orientation);
     Ok(picture)
+}
+
+/// A PDF page or an SVG drawing as the stage shows it: whole, never cropped,
+/// in BGRA, with the number of pages of a PDF. Page 1 and a drawing have a
+/// small version in our store; a sharp one just fits into `size`.
+pub fn sheet(
+    path: &Path,
+    page: u32,
+    size: (u32, u32),
+    quality: Quality,
+    cache: &Path,
+    cancel: &Cancel,
+) -> Result<(Quality, RgbaImage, Option<u32>), String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        // Asked first: a locked file says so even if a thumbnail of it is kept.
+        let info = stage::is_pdf(path)
+            .then(|| pdf::info(path, page, cancel))
+            .transpose()?;
+        let pages = info.as_ref().map(|info| info.pages);
+        let draw = |room| match &info {
+            Some(info) => pdf::render(path, page, info, room, cancel),
+            None => drawing(path, room),
+        };
+        if quality == Quality::Small && page == 1 {
+            let picture = small(path, cache, || {
+                draw((preview_cache::SIDE, preview_cache::SIDE))
+            })?;
+            return Ok((Quality::Small, bgra(picture), pages));
+        }
+        Ok((Quality::Sharp, bgra(draw(size)?), pages))
+    }))
+    .unwrap_or_else(|_| Err(format!("{}: could not be drawn", path.display())))
+}
+
+/// Page 1 of a PDF, or an SVG, for a tile or a row: cropped to `size`.
+pub fn thumb(path: &Path, size: (u32, u32), cache: &Path) -> Result<RgbaImage, String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let cancel = Cancel::default();
+        let room = (preview_cache::SIDE, preview_cache::SIDE);
+        let picture = small(path, cache, || {
+            if stage::is_pdf(path) {
+                let info = pdf::info(path, 1, &cancel)?;
+                pdf::render(path, 1, &info, room, &cancel)
+            } else {
+                drawing(path, room)
+            }
+        })?;
+        Ok(fit(picture, size))
+    }))
+    .unwrap_or_else(|_| Err(format!("{}: could not be drawn", path.display())))
+}
+
+/// The kept small version, or else the one `draw` makes, which is then kept.
+fn small(
+    path: &Path,
+    cache: &Path,
+    draw: impl FnOnce() -> Result<DynamicImage, String>,
+) -> Result<DynamicImage, String> {
+    let store = Store::under(cache);
+    let entry = store.entry(path);
+    let kept = || entry.as_ref().and_then(|entry| store.load(entry));
+    if let Some(picture) = cached_thumbnail(cache, path).or_else(kept) {
+        return Ok(picture);
+    }
+    let picture = draw()?;
+    if let Some(entry) = &entry {
+        // A failed write only means it is made again next time.
+        let _ = store.save(entry, &picture);
+    }
+    Ok(picture)
+}
+
+/// Refuses a drawing that nests too deep, has too many parts or defines
+/// entities, before the parser sees it.
+fn check_svg(bytes: &[u8]) -> Result<(), &'static str> {
+    // Unpacking could give any amount.
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        return Err("a packed drawing is not opened");
+    }
+    let past = |from: usize, end: &[u8]| {
+        bytes[from..]
+            .windows(end.len())
+            .position(|part| part == end)
+            .map_or(bytes.len(), |at| from + at + end.len())
+    };
+    let (mut at, mut depth, mut elements) = (0, 0usize, 0usize);
+    while at < bytes.len() {
+        if bytes[at] != b'<' {
+            at += 1;
+            continue;
+        }
+        let rest = &bytes[at..];
+        if rest.starts_with(b"<!--") {
+            at = past(at + 4, b"-->");
+        } else if rest.starts_with(b"<![CDATA[") {
+            at = past(at + 9, b"]]>");
+        } else if rest.starts_with(b"<!ENTITY") {
+            return Err("a drawing with entities is not opened");
+        } else if rest.starts_with(b"<!") {
+            // A DOCTYPE; what is declared inside it is looked at in turn.
+            at += 2;
+        } else if rest.starts_with(b"<?") {
+            at = past(at + 2, b"?>");
+        } else if rest.starts_with(b"</") {
+            depth = depth.saturating_sub(1);
+            at = past(at + 2, b">");
+        } else {
+            // To the end of the tag; a `>` may stand inside quotes.
+            let mut quote = None;
+            let mut end = at + 1;
+            while end < bytes.len() {
+                match (quote, bytes[end]) {
+                    (None, b'>') => break,
+                    (None, byte @ (b'"' | b'\'')) => quote = Some(byte),
+                    (Some(open), byte) if byte == open => quote = None,
+                    _ => {}
+                }
+                end += 1;
+            }
+            elements += 1;
+            if bytes[end - 1] != b'/' {
+                depth += 1;
+            }
+            if depth > SVG_DEPTH || elements > SVG_ELEMENTS {
+                return Err("the drawing is too complex");
+            }
+            at = end + 1;
+        }
+    }
+    Ok(())
+}
+
+fn fonts() -> Arc<usvg::fontdb::Database> {
+    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let mut fonts = usvg::fontdb::Database::new();
+            fonts.load_system_fonts();
+            Arc::new(fonts)
+        })
+        .clone()
+}
+
+/// Nothing outside the file is loaded: no other file and nothing from the
+/// network. Of what it holds inside, only pictures of a modest size.
+fn svg_options() -> usvg::Options<'static> {
+    let budget = AtomicU64::new(0);
+    let data = move |_: &str, data: Arc<Vec<u8>>, _: &usvg::Options| {
+        let reader = ImageReader::new(std::io::Cursor::new(data.as_slice()))
+            .with_guessed_format()
+            .ok()?;
+        let format = reader.format()?;
+        let (width, height) = reader.into_dimensions().ok()?;
+        let pixels = u64::from(width) * u64::from(height);
+        if budget.fetch_add(pixels, Ordering::Relaxed) + pixels > SVG_EMBEDDED {
+            return None;
+        }
+        match format {
+            image::ImageFormat::Png => Some(usvg::ImageKind::PNG(data)),
+            image::ImageFormat::Jpeg => Some(usvg::ImageKind::JPEG(data)),
+            image::ImageFormat::WebP => Some(usvg::ImageKind::WEBP(data)),
+            _ => None,
+        }
+    };
+    usvg::Options {
+        fontdb: fonts(),
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(data),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..Default::default()
+    }
+}
+
+/// An SVG drawn to just fit into `room`.
+fn drawing(path: &Path, room: (u32, u32)) -> Result<DynamicImage, String> {
+    if !is_file(path) {
+        return Err("not a file".into());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(SVG_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > SVG_BYTES {
+        return Err("the drawing is too big".into());
+    }
+    check_svg(&bytes)?;
+    let draw = || {
+        let tree = usvg::Tree::from_data(&bytes, &svg_options())
+            .map_err(|_| "not a readable SVG".to_string())?;
+        let size = tree.size();
+        let scale = (room.0 as f32 / size.width()).min(room.1 as f32 / size.height());
+        let side = |length: f32| ((length * scale).round() as u32).clamp(1, THUMBNAIL_SIDE);
+        let mut pixmap = tiny_skia::Pixmap::new(side(size.width()), side(size.height()))
+            .ok_or("the drawing has no size")?;
+        let transform = tiny_skia::Transform::from_scale(scale, scale);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        let (width, height) = (pixmap.width(), pixmap.height());
+        let straight = pixmap.pixels().iter().flat_map(|pixel| {
+            let pixel = pixel.demultiply();
+            [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()]
+        });
+        RgbaImage::from_raw(width, height, straight.collect())
+            .map(DynamicImage::ImageRgba8)
+            .ok_or_else(|| "the drawing has no size".to_string())
+    };
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(SVG_STACK)
+            .spawn_scoped(scope, draw)
+            .map_err(|e| e.to_string())?
+            .join()
+            .unwrap_or_else(|_| Err("could not be drawn".into()))
+    })
 }
 
 /// The whole picture, then fitted to the stage.
@@ -638,6 +865,96 @@ mod tests {
         fs::write(&broken, b"not a picture").unwrap();
         make_small(&broken, &cache);
         assert!(!store.holds(&store.entry(&broken).unwrap()));
+    }
+
+    #[test]
+    fn an_svg_is_drawn_whole_at_the_asked_size_and_kept_small() {
+        let temp = Sample::create().unwrap();
+        let cache = temp.dir().join("cache");
+        let path = temp.dir().join("-a red.svg");
+        fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+                 <rect width="10" height="10" fill="red"/></svg>"#,
+        )
+        .unwrap();
+        let cancel = Cancel::default();
+        let sheet = |quality| sheet(&path, 1, (400, 400), quality, &cache, &cancel).unwrap();
+        let (quality, pixels, pages) = sheet(Quality::Sharp);
+        assert_eq!((quality, pages), (Quality::Sharp, None));
+        assert_eq!(pixels.dimensions(), (400, 200));
+        assert_eq!(pixels.get_pixel(10, 10).0, [0, 0, 255, 255]);
+        assert_eq!(pixels.get_pixel(390, 10).0[3], 0);
+        assert_eq!(sheet(Quality::Small).1.dimensions(), (512, 256));
+        let store = Store::under(&cache);
+        assert!(store.holds(&store.entry(&path).unwrap()));
+        assert_eq!(
+            thumb(&path, (30, 30), &cache).unwrap().dimensions(),
+            (30, 30)
+        );
+    }
+
+    #[test]
+    fn an_svg_loads_no_other_file() {
+        let temp = Sample::create().unwrap();
+        let red = temp.dir().join("red.png");
+        fs::write(&red, encoded(8, 8, [255, 0, 0], image::ImageFormat::Png)).unwrap();
+        let path = temp.dir().join("link.svg");
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+                 <image href="{}" width="8" height="8"/>
+                 <image href="red.png" width="8" height="8"/></svg>"#,
+            red.display()
+        );
+        fs::write(&path, svg).unwrap();
+        let drawn = drawing(&path, (8, 8)).unwrap().to_rgba8();
+        assert_eq!(drawn.get_pixel(4, 4).0[3], 0);
+    }
+
+    #[test]
+    fn an_svg_that_is_too_big_or_deep_is_refused() {
+        let nested = |depth: usize| {
+            format!(
+                "<svg>{}{}</svg>",
+                "<g a='>/'>".repeat(depth),
+                "</g>".repeat(depth)
+            )
+        };
+        assert!(check_svg(nested(SVG_DEPTH - 1).as_bytes()).is_ok());
+        assert!(check_svg(nested(100_000).as_bytes()).is_err());
+        assert!(check_svg("<a/>".repeat(SVG_ELEMENTS + 1).as_bytes()).is_err());
+        assert!(check_svg(b"<!DOCTYPE s [<!ENTITY a \"b\">]><svg/>").is_err());
+        assert!(check_svg(&[0x1f, 0x8b, 8, 0]).is_err());
+        assert!(check_svg(b"<!-- <g> --><svg><![CDATA[<g>]]></svg>").is_ok());
+        let temp = Sample::create().unwrap();
+        let path = temp.dir().join("huge.svg");
+        fs::write(&path, vec![b' '; SVG_BYTES as usize + 1]).unwrap();
+        assert!(drawing(&path, (8, 8)).unwrap_err().contains("too big"));
+    }
+
+    #[test]
+    fn a_pdf_page_is_whole_and_only_the_first_is_kept() {
+        let temp = Sample::create().unwrap();
+        let cache = temp.dir().join("cache");
+        let path = temp.dir().join("two.pdf");
+        fs::write(&path, pdf::tests::two_pages()).unwrap();
+        let cancel = Cancel::default();
+        let sheet =
+            |page, quality| sheet(&path, page, (300, 300), quality, &cache, &cancel).unwrap();
+        let (quality, pixels, pages) = sheet(2, Quality::Small);
+        assert_eq!((quality, pages), (Quality::Sharp, Some(2)));
+        assert_eq!(pixels.dimensions(), (300, 150));
+        let store = Store::under(&cache);
+        let entry = store.entry(&path).unwrap();
+        assert!(!store.holds(&entry));
+        let (quality, pixels, _) = sheet(1, Quality::Small);
+        assert_eq!(quality, Quality::Small);
+        assert_eq!(pixels.dimensions(), (256, 512));
+        assert!(store.holds(&entry));
+        assert_eq!(
+            thumb(&path, (40, 20), &cache).unwrap().dimensions(),
+            (40, 20)
+        );
     }
 
     #[test]

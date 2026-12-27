@@ -14,7 +14,8 @@ kamadak-exif = "0.6.2"
 md-5 = "0.11.0"
 notify = { version = "9.0.1", default-features = false }
 rayon = "1.12.0"
-rustix = { version = "1", default-features = false, features = ["std", "fs", "event"] }
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "event", "process"] }
 skrifa = "0.40"
 
 [profile.dev.package."*"]

@@ -1,11 +1,13 @@
 //! What the stage shows: which picture or text is wanted, what to load next and
 //! the decoded pictures kept. No GPUI types.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::listing::Row;
+use crate::sandbox::{Cancel, Ticket};
 
 /// Bytes of decoded pictures kept.
 const LIMIT: usize = 256 << 20;
@@ -21,6 +23,8 @@ pub struct Picture {
     pub path: PathBuf,
     pub len: u64,
     pub size: (u32, u32),
+    /// The page of a PDF, from 1; 1 for all else.
+    pub page: u32,
 }
 
 /// A file that is not a picture, by its name.
@@ -40,6 +44,25 @@ pub fn is_picture(path: &Path) -> bool {
     })
 }
 
+fn is_named(path: &Path, extension: &str) -> bool {
+    path.extension()
+        .is_some_and(|found| found.eq_ignore_ascii_case(extension))
+}
+
+pub fn is_pdf(path: &Path) -> bool {
+    is_named(path, "pdf")
+}
+
+/// A PDF or an SVG: shown whole, as a sheet.
+pub fn is_document(path: &Path) -> bool {
+    is_pdf(path) || is_named(path, "svg")
+}
+
+/// Whether there is a picture to show of the file.
+pub fn has_picture(path: &Path) -> bool {
+    is_picture(path) || is_document(path)
+}
+
 /// What the selection asks the stage to show.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Target {
@@ -56,11 +79,12 @@ impl Target {
             return Target::Nothing;
         };
         let path = folder.join(row.file_name());
-        if is_picture(&path) {
+        if has_picture(&path) {
             Target::Picture(Picture {
                 path,
                 len: row.size,
                 size,
+                page: 1,
             })
         } else {
             Target::File(File {
@@ -92,6 +116,7 @@ pub enum Quality {
 /// Something to load off the UI thread.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Job {
+    /// A document picture is asked for with `Stage::cancel_of`.
     /// The answer to `Small` may be sharp, if nothing quicker is to be had.
     Picture(Picture, Quality),
     Text(File),
@@ -106,6 +131,8 @@ pub enum View<T> {
     #[default]
     Nothing,
     Number(u64),
+    /// Its size, and why it cannot be shown.
+    Refused(u64, String),
     /// A picture that is not decoded yet: its name and size.
     Coming(String, u64),
     Text(Text),
@@ -128,10 +155,7 @@ struct Cache<T> {
 impl<T> Cache<T> {
     /// The picture as wanted, or else another decode of the same file.
     fn find(&self, wanted: &Picture) -> Option<(&Kept<T>, Quality)> {
-        let kept = self
-            .kept
-            .iter()
-            .find(|kept| kept.picture.path == wanted.path && kept.picture.len == wanted.len)?;
+        let kept = self.kept.iter().find(|kept| kept.picture.same_as(wanted))?;
         // One made for another size stands in until the right one is there.
         let quality = if kept.picture == *wanted {
             kept.quality
@@ -154,20 +178,19 @@ impl<T> Cache<T> {
 
     /// Keeps `new` and returns what is to be freed: what it replaces, then the
     /// oldest until the rest is within the limit. Pictures in `held` stay.
-    fn insert(&mut self, new: Kept<T>, held: &[Option<&Path>]) -> Vec<T> {
+    fn insert(&mut self, new: Kept<T>, held: &[Option<(&Path, u32)>]) -> Vec<T> {
         let mut free = Vec::new();
-        if let Some(at) = self
-            .kept
-            .iter()
-            .position(|kept| kept.picture.path == new.picture.path)
-        {
+        if let Some(at) = self.kept.iter().position(|kept| {
+            kept.picture.path == new.picture.path && kept.picture.page == new.picture.page
+        }) {
             free.push(self.kept.remove(at).value);
         }
         self.kept.push(new);
         let mut total: usize = self.kept.iter().map(|kept| kept.bytes).sum();
         let mut at = 0;
         while total > self.limit && at < self.kept.len() {
-            if held.contains(&Some(self.kept[at].picture.path.as_path())) {
+            let picture = &self.kept[at].picture;
+            if held.contains(&Some((picture.path.as_path(), picture.page))) {
                 at += 1;
             } else {
                 let out = self.kept.remove(at);
@@ -179,12 +202,19 @@ impl<T> Cache<T> {
     }
 }
 
+impl Picture {
+    /// The same page of the same file, whatever it was decoded for.
+    fn same_as(&self, other: &Picture) -> bool {
+        (&self.path, self.len, self.page) == (&other.path, other.len, other.page)
+    }
+}
+
 /// `T` is a decoded picture, as the window holds it.
 pub struct Stage<T> {
     target: Target,
     view: View<T>,
-    /// The picture `view` holds.
-    shown: Option<PathBuf>,
+    /// The picture and page `view` holds.
+    shown: Option<(PathBuf, u32)>,
     /// How good the wanted picture on the stage is, if it is there.
     quality: Option<Quality>,
     /// The wanted file has been looked at.
@@ -194,7 +224,10 @@ pub struct Stage<T> {
     /// Pictures to have ready, the likeliest first.
     ahead: Vec<Picture>,
     cache: Cache<T>,
-    decoding: Vec<(Picture, Quality)>,
+    /// Running decodes, each with what stops it if it is no longer wanted.
+    decoding: Vec<(Picture, Quality, Ticket)>,
+    /// How many pages the PDFs seen have.
+    counts: HashMap<PathBuf, u32>,
     reading: Vec<File>,
     /// Not to be tried again while they stay wanted.
     failed: Vec<Picture>,
@@ -221,6 +254,7 @@ impl<T: Clone> Stage<T> {
                 limit,
             },
             decoding: Vec::new(),
+            counts: HashMap::new(),
             reading: Vec::new(),
             failed: Vec::new(),
         }
@@ -238,6 +272,13 @@ impl<T: Clone> Stage<T> {
         }
     }
 
+    /// Whether the picture on the stage is a document, drawn as a sheet.
+    pub fn sheet(&self) -> bool {
+        self.shown
+            .as_ref()
+            .is_some_and(|(path, _)| is_document(path))
+    }
+
     /// Nothing is being loaded.
     pub fn is_idle(&self) -> bool {
         self.decoding.is_empty() && self.reading.is_empty()
@@ -249,18 +290,112 @@ impl<T: Clone> Stage<T> {
         self.view = View::Nothing;
         self.shown = None;
         self.quality = None;
+        self.ahead.clear();
+        self.drop_unwanted();
         self.cache.kept.drain(..).map(|kept| kept.value).collect()
     }
 
     /// Takes the selection's target, the pictures likely to be next, and
     /// whether an arrow key is held. Returns what to load now.
     pub fn want(&mut self, target: Target, ahead: Vec<Picture>, held: bool) -> Vec<Job> {
+        let mut target = target;
+        // A document stays on its page, also when the stage changes size.
+        if let (Target::Picture(new), Target::Picture(old)) = (&mut target, &self.target)
+            && (&new.path, new.len) == (&old.path, old.len)
+        {
+            new.page = old.page;
+        }
         self.held = held;
         self.ahead = ahead;
-        if target != self.target {
-            self.target = target;
+        let changed = target != self.target;
+        self.target = target;
+        self.next_page_ahead();
+        if changed {
             self.show_target();
         }
+        self.drop_unwanted();
+        self.jobs()
+    }
+
+    /// For a PDF, what to have ready is its next page.
+    fn next_page_ahead(&mut self) {
+        let Target::Picture(wanted) = &self.target else {
+            return;
+        };
+        if !is_pdf(&wanted.path) {
+            return;
+        }
+        let pages = self.counts.get(&wanted.path);
+        self.ahead = pages
+            .filter(|&&pages| wanted.page < pages)
+            .map(|_| Picture {
+                page: wanted.page + 1,
+                ..wanted.clone()
+            })
+            .into_iter()
+            .collect();
+    }
+
+    /// Stops the programs that work for what is no longer wanted.
+    fn drop_unwanted(&mut self) {
+        for (picture, _, ticket) in &self.decoding {
+            let wanted = matches!(&self.target, Target::Picture(wanted) if wanted == picture);
+            if !wanted && !self.ahead.contains(picture) {
+                ticket.cancel();
+            }
+        }
+    }
+
+    /// What tells the decode of a job to stop.
+    pub fn cancel_of(&self, picture: &Picture, quality: Quality) -> Cancel {
+        self.decoding
+            .iter()
+            .find(|(running, asked, _)| running == picture && *asked == quality)
+            .map(|(_, _, ticket)| ticket.watch())
+            .unwrap_or_default()
+    }
+
+    /// Takes that a decode stopped because it was told to: nothing failed.
+    pub fn cancelled(&mut self, picture: &Picture, quality: Quality) -> Vec<Job> {
+        self.decoding
+            .retain(|(running, asked, _)| (running, *asked) != (picture, quality));
+        self.jobs()
+    }
+
+    /// Takes how many pages a PDF has, before the answer that found out.
+    pub fn counted(&mut self, path: &Path, pages: u32) {
+        self.counts.insert(path.to_path_buf(), pages);
+        self.next_page_ahead();
+    }
+
+    /// The page of the selected PDF and how many there are.
+    pub fn page(&self) -> Option<(u32, u32)> {
+        let Target::Picture(wanted) = &self.target else {
+            return None;
+        };
+        let pages = self
+            .counts
+            .get(&wanted.path)
+            .filter(|_| is_pdf(&wanted.path))?;
+        Some((wanted.page.min(*pages), *pages))
+    }
+
+    /// Turns `by` pages of the selected PDF and returns what to load now.
+    pub fn turn(&mut self, by: i32) -> Vec<Job> {
+        let Some((page, pages)) = self.page() else {
+            return Vec::new();
+        };
+        let to = page.saturating_add_signed(by).clamp(1, pages);
+        let Target::Picture(wanted) = &mut self.target else {
+            return Vec::new();
+        };
+        if to == page {
+            return Vec::new();
+        }
+        wanted.page = to;
+        self.next_page_ahead();
+        self.show_target();
+        self.drop_unwanted();
         self.jobs()
     }
 
@@ -269,7 +404,9 @@ impl<T: Clone> Stage<T> {
     pub fn leave(&mut self, selected: &Path) {
         if matches!(&self.target, Target::Picture(picture) if picture.path != selected) {
             self.target = Target::Nothing;
+            self.ahead.clear();
             self.show_target();
+            self.drop_unwanted();
         }
     }
 
@@ -282,6 +419,9 @@ impl<T: Clone> Stage<T> {
         };
         self.failed
             .retain(|failed| Some(failed) != wanted && self.ahead.contains(failed));
+        // A page to come leaves the sheet of its file where it is.
+        let turning = wanted
+            .is_some_and(|wanted| matches!(&self.shown, Some((path, _)) if *path == wanted.path));
         // What is likely to be seen soon is the last to be thrown out.
         for picture in self.ahead.iter().rev() {
             self.cache.touch(&picture.path);
@@ -302,9 +442,9 @@ impl<T: Clone> Stage<T> {
                 self.cache.touch(&picture.path);
                 if let Some((kept, quality)) = self.cache.find(picture) {
                     self.view = View::Picture(kept.value.clone());
-                    self.shown = Some(picture.path.clone());
+                    self.shown = Some((picture.path.clone(), picture.page));
                     self.quality = Some(quality);
-                } else {
+                } else if !turning {
                     // Never the last picture under the new selection.
                     let name = picture.path.file_name().unwrap_or_default();
                     let name = name.to_string_lossy().replace(char::is_control, " ");
@@ -327,7 +467,7 @@ impl<T: Clone> Stage<T> {
         if let Some(at) = self
             .decoding
             .iter()
-            .position(|(running, quality)| running == picture && *quality == asked)
+            .position(|(running, quality, _)| running == picture && *quality == asked)
         {
             self.decoding.remove(at);
         }
@@ -340,15 +480,19 @@ impl<T: Clone> Stage<T> {
                 Some((quality, value, bytes))
                     if quality == Quality::Sharp || !self.cache.is_sharp(picture) =>
                 {
-                    if wanted || self.shown.as_ref() == Some(&picture.path) {
+                    let on_show = self
+                        .shown
+                        .as_ref()
+                        .is_some_and(|(path, page)| (path, *page) == (&picture.path, picture.page));
+                    if wanted || on_show {
                         self.view = View::Picture(value.clone());
-                        self.shown = Some(picture.path.clone());
+                        self.shown = Some((picture.path.clone(), picture.page));
                     }
                     if wanted {
                         self.quality = Some(quality);
                     }
                     let on_stage = match &self.target {
-                        Target::Picture(wanted) => Some(wanted.path.as_path()),
+                        Target::Picture(wanted) => Some((wanted.path.as_path(), wanted.page)),
                         _ => None,
                     };
                     let kept = Kept {
@@ -357,7 +501,11 @@ impl<T: Clone> Stage<T> {
                         value,
                         bytes,
                     };
-                    free = self.cache.insert(kept, &[on_stage, self.shown.as_deref()]);
+                    let shown = self
+                        .shown
+                        .as_ref()
+                        .map(|(path, page)| (path.as_path(), *page));
+                    free = self.cache.insert(kept, &[on_stage, shown]);
                 }
                 Some(_) => {}
                 None => {
@@ -370,6 +518,16 @@ impl<T: Clone> Stage<T> {
             }
         }
         (free, self.jobs())
+    }
+
+    /// `finish` for a decode that failed, saying why on the stage.
+    pub fn refuse(&mut self, picture: &Picture, asked: Quality, why: String) -> Vec<Job> {
+        let jobs = self.finish(picture, asked, None).1;
+        let wanted = matches!(&self.target, Target::Picture(wanted) if wanted == picture);
+        if wanted && self.quality.is_none() {
+            self.view = View::Refused(picture.len, why);
+        }
+        jobs
     }
 
     /// Takes the answer to a text job, `None` if the file is not text.
@@ -399,6 +557,8 @@ impl<T: Clone> Stage<T> {
             Target::Picture(wanted) => {
                 let next = match self.quality {
                     _ if self.failed.contains(wanted) => None,
+                    // Later pages of a PDF have no small version.
+                    None if wanted.page > 1 => Some((wanted, Quality::Sharp)),
                     None => Some((wanted, Quality::Small)),
                     _ if self.held => None,
                     Some(Quality::Small) => Some((wanted, Quality::Sharp)),
@@ -410,7 +570,8 @@ impl<T: Clone> Stage<T> {
                         && !running(quality).any(|d| d.0 == *picture)
                     {
                         let picture = picture.clone();
-                        self.decoding.push((picture.clone(), quality));
+                        self.decoding
+                            .push((picture.clone(), quality, Ticket::default()));
                         jobs.push(Job::Picture(picture, quality));
                     }
                 }
@@ -461,6 +622,38 @@ impl Steps {
     }
 }
 
+/// A turn of the wheel that is a page.
+const NOTCH: f32 = 40.0;
+
+/// Adds up the wheel, so that a touchpad does not race through the pages.
+#[derive(Default)]
+pub struct Wheel(f32);
+
+impl Wheel {
+    /// Takes a scroll of `down` pixels and returns the pages to turn.
+    pub fn pages(&mut self, down: f32) -> i32 {
+        if down * self.0 < 0.0 {
+            self.0 = 0.0;
+        }
+        self.0 += down;
+        let pages = (self.0 / NOTCH) as i32;
+        self.0 -= pages as f32 * NOTCH;
+        pages
+    }
+}
+
+/// The room of a document on a stage of `size`, `margin` kept free around it;
+/// other targets stay as they are.
+pub fn inset(mut target: Target, margin: u32) -> Target {
+    if let Target::Picture(picture) = &mut target
+        && is_document(&picture.path)
+    {
+        let less = |side: u32| side.saturating_sub(2 * margin).max(1);
+        picture.size = (less(picture.size.0), less(picture.size.1));
+    }
+    target
+}
+
 /// Which way the selection last moved.
 #[derive(Default)]
 pub struct Travel {
@@ -505,6 +698,7 @@ mod tests {
             path: PathBuf::from(name),
             len: 1,
             size: (5, 5),
+            page: 1,
         }
     }
 
@@ -758,6 +952,96 @@ mod tests {
         assert_eq!(zoom((10, 400), (900, 800)), Some(2));
     }
 
+    fn paged(page: u32) -> Picture {
+        Picture {
+            page,
+            ..picture("a.pdf")
+        }
+    }
+
+    /// Selects a PDF of three pages and shows its first one sharp.
+    fn opened(stage: &mut Stage<u32>) -> Vec<Job> {
+        assert_eq!(want(stage, "a.pdf"), [job("a.pdf", Small)]);
+        stage.counted(Path::new("a.pdf"), 3);
+        done(stage, "a.pdf", Small, 1);
+        done(stage, "a.pdf", Sharp, 11).1
+    }
+
+    #[test]
+    fn pages_turn_and_the_next_one_is_made_ahead() {
+        let mut stage = Stage::default();
+        let second = || Job::Picture(paged(2), Sharp);
+        assert_eq!(stage.page(), None);
+        assert_eq!(opened(&mut stage), [second()]);
+        assert_eq!(stage.page(), Some((1, 3)));
+        assert_eq!(stage.finish(&paged(2), Sharp, Some((Sharp, 2, 100))).1, []);
+        assert_eq!(shown(&stage), Some(11));
+        // Ready at once, and the third follows.
+        assert_eq!(stage.turn(1), [Job::Picture(paged(3), Sharp)]);
+        assert_eq!(shown(&stage), Some(2));
+        assert_eq!(stage.page(), Some((2, 3)));
+        // The selection says page 1 each frame: the page stays.
+        assert_eq!(want(&mut stage, "a.pdf"), []);
+        // The sheet stays while a page that is not ready is made, once.
+        assert_eq!(stage.turn(5), []);
+        assert_eq!(stage.page(), Some((3, 3)));
+        assert_eq!(stage.showing(), None);
+        assert_eq!(shown(&stage), Some(2));
+        stage.finish(&paged(3), Sharp, Some((Sharp, 3, 100)));
+        assert_eq!(shown(&stage), Some(3));
+        assert_eq!(stage.turn(1), []);
+        stage.turn(-9);
+        assert_eq!(shown(&stage), Some(11));
+        // Another file starts at its first page.
+        want(&mut stage, "b.pdf");
+        assert_eq!(want(&mut stage, "a.pdf"), []);
+        assert_eq!(stage.page(), Some((1, 3)));
+    }
+
+    #[test]
+    fn moving_on_stops_the_work_and_nothing_has_failed() {
+        let mut stage = Stage::<u32>::default();
+        want(&mut stage, "a.pdf");
+        let cancel = stage.cancel_of(&picture("a.pdf"), Small);
+        assert!(!cancel.is_cancelled());
+        want(&mut stage, "b.pdf");
+        assert!(cancel.is_cancelled());
+        assert!(!stage.cancel_of(&picture("b.pdf"), Small).is_cancelled());
+        // A selection still to come stops it too.
+        let second = stage.cancel_of(&picture("b.pdf"), Small);
+        stage.leave(Path::new("c"));
+        assert!(second.is_cancelled());
+        // Back before the stopped one has ended: asked anew once it has.
+        assert_eq!(want(&mut stage, "a.pdf"), []);
+        assert_eq!(
+            stage.cancelled(&picture("a.pdf"), Small),
+            [job("a.pdf", Small)]
+        );
+    }
+
+    #[test]
+    fn a_refused_document_says_why_beside_its_size() {
+        let mut stage = Stage::<u32>::default();
+        want(&mut stage, "a.pdf");
+        stage.refuse(&picture("a.pdf"), Small, "locked".into());
+        assert!(matches!(stage.view(), View::Refused(1, why) if why == "locked"));
+        assert_eq!(want(&mut stage, "a.pdf"), []);
+    }
+
+    #[test]
+    fn the_wheel_turns_a_page_each_notch_and_documents_get_a_margin() {
+        let mut wheel = Wheel::default();
+        assert_eq!(wheel.pages(15.0), 0);
+        assert_eq!(wheel.pages(30.0), 1);
+        assert_eq!(wheel.pages(-60.0), -1);
+        assert_eq!(wheel.pages(120.0), 3);
+        let room = |name: &str| match inset(target(name), 2) {
+            Target::Picture(picture) => picture.size,
+            _ => (0, 0),
+        };
+        assert_eq!((room("a.svg"), room("a.png")), ((1, 1), (5, 5)));
+    }
+
     #[test]
     fn only_pictures_are_decoded() {
         let row = |name: &str, is_dir| {
@@ -766,11 +1050,12 @@ mod tests {
             row
         };
         let of = |row: &Row| Target::of(Path::new("/d"), Some(row), (10, 20));
-        for name in ["a.png", "a.JPG", "a.jpeg", "a.WebP"] {
+        for name in ["a.png", "a.JPG", "a.jpeg", "a.WebP", "a.PDF", "a.svg"] {
             let expected = Picture {
                 path: Path::new("/d").join(name),
                 len: 7,
                 size: (10, 20),
+                page: 1,
             };
             assert_eq!(of(&row(name, false)), Target::Picture(expected));
         }

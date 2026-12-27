@@ -480,6 +480,18 @@ pub fn look_into(open: &Path, names: Vec<OsString>, hidden: bool) -> Vec<Item> {
     names.into_iter().filter_map(look).collect()
 }
 
+/// Whether `path` is in a network or FUSE mount, where no program is run for a
+/// tile or a row. What cannot be resolved counts as such.
+pub fn is_remote(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return true;
+    };
+    let Ok(parent) = fs::canonicalize(parent) else {
+        return true;
+    };
+    System::current(false).remote(&parent.join(name))
+}
+
 /// The pictures directly in `folder`, by name, for its miniature. None for a
 /// link, or in a network or FUSE mount.
 pub fn folder_pictures(folder: &Path) -> Vec<PathBuf> {

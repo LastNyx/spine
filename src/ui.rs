@@ -30,7 +30,7 @@ use crate::places::{self, Asking, Place};
 use crate::preview_cache::{self, Store, Warm};
 use crate::reader::{Reader, Update};
 use crate::search::{self, Engine, Queries, Search};
-use crate::stage::{Job, Quality, Stage, Steps, Target, Text, Travel, View};
+use crate::stage::{Job, Quality, Stage, Steps, Target, Text, Travel, View, Wheel};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
 use crate::{Args, dnd, frame, listing, open, preview, stage, title, watch};
@@ -123,6 +123,9 @@ fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
     f32::from(line.width)
 }
 
+/// Kept free around a sheet on the stage.
+const SHEET_MARGIN: f32 = 32.0;
+
 /// The stage's width and height.
 fn stage_size(window: &Window) -> (f32, f32) {
     let viewport = window.viewport_size();
@@ -182,7 +185,7 @@ impl Mini {
         let path = Path::new(row.file_name());
         if row.is_dir {
             Mini::Folder
-        } else if stage::is_picture(path) {
+        } else if stage::is_picture(path) || (stage::is_document(path) && !stage::is_pdf(path)) {
             Mini::Picture
         } else if path.extension().is_some_and(|extension| {
             DOCUMENTS
@@ -213,7 +216,7 @@ impl Mini {
                     .child(div().w(px(12.)).h(px(4.)).flex_shrink_0().bg(colour))
                     .child(div().w_full().flex_1().bg(colour))
             }
-            (Mini::Folder | Mini::Picture, Some((picture, _))) => frame.child(
+            (Mini::Folder | Mini::Picture | Mini::Paper, Some((picture, _))) => frame.child(
                 img(picture.clone())
                     .size_full()
                     .object_fit(ObjectFit::Cover),
@@ -359,6 +362,8 @@ pub struct Shell {
     sample: Option<PathBuf>,
     pub(crate) stage: Stage<Shown>,
     travel: Travel,
+    /// The wheel over a PDF on the stage.
+    wheel: Wheel,
     /// Keyboard steps taken, and whether they come in a run still going on.
     steps: u64,
     stepping: bool,
@@ -464,6 +469,7 @@ impl Shell {
             sample: None,
             stage: Stage::default(),
             travel: Travel::default(),
+            wheel: Wheel::default(),
             steps: 0,
             stepping: false,
             pace: Steps::default(),
@@ -577,7 +583,7 @@ impl Shell {
             let first = rows
                 .shown
                 .iter()
-                .filter(|row| Mini::of(row) == Mini::Picture)
+                .filter(|row| stage::is_picture(Path::new(row.file_name())))
                 .take(preview_cache::FIRST)
                 .map(|row| row.file_name().to_os_string())
                 .collect();
@@ -925,14 +931,18 @@ impl Shell {
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
         let (width, height) = stage_size(window);
         let size = (device(width), device(height));
-        let target = Target::of(tab.path(), row, size);
+        let margin = device(SHEET_MARGIN);
+        let target = stage::inset(Target::of(tab.path(), row, size), margin);
         let mut ahead = Vec::new();
-        if let (Target::Picture(_), Some(at), Ok(rows)) = (&target, tab.selected(), rows) {
+        if let (Target::Picture(wanted), Some(at), Ok(rows)) = (&target, tab.selected(), rows)
+            && stage::is_picture(&wanted.path)
+        {
             self.travel.to(at);
             ahead = stage::neighbours(rows.len(), at, self.travel.backwards, |ix| {
                 let row = rows.get(ix).filter(|row| row.stat == Stat::Done);
                 match Target::of(tab.path(), row, size) {
-                    Target::Picture(picture) => Some(picture),
+                    // Only selected documents are read ahead, by their pages.
+                    Target::Picture(picture) if stage::is_picture(&picture.path) => Some(picture),
                     _ => None,
                 }
             });
@@ -961,7 +971,11 @@ impl Shell {
         }
         let target = hit.map_or(Target::Nothing, |hit| {
             let folder = hit.path.parent().unwrap_or(Path::new("/"));
-            Target::of(folder, Some(&hit.row), (device(width), device(height)))
+            let size = (device(width), device(height));
+            stage::inset(
+                Target::of(folder, Some(&hit.row), size),
+                device(SHEET_MARGIN),
+            )
         });
         for job in self.stage.want(target, Vec::new(), self.stepping) {
             self.start(job, window, cx);
@@ -1059,7 +1073,7 @@ impl Shell {
                 return None;
             }
             let path = base?.join(&tile.within).join(name);
-            let picture = stage::is_picture(&path);
+            let picture = stage::has_picture(&path);
             if !picture && !mosaic::reads_text(tile.rect) {
                 return None;
             }
@@ -1114,7 +1128,7 @@ impl Shell {
         self.warm.open(self.tabs.active().visit());
         self.warm.see(
             rows.iter()
-                .filter(|row| Mini::of(row) == Mini::Picture)
+                .filter(|row| stage::is_picture(Path::new(row.file_name())))
                 .map(|row| row.file_name().to_os_string())
                 .collect(),
         );
@@ -1125,7 +1139,9 @@ impl Shell {
         let wanted = rows
             .iter()
             .filter(|row| {
-                row.stat == Stat::Done && matches!(Mini::of(row), Mini::Picture | Mini::Folder)
+                row.stat == Stat::Done
+                    && (matches!(Mini::of(row), Mini::Picture | Mini::Folder)
+                        || stage::is_pdf(Path::new(row.file_name())))
             })
             .map(|row| Wanted {
                 path: folder.join(row.file_name()),
@@ -1338,6 +1354,21 @@ impl Shell {
                         Content::Picture((Arc::new(image), false))
                     },
                 )
+            } else if stage::is_document(&job.path) {
+                // No program is run, and nothing read, for one far away.
+                if mosaic::is_remote(&job.path) {
+                    return Content::Number;
+                }
+                match preview::thumb(&job.path, job.size, &cache) {
+                    Ok(pixels) => {
+                        let image = RenderImage::new(vec![Frame::new(pixels)]);
+                        Content::Picture((Arc::new(image), false))
+                    }
+                    Err(error) => {
+                        eprintln!("{}: {error}", job.path.display());
+                        Content::Number
+                    }
+                }
             } else if job.picture {
                 // A row's miniature is filled whatever the picture's size.
                 let zoomed = (!of_row)
@@ -1563,7 +1594,7 @@ impl Shell {
             // Too small to be worth reading: a picture or text comes later, or
             // never.
             (Face::File, None)
-                if big && !mosaic::reads_text(rect) && !stage::is_picture(Path::new(&shown)) =>
+                if big && !mosaic::reads_text(rect) && !stage::has_picture(Path::new(&shown)) =>
             {
                 body.child(number(size.clone()))
             }
@@ -1644,28 +1675,51 @@ impl Shell {
     fn start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
         match job {
             Job::Picture(picture, quality) => {
-                let (path, size) = (picture.path.clone(), picture.size);
+                let (path, size, page) = (picture.path.clone(), picture.size, picture.page);
                 let cache = self.cache_home.clone();
+                let cancel = self.stage.cancel_of(&picture, quality);
+                let stop = cancel.clone();
                 let decode = cx.background_spawn(async move {
-                    // A small one is as sharp as it gets.
-                    let loaded = match preview::zoomed(&path, size) {
-                        Some(pixels) => Ok((Quality::Sharp, pixels, true)),
-                        None => preview::load(&path, size, quality, &cache)
-                            .map(|(quality, pixels)| (quality, pixels, false)),
+                    let loaded = if stage::is_document(&path) {
+                        preview::sheet(&path, page, size, quality, &cache, &stop)
+                            .map(|(quality, pixels, pages)| (quality, pixels, false, pages))
+                    } else {
+                        // A small one is as sharp as it gets.
+                        match preview::zoomed(&path, size) {
+                            Some(pixels) => Ok((Quality::Sharp, pixels, true, None)),
+                            None => preview::load(&path, size, quality, &cache)
+                                .map(|(quality, pixels)| (quality, pixels, false, None)),
+                        }
                     };
-                    loaded.map(|(quality, pixels, as_is)| {
+                    loaded.map(|(quality, pixels, as_is, pages)| {
                         let bytes = pixels.len();
                         let image = RenderImage::new(vec![Frame::new(pixels)]);
-                        (quality, (Arc::new(image), as_is), bytes)
+                        ((quality, (Arc::new(image), as_is), bytes), pages)
                     })
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     let decoded = decode.await;
                     this.update_in(cx, |this, window, cx| {
-                        if let Err(error) = &decoded {
-                            eprintln!("{error}");
-                        }
-                        let (free, next) = this.stage.finish(&picture, quality, decoded.ok());
+                        let (free, next) = match decoded {
+                            Ok((decoded, pages)) => {
+                                if let Some(pages) = pages {
+                                    this.stage.counted(&picture.path, pages);
+                                }
+                                this.stage.finish(&picture, quality, Some(decoded))
+                            }
+                            Err(_) if cancel.is_cancelled() => {
+                                (Vec::new(), this.stage.cancelled(&picture, quality))
+                            }
+                            Err(error) => {
+                                eprintln!("{}: {error}", picture.path.display());
+                                let next = if stage::is_document(&picture.path) {
+                                    this.stage.refuse(&picture, quality, error)
+                                } else {
+                                    this.stage.finish(&picture, quality, None).1
+                                };
+                                (Vec::new(), next)
+                            }
+                        };
                         for (image, _) in free {
                             cx.drop_image(image, Some(window));
                         }
@@ -1759,6 +1813,25 @@ impl Shell {
         area = match self.stage.view() {
             View::Nothing if self.mosaic_on => area.child(self.mosaic_view(window, cx)),
             View::Nothing => area,
+            View::Picture((picture, _)) if self.stage.sheet() => area
+                .child(
+                    div().size_full().p(px(SHEET_MARGIN)).child(
+                        img(picture.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                )
+                .children(self.stage.page().map(|(page, pages)| {
+                    div()
+                        .absolute()
+                        .right(px(10.))
+                        .bottom(px(8.))
+                        .px(px(6.))
+                        .bg(rgb(BACKGROUND))
+                        .text_size(px(13.))
+                        .text_color(rgb(DIM))
+                        .child(format!("{page} of {pages}"))
+                })),
             View::Picture(picture) => area.child(picture_view(picture, window.scale_factor())),
             View::Text(lines) => area.child(
                 div()
@@ -1780,7 +1853,26 @@ impl Shell {
             ),
             View::Number(bytes) => area.child(self.big_size(None, *bytes)),
             View::Coming(name, bytes) => area.child(self.big_size(Some(name), *bytes)),
+            View::Refused(bytes, why) => area.child(self.big_size(None, *bytes)).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(24.))
+                    .flex()
+                    .justify_center()
+                    .text_color(rgb(DIM))
+                    .child(why.clone()),
+            ),
         };
+        if self.stage.page().is_some() {
+            area = area.on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                // Down the wheel is on through the pages.
+                let down = -f32::from(event.delta.pixel_delta(px(40.)).y);
+                let pages = this.wheel.pages(down);
+                this.turn(pages, window, cx);
+            }));
+        }
         let tab = self.tabs.active();
         if let Some((visit, selected, paths)) = &self.dropped
             && *visit == tab.visit()
@@ -1819,6 +1911,17 @@ impl Shell {
                     style.border_color(rgb(ACCENT))
                 }),
         )
+    }
+
+    /// Turns the pages of the PDF on the stage.
+    fn turn(&mut self, by: i32, window: &mut Window, cx: &mut Context<Self>) {
+        if by == 0 {
+            return;
+        }
+        for job in self.stage.turn(by) {
+            self.start(job, window, cx);
+        }
+        cx.notify();
     }
 
     /// Keeps the active tab's scroll position, if its list is the one on screen.
@@ -1992,6 +2095,18 @@ impl Shell {
         let key = event.keystroke.key.as_str();
         let held = event.keystroke.modifiers;
         let command = command(key, held.control, held.alt, held.shift);
+        // With a PDF on the stage, the page keys turn it; the arrows still
+        // move in the list.
+        let turn = match command {
+            Some(Command::Move(Motion::PageUp, false)) => Some(-1),
+            Some(Command::Move(Motion::PageDown, false)) => Some(1),
+            _ => None,
+        };
+        if let Some(by) = turn.filter(|_| self.stage.page().is_some()) {
+            self.turn(by, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         let taken = self.searching
             && command != Some(Command::Search)
             && self.search_key(key, held, window, cx);
@@ -2035,7 +2150,9 @@ impl Shell {
         // The accent marks the selected row the keyboard is on.
         let selected = picked && tab.cursor() == Some(ix);
         let kind = Mini::of(row);
-        let preview = matches!(kind, Mini::Picture | Mini::Folder)
+        // A PDF is drawn as paper until its first page is there.
+        let paged = stage::is_pdf(Path::new(row.file_name()));
+        let preview = (matches!(kind, Mini::Picture | Mini::Folder) || paged)
             .then(|| self.row_previews.get(&tab.path().join(row.file_name())))
             .flatten();
         let mini = match preview {
