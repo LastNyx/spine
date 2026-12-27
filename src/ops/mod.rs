@@ -8,6 +8,8 @@ pub mod plan;
 pub mod run;
 #[cfg(test)]
 mod tests;
+#[cfg(debug_assertions)]
+pub mod torture;
 pub mod trash;
 #[cfg(test)]
 mod trash_tests;

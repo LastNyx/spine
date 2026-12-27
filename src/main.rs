@@ -190,6 +190,27 @@ fn parse_args(
 
 fn main() {
     let line: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // The child of `tests/torture.rs`.
+    #[cfg(debug_assertions)]
+    if let [flag, root, rest @ ..] = &line[..]
+        && flag == "--torture"
+    {
+        let rest: Vec<&str> = rest.iter().filter_map(|arg| arg.to_str()).collect();
+        let done = match rest[..] {
+            [seed, hold, full] => match (seed.parse(), hold.parse(), full.parse()) {
+                (Ok(seed), Ok(hold), Ok(full)) => {
+                    ops::torture::child(root.as_ref(), seed, hold, full)
+                }
+                _ => Err(std::io::Error::other("bad numbers")),
+            },
+            _ => Err(std::io::Error::other("ROOT SEED HOLD FULL")),
+        };
+        if let Err(error) = done {
+            eprintln!("torture: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(command) = parse_index(&line) {
         let command = command.unwrap_or_else(|usage| {
             eprintln!("{usage}");

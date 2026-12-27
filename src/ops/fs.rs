@@ -47,9 +47,9 @@ pub enum Op {
     Space,
 }
 
-/// Stands before each such call; does nothing outside tests.
+/// Stands before each such call; does nothing outside tests and torture.
 pub(super) fn gate(_op: Op, _path: &Path) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     inject::check(_op, _path)?;
     Ok(())
 }
@@ -1011,7 +1011,7 @@ pub fn leftovers(folder: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub mod inject {
     use std::cell::RefCell;
     use std::io;
