@@ -1,4 +1,6 @@
+mod dnd;
 mod listing;
+mod stage;
 mod tabs;
 mod title;
 
@@ -7,17 +9,20 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, NavigationDirection, ScrollStrategy, SharedString, TextRun,
-    UniformListScrollHandle, Window, WindowBounds, WindowOptions, div, font, point, prelude::*, px,
-    rgb, size, uniform_list,
+    App, Bounds, Context, Entity, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, NavigationDirection, ObjectFit, RenderImage, ScrollStrategy,
+    SharedString, TextRun, UniformListScrollHandle, Window, WindowBounds, WindowOptions, div, font,
+    img, point, prelude::*, px, rgb, size, uniform_list,
 };
 use gpui_platform::application;
+use image::Frame;
 
 use crate::listing::Row;
+use crate::stage::{Picture, Stage, Target, View};
 use crate::tabs::Tabs;
 
 const BACKGROUND: u32 = 0x0a0a0b;
@@ -27,8 +32,16 @@ const DIM: u32 = 0xadacb1;
 const ACCENT: u32 = 0xff5a36;
 const ON_ACCENT: u32 = 0x160400;
 
-const USAGE: &str = "usage: spine [PATH] [--rows N] [--bench-scroll]";
+const USAGE: &str =
+    "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage (with --sample)]";
 const BENCH_TIME: Duration = Duration::from_secs(5);
+/// Times `--bench-stage` selects each picture.
+const STAGE_ROUNDS: usize = 5;
+/// Frames `--bench-stage` lets the window settle before it starts.
+const STAGE_WARMUP: u32 = 30;
+const STAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Paths the drop list shows before it only counts.
+const DROPPED_SHOWN: usize = 100;
 /// Width of the left column.
 const COLUMN: f32 = 430.0;
 const TAB_PADDING: f32 = 3.0;
@@ -39,6 +52,8 @@ struct Args {
     path: PathBuf,
     rows: Option<usize>,
     bench_scroll: bool,
+    sample: bool,
+    bench_stage: bool,
 }
 
 fn parse_args(
@@ -47,6 +62,7 @@ fn parse_args(
 ) -> Result<Args, String> {
     let mut args = args.into_iter();
     let (mut path, mut rows, mut bench_scroll) = (None, None, false);
+    let (mut sample, mut bench_stage) = (false, false);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--rows") => {
@@ -54,10 +70,17 @@ fn parse_args(
                 rows = Some(count.ok_or(USAGE)?);
             }
             Some("--bench-scroll") => bench_scroll = true,
+            Some("--sample") => sample = true,
+            Some("--bench-stage") => bench_stage = true,
             Some(flag) if flag.starts_with("--") => return Err(USAGE.into()),
             _ if path.is_none() => path = Some(PathBuf::from(arg)),
             _ => return Err(USAGE.into()),
         }
+    }
+    // The sample folder is the path; the stage bench needs its pictures.
+    if (sample && (path.is_some() || rows.is_some())) || (bench_stage && (!sample || bench_scroll))
+    {
+        return Err(USAGE.into());
     }
     Ok(Args {
         path: path
@@ -65,7 +88,47 @@ fn parse_args(
             .unwrap_or_else(|| "/".into()),
         rows,
         bench_scroll,
+        sample,
+        bench_stage,
     })
+}
+
+/// The line `--bench-stage` prints: median times from selection to picture, the
+/// first time each is seen and after, and the longest frame.
+fn stage_summary(mut first_ms: Vec<f64>, mut cached_ms: Vec<f64>, worst_ms: f64) -> String {
+    let median = |times: &mut Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        // Nearest rank, as in `summary`.
+        let rank = times.len().div_ceil(2).max(1);
+        times.get(rank - 1).copied().unwrap_or(0.0)
+    };
+    format!(
+        "stage first_ms={:.2} cached_ms={:.2} worst_frame_ms={worst_ms:.2}",
+        median(&mut first_ms),
+        median(&mut cached_ms),
+    )
+}
+
+/// The file a row drags.
+struct RowDrag {
+    path: PathBuf,
+    name: SharedString,
+}
+
+/// What follows the pointer while a row is dragged inside the window.
+struct DragName(SharedString);
+
+impl Render for DragName {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.))
+            .py(px(4.))
+            .bg(rgb(RAISED))
+            .text_color(rgb(TEXT))
+            .font_family("Spine Text")
+            .text_size(px(14.))
+            .child(self.0.clone())
+    }
 }
 
 /// The big name of a folder; a root has none, so it shows its path.
@@ -154,6 +217,17 @@ struct Shell {
     /// The visit whose scroll position `scroll` holds.
     shown: Option<u64>,
     focus: FocusHandle,
+    /// `--sample`'s folder: rows may be dragged out of it and nowhere else.
+    sample: Option<PathBuf>,
+    stage: Stage<Arc<RenderImage>>,
+    number_cache: Rc<RefCell<title::Cache>>,
+    /// The picture the last frame put on the stage.
+    drawn: Option<PathBuf>,
+    /// Paths dropped on the window, with the visit and selection they arrived
+    /// at; they are shown until either changes.
+    dropped: Option<(u64, Option<usize>, Vec<PathBuf>)>,
+    /// Set until the first read starts the bench.
+    bench_stage: bool,
 }
 
 impl Shell {
@@ -170,7 +244,16 @@ impl Shell {
             scroll: UniformListScrollHandle::new(),
             shown: None,
             focus,
+            sample: None,
+            stage: Stage::default(),
+            number_cache: Rc::default(),
+            drawn: None,
+            dropped: None,
+            bench_stage: args.bench_stage,
         };
+        if args.sample {
+            shell.sample = Some(shell.tabs.active().path().to_path_buf());
+        }
         shell.start_reads(window, cx);
         shell
     }
@@ -195,6 +278,9 @@ impl Shell {
                         }
                         bench_frame(cx.entity(), Bench::default(), window);
                     }
+                    if std::mem::take(&mut this.bench_stage) {
+                        stage_bench_frame(cx.entity(), StageBench::default(), window);
+                    }
                     if this.tabs.finish_read(visit, rows) {
                         cx.notify();
                     }
@@ -202,6 +288,119 @@ impl Shell {
             })
             .detach();
         }
+    }
+
+    /// Points the stage at the selection, at the size it has now.
+    fn sync_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.tabs.active();
+        // While a folder is read, the stage stays as it is.
+        let Some(rows) = tab.rows() else {
+            return;
+        };
+        let row = tab
+            .selected()
+            .and_then(|ix| rows.as_ref().ok().and_then(|rows| rows.get(ix)));
+        let viewport = window.viewport_size();
+        let scale = window.scale_factor();
+        let device = |length: f32| (length * scale).round().max(1.0) as u32;
+        let size = (
+            device(f32::from(viewport.width) - COLUMN),
+            device(f32::from(viewport.height)),
+        );
+        let target = Target::of(tab.path(), row, size);
+        if let Some(picture) = self.stage.want(target) {
+            self.decode(picture, window, cx);
+        }
+    }
+
+    /// Decodes a picture off the UI thread.
+    fn decode(&mut self, picture: Picture, window: &mut Window, cx: &mut Context<Self>) {
+        let (path, size) = (picture.path.clone(), picture.size);
+        let decode = cx.background_spawn(async move {
+            stage::decode(&path, size)
+                .map(|pixels| Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let decoded = decode.await;
+            this.update_in(cx, |this, window, cx| {
+                if let Err(error) = &decoded {
+                    eprintln!("{error}");
+                }
+                let (free, next) = this.stage.finish(&picture, decoded.ok());
+                if let Some(image) = free {
+                    cx.drop_image(image, Some(window));
+                }
+                if let Some(next) = next {
+                    this.decode(next, window, cx);
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    /// The right-hand side: the picture or size, the drop list and, while files
+    /// are dragged over the window, an accent border.
+    fn stage_area(&self) -> impl IntoElement + use<> {
+        let mut area = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .bg(rgb(RAISED));
+        area = match self.stage.view() {
+            View::Nothing => area,
+            View::Picture(picture) => area.child(
+                img(picture.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            ),
+            View::Number(bytes) => {
+                area.child(div().size_full().flex().items_center().px(px(32.)).child(
+                    div().w_full().child(title::title(
+                        listing::format_size(*bytes).into(),
+                        self.number_cache.clone(),
+                        TEXT,
+                    )),
+                ))
+            }
+        };
+        let here = (self.tabs.active().visit(), self.tabs.active().selected());
+        if let Some((visit, selected, paths)) = &self.dropped
+            && (*visit, *selected) == here
+        {
+            let more = paths.len().saturating_sub(DROPPED_SHOWN);
+            area = area.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .p(px(24.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .overflow_hidden()
+                    .bg(rgb(BACKGROUND))
+                    .child(div().font_weight(FontWeight::BOLD).child("Dropped here"))
+                    .children(paths.iter().take(DROPPED_SHOWN).map(|path| {
+                        let shown = path.to_string_lossy().replace(char::is_control, " ");
+                        div().w_full().flex_shrink_0().truncate().child(shown)
+                    }))
+                    .when(more > 0, |d| d.child(format!("and {more} more"))),
+            );
+        }
+        area.child(
+            div()
+                // A group of its own, so that it gets a hitbox to be styled by.
+                .group("stage-border")
+                .absolute()
+                .inset_0()
+                .border_2()
+                .border_color(gpui::transparent_black())
+                .group_drag_over::<ExternalPaths>("window", |style| {
+                    style.border_color(rgb(ACCENT))
+                }),
+        )
     }
 
     /// Keeps the active tab's scroll position, if its list is the one on screen.
@@ -317,8 +516,29 @@ impl Shell {
         } else {
             listing::format_size(row.size)
         };
+        let folder = self.tabs.active().path();
+        // Compared as text only; `dnd::payload` checks the file itself.
+        let drag = self
+            .sample
+            .clone()
+            .filter(|sample| sample == folder && !row.is_dir)
+            .map(|sample| {
+                let drag = RowDrag {
+                    path: folder.join(row.file_name()),
+                    name: row.name.clone().into(),
+                };
+                (sample, drag)
+            });
         div()
             .id(ix)
+            .when_some(drag, |d, (sample, drag)| {
+                d.on_drag(drag, |drag, _, _, cx| {
+                    cx.new(|_| DragName(drag.name.clone()))
+                })
+                .external_drag_payload(move |drag: &RowDrag, _, _| {
+                    dnd::payload(Some(&sample), &drag.path)
+                })
+            })
             .w_full()
             .h(px(32.))
             .pl(px(14.))
@@ -534,9 +754,100 @@ fn bench_frame(shell: Entity<Shell>, mut bench: Bench, window: &mut Window) {
     });
 }
 
+#[derive(Default)]
+struct StageBench {
+    warmup: u32,
+    /// Selections finished so far.
+    step: usize,
+    /// When the selection being waited for was made.
+    selected: Option<Instant>,
+    last: Option<Instant>,
+    worst_ms: f64,
+    first_ms: Vec<f64>,
+    cached_ms: Vec<f64>,
+}
+
+/// Selects each picture in turn, `STAGE_ROUNDS` times over, timing each until a
+/// frame has drawn it. Then prints the times and quits.
+fn stage_bench_frame(shell: Entity<Shell>, mut bench: StageBench, window: &mut Window) {
+    window.on_next_frame(move |window, cx| {
+        // Every frame is drawn, so that their times mean something.
+        window.refresh();
+        if bench.warmup < STAGE_WARMUP {
+            bench.warmup += 1;
+            stage_bench_frame(shell, bench, window);
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = bench.last.replace(now) {
+            bench.worst_ms = bench.worst_ms.max((now - last).as_secs_f64() * 1000.0);
+        }
+        let pictures: Vec<(usize, PathBuf)> = {
+            let tab = shell.read(cx).tabs.active();
+            let rows = tab.rows().and_then(|rows| rows.as_ref().ok());
+            rows.into_iter()
+                .flat_map(|rows| rows.iter().enumerate())
+                .filter_map(
+                    |(ix, row)| match Target::of(tab.path(), Some(row), (1, 1)) {
+                        Target::Picture(picture) => Some((ix, picture.path)),
+                        _ => None,
+                    },
+                )
+                .collect()
+        };
+        if pictures.is_empty() {
+            eprintln!("no pictures to bench");
+            cx.quit();
+            return;
+        }
+        if let Some(selected) = bench.selected {
+            let (_, path) = &pictures[bench.step % pictures.len()];
+            if shell.read(cx).drawn.as_ref() == Some(path) {
+                let time = (now - selected).as_secs_f64() * 1000.0;
+                if bench.step < pictures.len() {
+                    bench.first_ms.push(time);
+                } else {
+                    bench.cached_ms.push(time);
+                }
+                bench.step += 1;
+                bench.selected = None;
+            } else if now - selected > STAGE_TIMEOUT {
+                eprintln!("{}: never reached the stage", path.display());
+                cx.quit();
+                return;
+            }
+        }
+        if bench.selected.is_none() {
+            if bench.step == pictures.len() * STAGE_ROUNDS {
+                println!(
+                    "{}",
+                    stage_summary(bench.first_ms, bench.cached_ms, bench.worst_ms)
+                );
+                cx.quit();
+                return;
+            }
+            let (ix, _) = pictures[bench.step % pictures.len()];
+            shell.update(cx, |shell, cx| {
+                shell.tabs.select(ix);
+                cx.notify();
+            });
+            bench.selected = Some(now);
+        }
+        stage_bench_frame(shell, bench, window);
+    });
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.restore_scroll();
+        self.sync_stage(window, cx);
+        self.drawn = self.stage.showing().map(|picture| picture.path.clone());
+        let dropped = cx.listener(|this, paths: &ExternalPaths, _, cx| {
+            // Listed only: nothing is copied, moved or opened.
+            let tab = this.tabs.active();
+            this.dropped = Some((tab.visit(), tab.selected(), paths.paths().to_vec()));
+            cx.notify();
+        });
         let strip = (self.tabs.len() > 1).then(|| self.tab_strip(window, cx));
         let title = folder_name(self.tabs.active().path()).into();
         let back = cx.listener(|this, _: &MouseDownEvent, window, cx| {
@@ -554,6 +865,8 @@ impl Render for Shell {
             .text_size(px(14.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .group("window")
+            .on_drop(dropped)
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), back)
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), forward)
             .child(
@@ -574,19 +887,29 @@ impl Render for Shell {
                     )
                     .child(div().flex_1().min_h_0().child(self.list(cx))),
             )
-            // The stage, empty for now.
-            .child(div().flex_1().h_full().bg(rgb(RAISED)))
+            .child(self.stage_area())
     }
 }
 
 fn main() {
-    let args = match parse_args(std::env::args_os().skip(1), std::env::var_os("HOME")) {
+    let mut args = match parse_args(std::env::args_os().skip(1), std::env::var_os("HOME")) {
         Ok(args) => args,
         Err(usage) => {
             eprintln!("{usage}");
             std::process::exit(2);
         }
     };
+    // Held here until the app has quit: dropping it removes the folder.
+    let sample = args.sample.then(|| match dnd::Sample::create() {
+        Ok(sample) => sample,
+        Err(error) => {
+            eprintln!("sample folder: {error}");
+            std::process::exit(1);
+        }
+    });
+    if let Some(sample) = &sample {
+        args.path = sample.dir().to_path_buf();
+    }
     application().run(move |cx: &mut App| {
         cx.text_system()
             .add_fonts(vec![
@@ -599,7 +922,7 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         };
-        if args.bench_scroll {
+        if args.bench_scroll || args.bench_stage {
             // GPUI draws an unfocused window at 30 fps, which would be measured.
             options.inactive_frame_interval = None;
         }
@@ -609,6 +932,7 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+    drop(sample);
 }
 
 #[cfg(test)]
@@ -629,8 +953,20 @@ mod tests {
                 path: path.into(),
                 rows,
                 bench_scroll,
+                sample: false,
+                bench_stage: false,
             })
         };
+        let sample = parse(&["--sample", "--bench-stage"]).unwrap();
+        assert!(sample.sample && sample.bench_stage);
+        for bad in [
+            &["--sample", "/srv"][..],
+            &["--sample", "--rows", "1"],
+            &["--bench-stage"],
+            &["--sample", "--bench-stage", "--bench-scroll"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
         assert_eq!(parse(&[]), args("/home/someone", None, false));
         assert_eq!(
             parse(&["/srv", "--rows", "100000", "--bench-scroll"]),
@@ -680,6 +1016,14 @@ mod tests {
             .collect();
         assert_eq!(shown, [("/", "/"), ("/a", "a"), ("/a/b", "b")]);
         assert!(super::crumbs(Path::new("/")).is_empty());
+    }
+
+    #[test]
+    fn stage_bench_line() {
+        assert_eq!(
+            stage_summary(vec![30.0, 10.0, 20.0, 40.0], vec![17.0, 16.0, 18.0], 33.456),
+            "stage first_ms=20.00 cached_ms=17.00 worst_frame_ms=33.46"
+        );
     }
 
     #[test]

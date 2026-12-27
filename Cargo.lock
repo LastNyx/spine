@@ -4591,6 +4591,7 @@ dependencies = [
  "anyhow",
  "gpui",
  "gpui_platform",
+ "image",
  "skrifa 0.40.0",
 ]
 
