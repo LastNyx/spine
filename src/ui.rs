@@ -22,7 +22,8 @@ use crate::listing::{Date, Key, Row, Stat};
 use crate::reader::{Reader, Update};
 use crate::stage::{Picture, Stage, Target, View};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
-use crate::{Args, dnd, frame, listing, stage, title};
+use crate::watch::{Change, Follow, Watches};
+use crate::{Args, dnd, frame, listing, stage, title, watch};
 
 const BACKGROUND: u32 = 0x0a0a0b;
 const RAISED: u32 = 0x161618;
@@ -129,6 +130,7 @@ enum Command {
     NextTab,
     PreviousTab,
     ToggleHidden,
+    Reload,
 }
 
 /// What a key press asks for.
@@ -142,6 +144,7 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
         (false, true, "left") => Command::Back,
         (false, true, "right") => Command::Forward,
         (false, true, "up") | (false, false, "backspace") => Command::Parent,
+        (false, false, "f5") => Command::Reload,
         (false, false, "enter") => Command::Open,
         (false, false, "up") => Command::Up,
         (false, false, "down") => Command::Down,
@@ -151,6 +154,7 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
 
 pub struct Shell {
     pub(crate) tabs: Tabs,
+    watches: Arc<Watches>,
     /// `--rows`: every folder read makes up this many rows instead.
     generated: Option<usize>,
     /// Set until the first read starts the bench.
@@ -189,6 +193,7 @@ impl Shell {
         let path = std::path::absolute(&args.path).unwrap_or(args.path);
         let mut shell = Shell {
             tabs: Tabs::new(path),
+            watches: Arc::new(Watches::new()),
             generated: args.rows,
             bench_scroll: args.bench_scroll,
             title_cache: Rc::default(),
@@ -216,7 +221,8 @@ impl Shell {
         shell
     }
 
-    /// Reads, off the UI thread, every folder the tabs have asked for.
+    /// Reads, off the UI thread, every folder the tabs have asked for, and then
+    /// keeps each up to date until its tab moves on.
     fn start_reads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (visit, path) in self.tabs.take_reads() {
             let Some(ticket) = self.tabs.ticket(visit) else {
@@ -224,10 +230,22 @@ impl Shell {
             };
             let order = self.tabs.order();
             let mut reader = match self.generated {
-                Some(count) => Reader::generated(count, order, ticket),
-                None => Reader::new(path, order, ticket),
+                Some(count) => Reader::generated(count, order, ticket.clone()),
+                None => Reader::new(path.clone(), order, ticket.clone()),
             };
+            // Made-up rows have no folder to watch.
+            let watches = self.generated.is_none().then(|| self.watches.clone());
             cx.spawn_in(window, async move |this, cx| {
+                // Watched before it is read, so that no change falls between.
+                let follow = match watches {
+                    Some(watches) => {
+                        let ticket = ticket.clone();
+                        let set =
+                            cx.background_spawn(async move { Follow::new(watches, path, ticket) });
+                        Some(set.await)
+                    }
+                    None => None,
+                };
                 loop {
                     let load = cx.background_spawn(async move {
                         let update = reader.next();
@@ -245,9 +263,43 @@ impl Shell {
                         break;
                     }
                 }
+                let Some(mut follow) = follow else {
+                    return;
+                };
+                loop {
+                    ticket.changes.ready().await;
+                    cx.background_executor().timer(watch::WINDOW).await;
+                    let collect = cx.background_spawn(async move {
+                        let change = follow.collect();
+                        (follow, change)
+                    });
+                    let (back, change) = collect.await;
+                    follow = back;
+                    let Some(change) = change else {
+                        break;
+                    };
+                    let applied =
+                        this.update_in(cx, |this, _, cx| this.apply_change(visit, change, cx));
+                    if !matches!(applied, Ok(true)) {
+                        break;
+                    }
+                }
+                // Dropping the watch waits for the watcher's thread.
+                cx.background_spawn(async move { drop(follow) }).await;
             })
             .detach();
         }
+    }
+
+    /// Takes what has changed on disk. Returns false if the tab is gone.
+    fn apply_change(&mut self, visit: u64, change: Change, cx: &mut Context<Self>) -> bool {
+        self.save_scroll();
+        if !self.tabs.apply_change(visit, change) {
+            return false;
+        }
+        self.put_scroll();
+        cx.notify();
+        true
     }
 
     /// Takes one batch of a read. Returns false if no tab wants more.
@@ -506,6 +558,8 @@ impl Shell {
             Command::NextTab => self.change(window, cx, |tabs| tabs.cycle(1)),
             Command::PreviousTab => self.change(window, cx, |tabs| tabs.cycle(-1)),
             Command::ToggleHidden => self.change(window, cx, Tabs::toggle_hidden),
+            // The tab's own task does the reading.
+            Command::Reload => self.tabs.reload(),
         }
     }
 
@@ -1003,6 +1057,7 @@ mod tests {
         assert_eq!(alt("up"), Some(Command::Parent));
         assert_eq!(plain("backspace"), Some(Command::Parent));
         assert_eq!(plain("enter"), Some(Command::Open));
+        assert_eq!(plain("f5"), Some(Command::Reload));
         assert_eq!(plain("up"), Some(Command::Up));
         assert_eq!(plain("down"), Some(Command::Down));
         for key in ["t", "w", "tab", "left"] {

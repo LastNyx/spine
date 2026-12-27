@@ -5,12 +5,14 @@
 //! tab's current number are kept (`apply`), and leaving a place or closing the
 //! tab stops its read.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::listing::{self, Key, Listing, Order, Row, Stat};
 use crate::reader::{Ticket, Update};
+use crate::watch::Change;
 
 /// Height of one row of the list.
 pub const ROW_HEIGHT: f32 = 32.0;
@@ -116,6 +118,44 @@ impl Tab {
         let name = self.place.selected.as_deref();
         self.selected =
             name.and_then(|name| self.list().iter().position(|row| row.file_name() == name));
+    }
+
+    /// Applies a change made on disk. A selected file that is `gone` passes the
+    /// selection to the next one still there, else the one before. The first
+    /// row on screen that neither went nor changed stays where it is.
+    fn changed_on_disk(
+        &mut self,
+        gone: impl Fn(&Row) -> bool,
+        changed: impl Fn(&Row) -> bool,
+        change: impl FnOnce(&mut Listing),
+    ) {
+        let list = self.list();
+        if let Some(ix) = self.selected
+            && list.get(ix).is_some_and(&gone)
+        {
+            let mut others = list[ix + 1..].iter().chain(list[..ix].iter().rev());
+            let neighbour = others.find(|row| !gone(row));
+            self.place.selected = neighbour.map(|row| row.file_name().to_os_string());
+        }
+        let anchor = self.place.scroll.filter(|&at| at > 0.0 && !self.hold);
+        let anchor = anchor.and_then(|at| {
+            let first = (at / ROW_HEIGHT) as usize;
+            let mut rows = self.list().get(first..)?.iter();
+            let past = rows.position(|row| !gone(row) && !changed(row))?;
+            let row = &self.list()[first + past];
+            // How far below the top of the list on screen it is.
+            let below = (first + past) as f32 * ROW_HEIGHT - at;
+            Some((row.file_name().to_os_string(), below))
+        });
+        if let Some(Ok(rows)) = &mut self.rows {
+            change(rows);
+        }
+        if let Some((name, below)) = anchor
+            && let Some(ix) = self.list().iter().position(|row| row.file_name() == name)
+        {
+            self.place.scroll = Some((ix as f32 * ROW_HEIGHT - below).max(0.0));
+        }
+        self.reselect();
     }
 
     /// Changes the list under a scrolled view so that the first row on screen
@@ -251,6 +291,65 @@ impl Tabs {
             tab.hold = false;
         }
         true
+    }
+
+    /// Applies what has changed on disk to the tab that watches for it.
+    /// Returns false, dropping it, if that tab has moved on or closed.
+    pub fn apply_change(&mut self, visit: u64, change: Change) -> bool {
+        let (order, show_hidden) = (self.order, self.show_hidden);
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.visit == visit) else {
+            return false;
+        };
+        tab.view(order, show_hidden);
+        match change {
+            Change::Names { gone, put } => {
+                let new: HashSet<OsString> = put
+                    .iter()
+                    .map(|row| row.file_name().to_os_string())
+                    .collect();
+                tab.changed_on_disk(
+                    |row| gone.contains(row.file_name()),
+                    |row| new.contains(row.file_name()),
+                    |rows| rows.change(&gone, put),
+                );
+            }
+            Change::Reread(Ok(mut rows)) => {
+                // Ids go on from the old ones: a click on a row drawn before
+                // must not find another.
+                let next = match &tab.rows {
+                    Some(Ok(old)) => old.next_id(),
+                    _ => 0,
+                };
+                rows.iter_mut().for_each(|row| row.id += next);
+                let mut listing = Listing::new(order, show_hidden);
+                listing.add(rows);
+                (listing.listed, listing.done) = (true, true);
+                if let Some(Ok(_)) = tab.rows {
+                    let there: HashSet<OsString> = listing
+                        .iter()
+                        .map(|row| row.file_name().to_os_string())
+                        .collect();
+                    tab.changed_on_disk(
+                        |row| !there.contains(row.file_name()),
+                        |_| false,
+                        |rows| *rows = listing,
+                    );
+                } else {
+                    tab.rows = Some(Ok(listing));
+                    tab.reselect();
+                }
+            }
+            Change::Reread(Err(error)) => {
+                tab.rows = Some(Err(error));
+                tab.selected = None;
+            }
+        }
+        true
+    }
+
+    /// Asks for the active tab's folder to be read again.
+    pub fn reload(&mut self) {
+        self.active().ticket.changes.reread();
     }
 
     /// A whole folder at once, with the rows exactly as given.
@@ -832,6 +931,69 @@ mod tests {
         tabs.sort_by(Key::Size);
         tabs.want(0..2);
         assert_eq!(ticket.take_wanted(), [2]);
+    }
+
+    /// A change that removes `gone` and puts files called `put`.
+    fn change(gone: &[&str], put: &[&str]) -> Change {
+        Change::Names {
+            gone: gone.iter().map(OsString::from).collect(),
+            put: put.iter().map(|name| row(name, false)).collect(),
+        }
+    }
+
+    /// A read tab of "a" to "e" with `selected` selected.
+    fn five(selected: usize) -> (Tabs, u64) {
+        let mut tabs = Tabs::new("/a".into());
+        let visit = tabs.active().visit();
+        tabs.apply(visit, batch(0, &["a", "b", "c", "d", "e"]));
+        tabs.select(selected);
+        (tabs, visit)
+    }
+
+    #[test]
+    fn a_change_keeps_the_selection_and_the_first_row_on_screen() {
+        let (mut tabs, visit) = five(3);
+        tabs.set_scroll(2.0 * ROW_HEIGHT + 5.0);
+        assert!(tabs.apply_change(visit, change(&["a"], &["bb", "0"])));
+        // Files sort after the folders of the batch.
+        assert_eq!(listed(&tabs), ["b", "c", "d", "e", "0", "bb"]);
+        assert_eq!(tabs.active().selected(), Some(2));
+        assert_eq!(tabs.active().scroll(), Some(ROW_HEIGHT + 5.0));
+    }
+
+    #[test]
+    fn a_vanished_selection_passes_to_its_neighbour() {
+        let (mut tabs, visit) = five(2);
+        tabs.apply_change(visit, change(&["c", "d"], &[]));
+        assert_eq!(tabs.active().selected_name(), Some("e".as_ref()));
+        tabs.apply_change(visit, change(&["e"], &[]));
+        assert_eq!(tabs.active().selected_name(), Some("b".as_ref()));
+        tabs.apply_change(visit, change(&["a", "b"], &[]));
+        assert_eq!(tabs.active().selected(), None);
+    }
+
+    #[test]
+    fn a_reread_keeps_selection_scroll_and_sort_with_new_ids() {
+        let (mut tabs, visit) = five(2);
+        tabs.sort_by(Key::Name);
+        tabs.select(2);
+        tabs.set_scroll(ROW_HEIGHT);
+        let old = tabs.active().rows().unwrap().as_ref().unwrap()[1].id;
+        let rows = batch(0, &["a", "b", "d", "e", "f"]).unwrap().rows;
+        assert!(tabs.apply_change(visit, Change::Reread(Ok(rows))));
+        assert_eq!(listed(&tabs), ["f", "e", "d", "b", "a"]);
+        // "c" is gone: "b" came after it.
+        assert_eq!(tabs.active().selected_name(), Some("b".as_ref()));
+        // "d" was first on screen and still is.
+        assert_eq!(tabs.active().scroll(), Some(2.0 * ROW_HEIGHT));
+        assert_eq!(tabs.active().index_of(old), None, "a stale id");
+    }
+
+    #[test]
+    fn a_change_for_a_tab_that_moved_on_is_dropped() {
+        let (mut tabs, visit) = five(0);
+        tabs.navigate("/b".into());
+        assert!(!tabs.apply_change(visit, change(&["a"], &[])));
     }
 
     #[test]

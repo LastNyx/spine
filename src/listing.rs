@@ -1,7 +1,7 @@
 //! The rows of one folder: reading, ordering, naming and selection. No GPUI types.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::ops::Deref;
 use std::rc::Rc;
@@ -227,6 +227,39 @@ impl Listing {
                 merge(rows, changed, order);
             }
         }
+    }
+
+    /// An id above every one in use.
+    pub fn next_id(&self) -> u32 {
+        let ids = self.shown.iter().chain(&self.hidden).map(|row| row.id);
+        ids.max().map_or(0, |id| id + 1)
+    }
+
+    /// Drops the names in `gone` and puts in the rows of `put`, each in place
+    /// of the row of its name, whose id it takes over.
+    pub fn change(&mut self, gone: &HashSet<OsString>, put: Vec<Row>) {
+        let mut next = self.next_id();
+        let mut put: HashMap<OsString, (Option<u32>, Row)> = put
+            .into_iter()
+            .map(|row| (row.file_name().to_os_string(), (None, row)))
+            .collect();
+        for rows in [Rc::make_mut(&mut self.shown), &mut self.hidden] {
+            rows.retain(|row| match put.get_mut(row.file_name()) {
+                Some((id, _)) => {
+                    *id = Some(row.id);
+                    false
+                }
+                None => !gone.contains(row.file_name()),
+            });
+        }
+        let put = put.into_values().map(|(id, mut row)| {
+            row.id = id.unwrap_or_else(|| {
+                next += 1;
+                next - 1
+            });
+            row
+        });
+        self.add(put.collect());
     }
 
     /// Re-sorts and shows or hides dot files, without reading again.

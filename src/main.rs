@@ -7,6 +7,7 @@ mod stage;
 mod tabs;
 mod title;
 mod ui;
+mod watch;
 
 use std::borrow::Cow;
 use std::ffi::OsString;

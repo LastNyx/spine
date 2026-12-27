@@ -6,12 +6,13 @@
 
 use std::ffi::OsString;
 use std::fs::{self, ReadDir};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::listing::{self, Meta, Order, Row};
+use crate::watch::Inbox;
 
 /// The first batch is sent after this many entries or this long.
 const FIRST_ROWS: usize = 512;
@@ -25,14 +26,17 @@ pub struct Ticket {
     stop: AtomicBool,
     /// Ids of the rows on screen that have no size yet.
     wanted: Mutex<Vec<u32>>,
+    /// What has changed in the folder since.
+    pub changes: Inbox,
 }
 
 impl Ticket {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.changes.close();
     }
 
-    fn stopped(&self) -> bool {
+    pub(crate) fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
 
@@ -178,21 +182,25 @@ impl Reader {
             }
             self.statted[ix] = true;
             self.left -= 1;
-            let meta = fs::metadata(self.path.join(&self.names[ix])).ok();
-            let meta = meta.map(|meta| Meta {
-                size: meta.len(),
-                modified: meta
-                    .modified()
-                    .ok()
-                    .map(|time| match time.duration_since(UNIX_EPOCH) {
-                        Ok(after) => after.as_secs() as i64,
-                        Err(before) => -(before.duration().as_secs() as i64),
-                    }),
-                is_dir: meta.is_dir(),
-            });
-            stats.push((id, meta));
+            stats.push((id, meta(&self.path.join(&self.names[ix]))));
         }
     }
+}
+
+/// What the second pass finds out about `path`, following links.
+pub(crate) fn meta(path: &Path) -> Option<Meta> {
+    let meta = fs::metadata(path).ok()?;
+    Some(Meta {
+        size: meta.len(),
+        modified: meta
+            .modified()
+            .ok()
+            .map(|time| match time.duration_since(UNIX_EPOCH) {
+                Ok(after) => after.as_secs() as i64,
+                Err(before) => -(before.duration().as_secs() as i64),
+            }),
+        is_dir: meta.is_dir(),
+    })
 }
 
 /// A whole folder at once, in name order with hidden files.
@@ -214,7 +222,6 @@ mod tests {
     use crate::listing::{Listing, Stat};
     use crate::tabs::Tabs;
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
 
     /// A directory of this test's own, removed on drop.
     struct Temp(PathBuf);
