@@ -15,6 +15,8 @@ pub struct Info {
     pub pages: u32,
     /// The asked page as it is shown, in points.
     pub size: (f32, f32),
+    /// Turned by 90 or 270 degrees.
+    pub turned: bool,
 }
 
 /// Why there is no page, in words for the stage.
@@ -55,6 +57,7 @@ fn parse(said: &str, page: u32) -> Option<Info> {
     Some(Info {
         pages: pages.filter(|&pages| pages > 0)?,
         size: if turned { (high, wide) } else { (wide, high) },
+        turned,
     })
 }
 
@@ -81,7 +84,11 @@ pub fn render(
     room: (u32, u32),
     cancel: &Cancel,
 ) -> Result<DynamicImage, String> {
-    let (wide, high) = fitted(info.size, room);
+    let (mut wide, mut high) = fitted(info.size, room);
+    // `pdftoppm` scales the page before it turns it.
+    if info.turned {
+        (wide, high) = (high, wide);
+    }
     let (number, wide, high) = (page.to_string(), wide.to_string(), high.to_string());
     let args = [
         "-f",
@@ -110,19 +117,28 @@ pub mod tests {
 
     /// A PDF of two pages, 200 by 400 and 400 by 200 points, each half black.
     pub fn two_pages() -> Vec<u8> {
+        document((200, 400, 0), (400, 200, 0))
+    }
+
+    /// A PDF of two pages, each of a width, a height and a `/Rotate`, with a
+    /// black square of 100 points at its lower left before it is turned.
+    fn document(first: (u32, u32, u32), second: (u32, u32, u32)) -> Vec<u8> {
         let content = "0 0 100 100 re f";
         let stream = format!(
             "<< /Length {} >>\nstream\n{content}\nendstream",
             content.len()
         );
-        let page = |wide: u32, high: u32| {
-            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {wide} {high}] /Contents 5 0 R >>")
+        let page = |(wide, high, turn): (u32, u32, u32)| {
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {wide} {high}] /Rotate {turn} \
+                 /Contents 5 0 R >>"
+            )
         };
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
-            page(200, 400),
-            page(400, 200),
+            page(first),
+            page(second),
             stream,
         ];
         let mut pdf = String::from("%PDF-1.4\n");
@@ -161,6 +177,50 @@ pub mod tests {
         let pixels = wide.to_rgb8();
         assert_eq!(pixels.get_pixel(290, 10).0, [255, 255, 255]);
         assert_eq!(pixels.get_pixel(10, 140).0, [0, 0, 0]);
+    }
+
+    /// Draws a page of 200 by 400 points turned by `turn` at two pixels to the
+    /// point, and checks that the square is still square and in `corner`.
+    fn turned(turn: u32, shown: (u32, u32), corner: (u32, u32)) {
+        let temp = Sample::create().unwrap();
+        let path = temp.dir().join("turned.pdf");
+        fs::write(&path, document((200, 400, turn), (200, 400, 0))).unwrap();
+        let cancel = Cancel::default();
+        let info = info(&path, 1, &cancel).unwrap();
+        let page = render(&path, 1, &info, (800, 800), &cancel).unwrap();
+        assert_eq!((page.width(), page.height()), shown);
+        let pixels = page.to_rgb8();
+        let black: Vec<(u32, u32)> = pixels
+            .enumerate_pixels()
+            .filter(|(_, _, pixel)| pixel.0[0] < 128)
+            .map(|(x, y, _)| (x, y))
+            .collect();
+        let left = black.iter().map(|&(x, _)| x).min().unwrap();
+        let right = black.iter().map(|&(x, _)| x).max().unwrap();
+        let top = black.iter().map(|&(_, y)| y).min().unwrap();
+        let bottom = black.iter().map(|&(_, y)| y).max().unwrap();
+        assert_eq!((left, top), corner);
+        assert_eq!((right - left + 1, bottom - top + 1), (200, 200));
+    }
+
+    #[test]
+    fn turned_page_0_is_drawn_upright() {
+        turned(0, (400, 800), (0, 600));
+    }
+
+    #[test]
+    fn turned_page_90_is_drawn_to_the_right() {
+        turned(90, (800, 400), (0, 0));
+    }
+
+    #[test]
+    fn turned_page_180_is_drawn_upside_down() {
+        turned(180, (400, 800), (200, 0));
+    }
+
+    #[test]
+    fn turned_page_270_is_drawn_to_the_left() {
+        turned(270, (800, 400), (600, 200));
     }
 
     #[test]

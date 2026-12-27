@@ -237,6 +237,13 @@ impl Mini {
         }
     }
 
+    /// Whether a picture is asked for and shown in the row. A PDF is `Paper`,
+    /// which it stays until its first page is there.
+    fn has_miniature(row: &Row) -> bool {
+        matches!(Mini::of(row), Mini::Picture | Mini::Folder)
+            || (!row.is_dir && stage::is_pdf(Path::new(row.file_name())))
+    }
+
     fn view(self, picture: Option<&Shown>, on_accent: bool) -> gpui::Div {
         let frame = div()
             .w(px(MINI.0))
@@ -1254,11 +1261,7 @@ impl Shell {
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
         let wanted = rows
             .iter()
-            .filter(|row| {
-                row.stat == Stat::Done
-                    && (matches!(Mini::of(row), Mini::Picture | Mini::Folder)
-                        || stage::is_pdf(Path::new(row.file_name())))
-            })
+            .filter(|row| row.stat == Stat::Done && Mini::has_miniature(row))
             .map(|row| Wanted {
                 path: folder.join(row.file_name()),
                 // A folder has no size; its time tells when to look again.
@@ -2473,9 +2476,7 @@ impl Shell {
         // The accent marks the selected row the keyboard is on.
         let selected = picked && tab.cursor() == Some(ix);
         let kind = Mini::of(row);
-        // A PDF is drawn as paper until its first page is there.
-        let paged = stage::is_pdf(Path::new(row.file_name()));
-        let preview = (matches!(kind, Mini::Picture | Mini::Folder) || paged)
+        let preview = Mini::has_miniature(row)
             .then(|| self.row_previews.get(&tab.path().join(row.file_name())))
             .flatten();
         let mini = match preview {
@@ -3006,6 +3007,18 @@ mod tests {
         assert_eq!(mini("a.ZIP", false), Mini::Archive);
         assert_eq!(mini("a.flac", false), Mini::Sound);
         assert_eq!(mini("a.zip", true), Mini::Folder);
+    }
+
+    #[test]
+    fn a_row_asks_for_a_picture_where_there_is_one() {
+        let has = |name: &str, is_dir| Mini::has_miniature(&Row::new(0, name.into(), is_dir));
+        for name in ["a.jpg", "report.PDF", "drawing.svg", "clip.mp4"] {
+            assert!(has(name, false), "{name}");
+        }
+        for name in ["a.zip", "a.tar.xz", "a.flac", "notes.md", "disk.bin"] {
+            assert!(!has(name, false), "{name}");
+        }
+        assert!(has("folder", true));
     }
 
     #[test]

@@ -714,7 +714,7 @@ impl Shell {
             .iter()
             .filter(|hit| {
                 let row = &hit.row;
-                row.stat == Stat::Done && matches!(Mini::of(row), Mini::Picture | Mini::Folder)
+                row.stat == Stat::Done && Mini::has_miniature(row)
             })
             .map(|hit| Wanted {
                 path: hit.path.clone(),
@@ -741,7 +741,7 @@ impl Shell {
         let row = &hit.row;
         let selected = ix == self.search.cursor;
         let kind = Mini::of(row);
-        let preview = matches!(kind, Mini::Picture | Mini::Folder)
+        let preview = Mini::has_miniature(row)
             .then(|| self.row_previews.get(&hit.path))
             .flatten();
         let mini = match preview {
