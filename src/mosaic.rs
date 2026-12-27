@@ -20,6 +20,8 @@ const INNER_TILES: usize = 9;
 const INNER_AREA: f32 = 11_000.0;
 /// A folder tile bigger than this is a frame around its contents.
 const FRAME: (f32, f32) = (130.0, 100.0);
+/// No tile is narrower or lower than this, unless the whole area is.
+const LEAST: (f32, f32) = (88.0, 64.0);
 /// Height of a frame's lid, and the space around what is inside, including the
 /// tile's own border.
 pub const LID: f32 = 34.0;
@@ -590,6 +592,26 @@ fn raise(values: &mut [f32], folders: &[bool]) {
     }
 }
 
+/// `lay_out` with the small values lifted until every tile is at least
+/// `least` wide and high; `None` if even equal values do not get there.
+fn lift(values: &[f32], area: Rect, least: (f32, f32)) -> Option<Vec<Rect>> {
+    let largest = values.iter().copied().fold(0.0, f32::max);
+    let smallest = values.iter().copied().fold(largest, f32::min);
+    let mut floor = smallest.max(largest * 1e-6);
+    loop {
+        let lifted: Vec<f32> = values.iter().map(|value| value.max(floor)).collect();
+        let rects = lay_out(&lifted, area.w, area.h);
+        let fits = |r: &Rect| r.w >= least.0 && r.h >= least.1;
+        if rects.iter().all(fits) {
+            return Some(rects);
+        }
+        if floor >= largest {
+            return None;
+        }
+        floor = (floor * 1.1).min(largest);
+    }
+}
+
 /// `squarify` of values that are areas already.
 fn lay_out(values: &[f32], width: f32, height: f32) -> Vec<Rect> {
     let mut order: Vec<usize> = (0..values.len()).collect();
@@ -743,20 +765,40 @@ fn place(folder: &Folder, area: Rect, within: Option<&Path>, tiles: &mut Vec<Til
     } else {
         folder.items.len()
     };
-    let items = &folder.items[..shown.min(folder.items.len())];
-    let rest = folder.count - items.len();
-    let rest_bytes = folder.bytes - items.iter().map(Item::bytes).sum::<u64>();
-    let mut bytes: Vec<u64> = items.iter().map(Item::bytes).collect();
-    if rest > 0 {
-        bytes.push(rest_bytes);
-    }
-    let mut values: Vec<f32> = bytes.iter().map(|&bytes| eased(bytes)).collect();
-    if folder.picked {
-        let mut folders: Vec<bool> = items.iter().map(|item| item.kind == Kind::Folder).collect();
-        folders.resize(values.len(), false);
-        raise(&mut values, &folders);
-    }
-    let rects = lay_out(&values, area.w, area.h);
+    let mut items: Vec<&Item> = folder.items.iter().take(shown).collect();
+    // The outer tiles lose a border off the stage.
+    let off = if within.is_none() { EDGE } else { 0.0 };
+    let least = (LEAST.0 + off, LEAST.1 + off);
+    let (rest, rest_bytes, rects) = loop {
+        let rest = folder.count - items.len();
+        let rest_bytes = folder.bytes - items.iter().map(|item| item.bytes()).sum::<u64>();
+        let mut values: Vec<f32> = items.iter().map(|item| eased(item.bytes())).collect();
+        if rest > 0 {
+            values.push(eased(rest_bytes));
+        }
+        if folder.picked {
+            let mut folders: Vec<bool> =
+                items.iter().map(|item| item.kind == Kind::Folder).collect();
+            folders.resize(values.len(), false);
+            raise(&mut values, &folders);
+        }
+        if let Some(rects) = lift(&values, area, least) {
+            break (rest, rest_bytes, rects);
+        }
+        // One tile is all there is room for, or nearly: it takes the area.
+        if values.len() <= 1 {
+            break (rest, rest_bytes, lay_out(&values, area.w, area.h));
+        }
+        // No room for all: the smallest joins the rest, a selected folder last.
+        let smallest = (0..items.len()).rev().min_by_key(|&i| {
+            let folder = folder.picked && items[i].kind == Kind::Folder;
+            (folder, items[i].bytes())
+        });
+        match smallest {
+            Some(i) => items.remove(i),
+            None => break (rest, rest_bytes, lay_out(&values, area.w, area.h)),
+        };
+    };
     let at = |rect: &Rect| Rect {
         x: area.x + rect.x,
         y: area.y + rect.y,
@@ -777,7 +819,15 @@ fn place(folder: &Folder, area: Rect, within: Option<&Path>, tiles: &mut Vec<Til
         let rect = at(rect);
         let inside = item.inside.as_ref();
         let roomy = rect.w > FRAME.0 && rect.h > FRAME.1;
-        let framed = within.is_none() && roomy && inside.is_some();
+        // What is inside needs room for a tile under the lid.
+        let holding = Rect {
+            x: rect.x + EDGE + PADDING,
+            y: rect.y + EDGE + LID,
+            w: rect.w - 2.0 * (EDGE + PADDING),
+            h: rect.h - 2.0 * EDGE - LID - PADDING,
+        };
+        let holds_tiles = holding.w >= LEAST.0 && holding.h >= LEAST.1;
+        let framed = within.is_none() && roomy && holds_tiles && inside.is_some();
         // A selected folder has its lid wherever one fits.
         let lidded = folder.picked && rect.w >= 40.0 && rect.h >= LID + 2.0 * EDGE;
         let face = match item.kind {
@@ -795,15 +845,10 @@ fn place(folder: &Folder, area: Rect, within: Option<&Path>, tiles: &mut Vec<Til
         tiles.push(shown);
         if face == Face::Frame
             && roomy
+            && holds_tiles
             && let Some(inside) = inside
         {
-            let area = Rect {
-                x: rect.x + EDGE + PADDING,
-                y: rect.y + EDGE + LID,
-                w: rect.w - 2.0 * (EDGE + PADDING),
-                h: rect.h - 2.0 * EDGE - LID - PADDING,
-            };
-            place(inside, area, Some(Path::new(&item.name)), tiles);
+            place(inside, holding, Some(Path::new(&item.name)), tiles);
         }
     }
     if rest > 0
@@ -1070,6 +1115,136 @@ mod tests {
         assert_eq!(inner("papers").holds, Some(1));
         assert!(inner("papers").pictures.is_empty());
         assert_eq!(inner("none").holds, Some(0));
+    }
+
+    /// Every tile is at least 88 by 64 on the stage, the outer ones cover it,
+    /// and each of the `count` items has a tile or is among the "+N".
+    fn assert_no_sliver(folder: &Folder, width: f32, height: f32) -> Vec<Tile> {
+        let shown = tiles(folder, width, height);
+        for tile in &shown {
+            let r = tile.rect;
+            let across = (r.x + r.w).min(width) - r.x.max(0.0);
+            let down = (r.y + r.h).min(height) - r.y.max(0.0);
+            assert!(
+                across >= 87.99 && down >= 63.99,
+                "{width}x{height}: {across}x{down} {tile:?}"
+            );
+        }
+        let outer: Vec<&Tile> = shown.iter().filter(|tile| !tile.inner).collect();
+        let rects: Vec<Rect> = outer
+            .iter()
+            .map(|tile| Rect {
+                x: tile.rect.x + EDGE,
+                y: tile.rect.y + EDGE,
+                ..tile.rect
+            })
+            .collect();
+        assert_cover(&rects, width + 2.0 * EDGE, height + 2.0 * EDGE);
+        let count: usize = outer
+            .iter()
+            .map(|tile| match tile.face {
+                Face::More(rest) => rest,
+                _ => 1,
+            })
+            .sum();
+        assert_eq!(count, folder.count);
+        shown
+    }
+
+    const STAGES: [(f32, f32); 2] = [(1010.0, 840.0), (420.0, 400.0)];
+
+    fn one_huge(count: usize, kind: Kind) -> Vec<Item> {
+        let mut items = vec![item("huge", kind, 3_000_000_000)];
+        items.extend((1..count).map(|i| item(&format!("small {i:02}"), kind, 300)));
+        items
+    }
+
+    #[test]
+    fn no_sliver_beside_an_item_ten_million_times_larger() {
+        for kind in [Kind::File, Kind::Folder] {
+            let items = [item("tiny", kind, 1), item("huge", kind, 10_000_000)];
+            for (width, height) in STAGES {
+                let shown = assert_no_sliver(&Folder::of(items.iter(), TILES), width, height);
+                assert_eq!(shown.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn no_sliver_among_sixteen_with_one_huge() {
+        for kind in [Kind::File, Kind::Folder] {
+            let folder = Folder::of(one_huge(16, kind).iter(), TILES);
+            for (width, height) in STAGES {
+                let shown = assert_no_sliver(&folder, width, height);
+                assert_eq!(shown.len(), 16);
+                assert_eq!(shown[0].name, Some("huge".into()));
+            }
+        }
+    }
+
+    #[test]
+    fn no_sliver_when_there_is_no_room_the_smallest_join_the_rest() {
+        let items: Vec<Item> = (0..16)
+            .map(|i| item(&format!("{i:02}"), Kind::File, 1_000_000 >> i))
+            .collect();
+        let shown = assert_no_sliver(&Folder::of(items.iter(), TILES), 300.0, 200.0);
+        let (more, named) = shown.split_last().unwrap();
+        assert!(!named.is_empty() && matches!(more.face, Face::More(_)));
+        for (tile, item) in named.iter().zip(&items) {
+            assert_eq!(tile.name.as_ref(), Some(&item.name));
+        }
+        let rest: u64 = items[named.len()..].iter().map(Item::bytes).sum();
+        assert_eq!(more.size.unwrap().bytes, rest);
+    }
+
+    #[test]
+    fn no_sliver_in_the_mosaic_of_selected_rows() {
+        // Selected rows are not in order of size.
+        let mut rows = vec![row("folder", true, 0), row("small", false, 10)];
+        rows.extend((0..8).map(|i| row(&format!("film {i}"), false, 4_000_000_000)));
+        let picked = Folder::of_rows(rows.iter());
+        for (width, height) in STAGES {
+            assert_no_sliver(&picked, width, height);
+        }
+        let shown = assert_no_sliver(&picked, 300.0, 200.0);
+        let named = |name: &str| shown.iter().any(|t| t.name == Some(name.into()));
+        assert!(named("folder") && !named("small"));
+    }
+
+    #[test]
+    fn no_sliver_inside_a_framed_folder() {
+        let mut folder = item("sub", Kind::Folder, 40_000_000_000);
+        folder.inside = Some(Folder::of(one_huge(30, Kind::File).iter(), INNER_TILES));
+        let items = [folder, item("note", Kind::File, 5)];
+        let folder = Folder::of(items.iter(), TILES);
+        for (width, height) in STAGES {
+            let shown = assert_no_sliver(&folder, width, height);
+            assert_eq!(shown[0].face, Face::Frame);
+            let inside: Vec<&Tile> = shown.iter().filter(|tile| tile.inner).collect();
+            assert!(inside.len() > 1);
+            let count: usize = inside
+                .iter()
+                .map(|tile| match tile.face {
+                    Face::More(rest) => rest,
+                    _ => 1,
+                })
+                .sum();
+            assert_eq!(count, 30);
+        }
+    }
+
+    #[test]
+    fn no_sliver_at_any_stage_size() {
+        let mut items = one_huge(40, Kind::File);
+        let mut sub = item("sub", Kind::Folder, 1_000_000);
+        sub.inside = Some(Folder::of(items.iter(), INNER_TILES));
+        items.push(sub);
+        let folder = Folder::of(items.iter(), TILES);
+        for width in (90..1400).step_by(41) {
+            for height in (70..1000).step_by(13) {
+                assert_no_sliver(&folder, width as f32, height as f32);
+            }
+        }
     }
 
     fn row(name: &str, is_dir: bool, size: u64) -> Row {
