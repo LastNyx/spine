@@ -469,20 +469,25 @@ pub fn cut_middle(name: &str, room: f32, width: impl Fn(&str) -> f32) -> String 
         return name.to_string();
     }
     let chars: Vec<char> = name.chars().collect();
-    let mut shown = String::from("…");
-    for kept in 1..chars.len() {
+    let cut = |kept: usize| {
         let tail = kept / 2;
-        let longer: String = chars[..kept - tail]
+        chars[..kept - tail]
             .iter()
             .chain(&['…'])
             .chain(&chars[chars.len() - tail..])
-            .collect();
-        if width(&longer) > room {
-            break;
+            .collect::<String>()
+    };
+    // The most that fits.
+    let (mut fits, mut over) = (0, chars.len());
+    while over - fits > 1 {
+        let middle = (fits + over) / 2;
+        if width(&cut(middle)) <= room {
+            fits = middle;
+        } else {
+            over = middle;
         }
-        shown = longer;
     }
-    shown
+    cut(fits)
 }
 
 /// A name as drawn in a result, and where in it the matched parts are. The
@@ -686,6 +691,10 @@ mod tests {
         assert_eq!(cut_middle("Documents", 6.0, width), "Doc…ts");
         assert_eq!(cut_middle("é写真🎞é写真", 4.0, width), "é写…真");
         assert_eq!(cut_middle("Documents", 0.0, width), "…");
+        assert_eq!(cut_middle("spine/src", 9.0, width), "spine/src");
+        assert_eq!(cut_middle("abcdefghij", 7.0, width), "abc…hij");
+        assert_eq!(cut_middle("abcdefghij", 6.0, width), "abc…ij");
+        assert_eq!(cut_middle("ünïcödé", 4.0, width), "ün…é");
     }
 
     /// A font of uneven widths: narrow `i`, wide `M`.

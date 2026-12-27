@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::index::Index;
 use crate::index::query::{self, LIMIT, Searcher};
-use crate::listing::{self, Meta, Row, Stat};
+use crate::listing::{self, Meta, Row, Stat, cut_middle};
 
 /// How long the live walk reads before it hands over what it has.
 const BATCH: Duration = Duration::from_millis(50);
@@ -640,34 +640,6 @@ fn telling_context(top: usize) -> Vec<usize> {
     if top == 0 { vec![0] } else { vec![0, top] }
 }
 
-/// `text`, or as much of its start and end as fits in `room` around an
-/// ellipsis.
-pub fn cut_middle(text: &str, room: f32, width: impl Fn(&str) -> f32) -> String {
-    if width(text) <= room {
-        return text.into();
-    }
-    let letters: Vec<char> = text.chars().collect();
-    let cut = |kept: usize| {
-        let (head, tail) = (kept.div_ceil(2), kept / 2);
-        let start = letters[..head].iter();
-        start
-            .chain(&['…'])
-            .chain(&letters[letters.len() - tail..])
-            .collect::<String>()
-    };
-    // The most that fits.
-    let (mut fits, mut over) = (0, letters.len());
-    while over - fits > 1 {
-        let middle = (fits + over) / 2;
-        if width(&cut(middle)) <= room {
-            fits = middle;
-        } else {
-            over = middle;
-        }
-    }
-    cut(fits)
-}
-
 type Job = Box<dyn FnOnce() + Send>;
 
 /// A thread of its own for queries, at the priority of the one that made it,
@@ -1110,6 +1082,11 @@ pub fn matched(name: &str, text: &str, guess: Option<&str>) -> Vec<Range<usize>>
     });
     ranges
 }
+
+/// What a search of the index leaves out, told over the count.
+pub const SKIPPED: &str = "Not searched: what is inside hidden folders, ~/.cache, node_modules,\n\
+    __pycache__, virtual environments, Trash, target folders with a CACHEDIR.TAG,\n\
+    and network or FUSE mounts. The skipped folders themselves are found.";
 
 /// How many results there are, as said above the list.
 pub fn count_text(total: usize) -> String {
@@ -1591,16 +1568,6 @@ mod tests {
         search.answer(asked, answered);
         let places: Vec<&str> = search.hits().iter().map(|hit| hit.place.text()).collect();
         assert_eq!(places, ["one/src", "two/src"]);
-    }
-
-    #[test]
-    fn a_long_place_is_cut_in_the_middle() {
-        let width = |text: &str| text.chars().count() as f32;
-        assert_eq!(cut_middle("spine/src", 9.0, width), "spine/src");
-        assert_eq!(cut_middle("abcdefghij", 7.0, width), "abc…hij");
-        assert_eq!(cut_middle("abcdefghij", 6.0, width), "abc…ij");
-        assert_eq!(cut_middle("ünïcödé", 4.0, width), "ün…é");
-        assert_eq!(cut_middle("abc", 0.0, width), "…");
     }
 
     #[test]

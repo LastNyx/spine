@@ -715,10 +715,13 @@ impl Shell {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            if this.tabs.active().path() != here {
-                                let path = here.clone();
-                                this.change(window, cx, |tabs| tabs.navigate(path));
-                            }
+                            // The current place too: it ends a search.
+                            let path = here.clone();
+                            this.change(window, cx, |tabs| {
+                                if tabs.active().path() != path {
+                                    tabs.navigate(path);
+                                }
+                            });
                         }),
                     )
                     .on_mouse_down(

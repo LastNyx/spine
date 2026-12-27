@@ -291,7 +291,7 @@ impl Shell {
         let start = cx.background_spawn(async move {
             let (roots, mounts) = match library {
                 Some(library) => library.live(&library::mount_table),
-                None => (vec![home()], Vec::new()),
+                None => library::live(&library::mount_table, &home(), None),
             };
             Live::new(roots, mounts, &text)
         });
@@ -586,7 +586,15 @@ impl Shell {
                     .flex_1()
                     .child(if path { "Go to a folder" } else { "Everywhere" }),
             )
-            .children(count.map(|count| div().flex_shrink_0().child(count)))
+            .children(count.map(|count| {
+                div()
+                    .id("count")
+                    .flex_shrink_0()
+                    .when(!path, |d| {
+                        d.tooltip(|_, cx| cx.new(|_| DragName(search::SKIPPED.into())).into())
+                    })
+                    .child(count)
+            }))
     }
 
     /// The column names over the results, and what there is to know of them.

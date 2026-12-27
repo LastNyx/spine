@@ -365,7 +365,7 @@ fn add(
 }
 
 /// Gives the calling thread the idle I/O class and nice 19.
-pub(super) fn lower_priority() {
+pub fn lower_priority() {
     unsafe extern "C" {
         fn syscall(number: c_long, ...) -> c_long;
         fn setpriority(which: i32, who: u32, priority: i32) -> i32;
