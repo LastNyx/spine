@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, HighlightStyle,
@@ -18,6 +18,7 @@ use super::{
     ACCENT, COLUMN, DIM, DragName, MINI, Mini, ON_ACCENT, PLACE_COLUMN, RAISED, ROW_GAP, ROW_LEFT,
     ROW_RIGHT, ROW_TEXT, SELECTED, SIZE_COLUMN, Shell, TEXT, cell, folder_name, line_width,
 };
+use crate::bench::Answered;
 use crate::index::library::{self, Library};
 use crate::listing::{self, Date, Stat};
 use crate::mosaic::{self, Content, Wanted};
@@ -30,6 +31,10 @@ const AGAIN: Duration = Duration::from_secs(1);
 /// Results whose size and date are read in one go.
 const STATS: usize = 100;
 const PLACE_TEXT: f32 = 13.0;
+
+/// What a query found, the entries indexed so far if home is not yet, and when
+/// it started and finished.
+type Reply = (Found, Option<usize>, Instant, Instant);
 
 /// What to do with a result.
 #[derive(Clone, Copy, PartialEq)]
@@ -153,20 +158,40 @@ impl Shell {
         let text = self.search.line.text().to_string();
         let at = self.engine.begin();
         let (engine, library) = (self.engine.clone(), self.library());
-        let run = cx.background_spawn(async move {
-            if search::is_path(&text) {
-                return Some((search::folders_for(&text, &home()), None));
-            }
+        if search::is_path(&text) {
+            // A folder on a slow disk must not hold up the queries.
+            let run = cx.background_spawn(async move {
+                let started = Instant::now();
+                let mut found = search::folders_for(&text, &home());
+                found.place();
+                Some((found, None, started, Instant::now()))
+            });
+            return self.take_answer(asked, run, window, cx);
+        }
+        let run = self.queries.run(move || {
+            let started = Instant::now();
             let Some(library) = library else {
-                return Some((Found::default(), None));
+                return Some((Found::default(), None, started, started));
             };
             // Read first: a build that ends meanwhile is asked once more.
             let indexing = library.indexing();
-            let found = engine.run(&library.shown(), &text, at)?;
-            Some((found, indexing))
+            let mut found = engine.run(&library.shown(), &text, at)?;
+            found.place();
+            Some((found, indexing, started, Instant::now()))
         });
+        self.take_answer(asked, async move { run.await.flatten() }, window, cx);
+    }
+
+    /// Shows what query number `asked` answers, once it does.
+    fn take_answer(
+        &mut self,
+        asked: u64,
+        run: impl Future<Output = Option<Reply>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
-            let Some((found, indexing)) = run.await else {
+            let Some((found, indexing, started, finished)) = run.await else {
                 return;
             };
             this.update_in(cx, |this, window, cx| {
@@ -175,6 +200,11 @@ impl Shell {
                     return;
                 }
                 this.indexing = indexing;
+                this.answered = Some(Answered {
+                    asked,
+                    started,
+                    finished,
+                });
                 // The first stays selected until another is chosen.
                 if !this.moved {
                     this.search.cursor = 0;
@@ -219,8 +249,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             loop {
                 let next = this.update(cx, |this, _| {
-                    let mut unread = this.search.unread();
-                    unread.truncate(STATS);
+                    let unread = this.search.unread(STATS);
                     this.stating = !unread.is_empty();
                     (this.search.asked(), unread)
                 });
@@ -262,7 +291,7 @@ impl Shell {
         let start = cx.background_spawn(async move {
             let (roots, mounts) = match library {
                 Some(library) => library.live(&library::mount_table),
-                None => (vec![home()], Vec::new()),
+                None => library::live(&library::mount_table, &home(), None),
             };
             Live::new(roots, mounts, &text)
         });
@@ -557,7 +586,15 @@ impl Shell {
                     .flex_1()
                     .child(if path { "Go to a folder" } else { "Everywhere" }),
             )
-            .children(count.map(|count| div().flex_shrink_0().child(count)))
+            .children(count.map(|count| {
+                div()
+                    .id("count")
+                    .flex_shrink_0()
+                    .when(!path, |d| {
+                        d.tooltip(|_, cx| cx.new(|_| DragName(search::SKIPPED.into())).into())
+                    })
+                    .child(count)
+            }))
     }
 
     /// The column names over the results, and what there is to know of them.
@@ -730,21 +767,15 @@ impl Shell {
             font("Spine Text")
         };
         let name = row.name.replace(char::is_control, " ");
-        let shown = listing::cut_tail(&name, room, |text| {
-            line_width(window, &face, ROW_TEXT, text)
-        });
-        let shown: SharedString = shown.to_string().into();
-        // The part of the name that is left, without the ellipsis.
-        let kept = if *shown == *name {
-            name.len()
-        } else {
-            shown.trim_end_matches('…').len()
-        };
         let matched = if self.path_typed() {
             Vec::new()
         } else {
             search::matched(&name, self.search.line.text(), self.search.guess.as_deref())
         };
+        let (shown, marks) = listing::cut_name(&name, &matched, room, |text| {
+            line_width(window, &face, ROW_TEXT, text)
+        });
+        let shown: SharedString = shown.into();
         let underline = HighlightStyle {
             underline: Some(UnderlineStyle {
                 thickness: px(2.),
@@ -753,10 +784,7 @@ impl Shell {
             }),
             ..Default::default()
         };
-        let marks = matched
-            .into_iter()
-            .filter(|range| range.start < kept)
-            .map(|range| (range.start..range.end.min(kept), underline));
+        let marks = marks.into_iter().map(|range| (range, underline));
         let folder = hit.path.parent().unwrap_or(Path::new("/"));
         let full: SharedString = match date {
             Some(date) => format!("{}, changed {date}", folder.display()),
@@ -764,11 +792,12 @@ impl Shell {
         }
         .replace(char::is_control, " ")
         .into();
-        let place = hit.place.replace(char::is_control, " ");
         let plain = font("Spine Text");
-        let place = search::cut_middle(&place, PLACE_COLUMN, |text| {
-            line_width(window, &plain, PLACE_TEXT, text)
+        let place = hit.place.fit(PLACE_COLUMN, |text| {
+            let text = text.replace(char::is_control, " ");
+            line_width(window, &plain, PLACE_TEXT, &text)
         });
+        let place = place.replace(char::is_control, " ");
         let (click, behind) = (hit.path.clone(), hit.path.clone());
         div()
             .id(("hit", row.id as usize))
