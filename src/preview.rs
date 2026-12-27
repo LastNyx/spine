@@ -10,12 +10,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage, metadata::Orientation};
 use jpeg_decoder::PixelFormat;
 use md5::{Digest, Md5};
 
 use crate::preview_cache::{self, Store};
-use crate::stage::Quality;
+use crate::stage::{self, Quality};
 
 const MAX_PIXELS: u64 = 200_000_000;
 /// Enough for `MAX_PIXELS` of RGBA.
@@ -71,6 +72,39 @@ pub fn load(
         Ok((Quality::Sharp, fit(picture, size)))
     }))
     .unwrap_or_else(|_| Err(format!("{}: the decoder gave up", path.display())))
+}
+
+/// A picture smaller than a `width` by `height` stage, whole and enlarged a
+/// whole number of times without smoothing, in BGRA: it is drawn as it is.
+/// `None` for any other, and for one that cannot be read: `load` tells of that.
+pub fn zoomed(path: &Path, size: (u32, u32)) -> Option<RgbaImage> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (decoder, orientation) = open(path).ok()?;
+        let (mut width, mut height) = decoder.dimensions();
+        if matches!(
+            orientation,
+            Orientation::Rotate90
+                | Orientation::Rotate270
+                | Orientation::Rotate90FlipH
+                | Orientation::Rotate270FlipH
+        ) {
+            (width, height) = (height, width);
+        }
+        let times = stage::zoom((width, height), size)?;
+        let picture = whole(path).ok()?;
+        let picture = picture.resize_exact(width * times, height * times, FilterType::Nearest);
+        Some(bgra(picture))
+    }))
+    .ok()
+    .flatten()
+}
+
+fn bgra(picture: DynamicImage) -> RgbaImage {
+    let mut pixels = picture.into_rgba8();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    pixels
 }
 
 /// Puts a small version of `path` into our store, unless there is one there or
@@ -233,11 +267,7 @@ fn fit(picture: DynamicImage, (width, height): (u32, u32)) -> RgbaImage {
     if picture.width() > width || picture.height() > height {
         picture = picture.thumbnail_exact(width.max(1), height.max(1));
     }
-    let mut pixels = picture.into_rgba8();
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    pixels
+    bgra(picture)
 }
 
 /// `$XDG_CACHE_HOME`, or `~/.cache`.
@@ -624,6 +654,23 @@ mod tests {
         assert_eq!(decode(&path, (800, 800)).unwrap().dimensions(), (100, 100));
         let sample = decode(&temp.dir().join("orange.webp"), (640, 360)).unwrap();
         assert_eq!(sample.dimensions(), (640, 360));
+    }
+
+    #[test]
+    fn a_small_picture_is_enlarged_whole_and_without_smoothing() {
+        let temp = Sample::create().unwrap();
+        let path = temp.dir().join("dots.png");
+        let dots = image::RgbaImage::from_fn(48, 48, |x, _| {
+            image::Rgba([if x % 2 == 0 { 255 } else { 0 }, 0, 0, 255])
+        });
+        dots.save(&path).unwrap();
+        // Not cropped to the stage's shape.
+        let pixels = zoomed(&path, (400, 800)).unwrap();
+        assert_eq!(pixels.dimensions(), (192, 192));
+        assert_eq!(pixels.get_pixel(3, 191).0, [0, 0, 255, 255]);
+        assert_eq!(pixels.get_pixel(4, 0).0, [0, 0, 0, 255]);
+        assert!(zoomed(&path, (47, 800)).is_none());
+        assert!(zoomed(&temp.dir().join("missing.png"), (400, 800)).is_none());
     }
 
     #[test]

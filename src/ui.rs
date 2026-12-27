@@ -20,8 +20,8 @@ use gpui::{
 use image::Frame;
 
 use crate::bench::{
-    Bench, OpenBench, Painted, SelectBench, StageBench, bench_frame, open_bench_frame,
-    select_bench_frame, stage_bench_frame,
+    Bench, OpenBench, Painted, SearchBench, SelectBench, StageBench, bench_frame, open_bench_frame,
+    search_bench_frame, select_bench_frame, stage_bench_frame,
 };
 use crate::index::library::Service;
 use crate::listing::{Date, Key, Row, Stat};
@@ -29,7 +29,7 @@ use crate::mosaic::{self, Choosing, Content, Face, Folder, Made, Previews, Scan,
 use crate::places::{self, Asking, Place};
 use crate::preview_cache::{self, Store, Warm};
 use crate::reader::{Reader, Update};
-use crate::search::{Engine, Search};
+use crate::search::{self, Engine, Search};
 use crate::stage::{Job, Quality, Stage, Steps, Target, Text, Travel, View};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
@@ -78,6 +78,34 @@ const ROW_RIGHT: f32 = 18.0;
 const ROW_GAP: f32 = 10.0;
 const SIZE_COLUMN: f32 = 68.0;
 const DATE_COLUMN: f32 = 82.0;
+/// Where a result is, in place of the date while searching.
+const PLACE_COLUMN: f32 = 170.0;
+
+/// A decoded picture, and whether it is drawn as it is, pixel for pixel, rather
+/// than over all of its frame.
+type Shown = (Arc<RenderImage>, bool);
+
+fn picture_view((image, as_is): &Shown, scale: f32) -> gpui::Div {
+    let frame = div().size_full();
+    let picture = img(image.clone());
+    if !as_is {
+        return frame.child(picture.size_full().object_fit(ObjectFit::Cover));
+    }
+    let size = image.size(0);
+    frame
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .bg(rgb(RAISED))
+        .child(
+            picture
+                .w(px(size.width.0 as f32 / scale))
+                .h(px(size.height.0 as f32 / scale))
+                .flex_shrink_0(),
+        )
+}
+
 /// How long after the last of repeated keyboard steps the sharp picture is
 /// decoded.
 const SETTLE: Duration = Duration::from_millis(80);
@@ -167,7 +195,7 @@ impl Mini {
         }
     }
 
-    fn view(self, picture: Option<&Arc<RenderImage>>, on_accent: bool) -> gpui::Div {
+    fn view(self, picture: Option<&Shown>, on_accent: bool) -> gpui::Div {
         let frame = div()
             .w(px(MINI.0))
             .h(px(MINI.1))
@@ -185,7 +213,7 @@ impl Mini {
                     .child(div().w(px(12.)).h(px(4.)).flex_shrink_0().bg(colour))
                     .child(div().w_full().flex_1().bg(colour))
             }
-            (Mini::Folder | Mini::Picture, Some(picture)) => frame.child(
+            (Mini::Folder | Mini::Picture, Some((picture, _))) => frame.child(
                 img(picture.clone())
                     .size_full()
                     .object_fit(ObjectFit::Cover),
@@ -329,7 +357,7 @@ pub struct Shell {
     focus: FocusHandle,
     /// `--sample`'s folder: rows may be dragged out of it and nowhere else.
     sample: Option<PathBuf>,
-    pub(crate) stage: Stage<Arc<RenderImage>>,
+    pub(crate) stage: Stage<Shown>,
     travel: Travel,
     /// Keyboard steps taken, and whether they come in a run still going on.
     steps: u64,
@@ -373,7 +401,7 @@ pub struct Shell {
     /// be looked into.
     mosaic: Option<(PathBuf, Option<Folder>)>,
     tiles: Vec<Tile>,
-    previews: Previews<Arc<RenderImage>>,
+    previews: Previews<Shown>,
     tile_numbers: Vec<Rc<RefCell<title::Cache>>>,
     /// The mosaic of selected files on show and the one being chosen.
     choosing: Choosing,
@@ -386,7 +414,9 @@ pub struct Shell {
     /// Set until the first read starts the bench.
     bench_select: bool,
     /// The miniatures of the rows on screen.
-    row_previews: Previews<Arc<RenderImage>>,
+    row_previews: Previews<Shown>,
+    /// The number of the query whose results the last frame showed.
+    pub(crate) answered_drawn: Option<u64>,
     /// The title is being typed in.
     searching: bool,
     search: Search,
@@ -463,6 +493,7 @@ impl Shell {
             fills: 0,
             bench_select: args.bench_select,
             row_previews: Previews::default(),
+            answered_drawn: None,
             searching: false,
             search: Search::default(),
             engine: Arc::default(),
@@ -493,6 +524,9 @@ impl Shell {
         }
         if args.bench_open {
             open_bench_frame(cx.entity(), OpenBench::starting_now(), window);
+        }
+        if let Some(words) = args.bench_search {
+            search_bench_frame(cx.entity(), SearchBench::new(&words), window);
         }
         shell.start_reads(window, cx);
         shell.follow_places(cx);
@@ -902,14 +936,16 @@ impl Shell {
 
     /// Points the stage at the selected result.
     fn sync_result_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = search::is_path(self.search.line.text());
         // Until the first answer, the stage stays as it is.
-        if !self.search.ready() && self.search.hits().is_empty() {
+        if !path && !self.search.ready() && self.search.hits().is_empty() {
             return;
         }
         let scale = window.scale_factor();
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
         let (width, height) = stage_size(window);
-        let hit = self.search.selected();
+        // A typed path leads to folders alone: the mosaic shows them.
+        let hit = self.search.selected().filter(|_| !path);
         // Nor while its size is still to come.
         if let Some(hit) = hit.filter(|hit| hit.row.stat == Stat::Pending) {
             self.stage.leave(&hit.path);
@@ -1052,7 +1088,7 @@ impl Shell {
         });
         let wanted = files.chain(in_folders).collect();
         let (jobs, free) = self.previews.want(wanted);
-        for image in free {
+        for (image, _) in free {
             cx.drop_image(image, Some(window));
         }
         for job in jobs {
@@ -1107,7 +1143,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let (jobs, free) = self.row_previews.want(wanted);
-        for image in free {
+        for (image, _) in free {
             cx.drop_image(image, Some(window));
         }
         for job in jobs {
@@ -1287,15 +1323,27 @@ impl Shell {
         let load = cx.background_spawn(async move {
             if of_row && !job.picture {
                 let pictures = mosaic::folder_pictures(&job.path);
-                preview::folder_miniature(&pictures, job.size, &cache)
-                    .map_or(Content::Number, |pixels| {
-                        Content::Picture(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
-                    })
-            } else if job.picture {
-                match preview::load(&job.path, job.size, Quality::Small, &cache) {
-                    Ok((_, pixels)) => {
+                preview::folder_miniature(&pictures, job.size, &cache).map_or(
+                    Content::Number,
+                    |pixels| {
                         let image = RenderImage::new(vec![Frame::new(pixels)]);
-                        Content::Picture(Arc::new(image))
+                        Content::Picture((Arc::new(image), false))
+                    },
+                )
+            } else if job.picture {
+                // A row's miniature is filled whatever the picture's size.
+                let zoomed = (!of_row)
+                    .then(|| preview::zoomed(&job.path, job.size))
+                    .flatten();
+                let loaded = match zoomed {
+                    Some(pixels) => Ok((pixels, true)),
+                    None => preview::load(&job.path, job.size, Quality::Small, &cache)
+                        .map(|(_, pixels)| (pixels, false)),
+                };
+                match loaded {
+                    Ok((pixels, as_is)) => {
+                        let image = RenderImage::new(vec![Frame::new(pixels)]);
+                        Content::Picture((Arc::new(image), as_is))
                     }
                     Err(error) => {
                         eprintln!("{error}");
@@ -1315,7 +1363,7 @@ impl Shell {
                 } else {
                     &mut this.previews
                 };
-                if let Some(image) = previews.finish(&wanted, content) {
+                if let Some((image, _)) = previews.finish(&wanted, content) {
                     cx.drop_image(image, Some(window));
                 }
                 cx.notify();
@@ -1370,9 +1418,9 @@ impl Shell {
 
     /// What a folder tile without a frame shows: its pictures, or else how
     /// many it holds.
-    fn folder_inside(&self, tile: &Tile, folder: &Path) -> gpui::Div {
+    fn folder_inside(&self, tile: &Tile, folder: &Path, scale: f32) -> gpui::Div {
         let path = tile.name.as_ref().map(|name| folder.join(name));
-        let loaded: Vec<&Arc<RenderImage>> = tile
+        let loaded: Vec<&Shown> = tile
             .pictures
             .iter()
             .filter_map(
@@ -1394,11 +1442,12 @@ impl Shell {
                         .w_full()
                         .flex()
                         .children(row.iter().map(|&picture| {
-                            div().flex_1().min_w_0().h_full().overflow_hidden().child(
-                                img(picture.clone())
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover),
-                            )
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .overflow_hidden()
+                                .child(picture_view(picture, scale))
                         }))
                 }));
         }
@@ -1476,11 +1525,9 @@ impl Shell {
         let narrow = rect.w < 110.0;
         body = match (tile.face, content) {
             (Face::More(rest), _) => body.child(number(format!("+{}", listing::group(rest)))),
-            (Face::File, Some(Content::Picture(picture))) => body.child(
-                img(picture.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Cover),
-            ),
+            (Face::File, Some(Content::Picture(picture))) => {
+                body.child(picture_view(picture, window.scale_factor()))
+            }
             (Face::File, Some(Content::Text(lines))) => {
                 let top = if chip { TILE_TOP } else { 6.0 };
                 let room = ((rect.h - top) / TILE_LINE).max(0.0) as usize;
@@ -1512,7 +1559,9 @@ impl Shell {
             {
                 body.child(number(size.clone()))
             }
-            (Face::Folder, _) => body.child(self.folder_inside(tile, &folder)),
+            (Face::Folder, _) => {
+                body.child(self.folder_inside(tile, &folder, window.scale_factor()))
+            }
             _ => body,
         };
         if !frame {
@@ -1590,10 +1639,16 @@ impl Shell {
                 let (path, size) = (picture.path.clone(), picture.size);
                 let cache = self.cache_home.clone();
                 let decode = cx.background_spawn(async move {
-                    preview::load(&path, size, quality, &cache).map(|(quality, pixels)| {
+                    // A small one is as sharp as it gets.
+                    let loaded = match preview::zoomed(&path, size) {
+                        Some(pixels) => Ok((Quality::Sharp, pixels, true)),
+                        None => preview::load(&path, size, quality, &cache)
+                            .map(|(quality, pixels)| (quality, pixels, false)),
+                    };
+                    loaded.map(|(quality, pixels, as_is)| {
                         let bytes = pixels.len();
                         let image = RenderImage::new(vec![Frame::new(pixels)]);
-                        (quality, Arc::new(image), bytes)
+                        (quality, (Arc::new(image), as_is), bytes)
                     })
                 });
                 cx.spawn_in(window, async move |this, cx| {
@@ -1603,7 +1658,7 @@ impl Shell {
                             eprintln!("{error}");
                         }
                         let (free, next) = this.stage.finish(&picture, quality, decoded.ok());
-                        for image in free {
+                        for (image, _) in free {
                             cx.drop_image(image, Some(window));
                         }
                         for job in next {
@@ -1634,7 +1689,7 @@ impl Shell {
 
     /// Empties the stage and its memory, for `--bench-stage`.
     pub(crate) fn clear_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for image in self.stage.clear() {
+        for (image, _) in self.stage.clear() {
             cx.drop_image(image, Some(window));
         }
         self.drawn = None;
@@ -1696,11 +1751,7 @@ impl Shell {
         area = match self.stage.view() {
             View::Nothing if self.mosaic_on => area.child(self.mosaic_view(window, cx)),
             View::Nothing => area,
-            View::Picture(picture) => area.child(
-                img(picture.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Cover),
-            ),
+            View::Picture(picture) => area.child(picture_view(picture, window.scale_factor())),
             View::Text(lines) => area.child(
                 div()
                     .size_full()
@@ -2400,6 +2451,7 @@ impl Render for Shell {
             window.is_maximized() || window.is_fullscreen(),
         );
         let results = self.showing_results();
+        self.answered_drawn = (results && self.search.ready()).then(|| self.search.asked());
         let (crumbs, columns, list) = if results {
             (
                 self.search_crumbs().into_any_element(),

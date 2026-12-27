@@ -30,7 +30,7 @@ use gpui_platform::application;
 use crate::index::query::Searcher;
 use crate::ui::Shell;
 
-const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage [--cold] (with --sample)]\n       spine --bench-open PATH\n       spine --bench-select PATH\n       spine --index-build ROOT\n       spine --index-query ROOT \"words\"";
+const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage [--cold] (with --sample)]\n       spine --bench-open PATH\n       spine --bench-select PATH\n       spine --bench-search \"words\"\n       spine --index-build ROOT\n       spine --index-query ROOT \"words\"";
 
 /// Runs of the query that `--index-query` takes the median of.
 const QUERY_RUNS: usize = 20;
@@ -108,6 +108,8 @@ pub struct Args {
     pub cold: bool,
     pub bench_open: bool,
     pub bench_select: bool,
+    /// The words `--bench-search` types.
+    pub bench_search: Option<String>,
 }
 
 fn parse_args(
@@ -118,6 +120,7 @@ fn parse_args(
     let (mut path, mut rows, mut bench_scroll) = (None, None, false);
     let (mut sample, mut bench_stage, mut cold) = (false, false, false);
     let (mut bench_open, mut bench_select) = (None, None);
+    let mut bench_search = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--rows") => {
@@ -130,6 +133,10 @@ fn parse_args(
             Some("--cold") => cold = true,
             Some("--bench-open") => bench_open = Some(args.next().ok_or(USAGE)?),
             Some("--bench-select") => bench_select = Some(args.next().ok_or(USAGE)?),
+            Some("--bench-search") => {
+                let words = args.next().and_then(|words| words.into_string().ok());
+                bench_search = Some(words.ok_or(USAGE)?);
+            }
             Some(flag) if flag.starts_with("--") => return Err(USAGE.into()),
             _ if path.is_none() => path = Some(PathBuf::from(arg)),
             _ => return Err(USAGE.into()),
@@ -150,6 +157,18 @@ fn parse_args(
     {
         return Err(USAGE.into());
     }
+    // It searches the real index from the home folder.
+    if bench_search.is_some()
+        && (path.is_some()
+            || rows.is_some()
+            || sample
+            || bench_scroll
+            || bench_stage
+            || opens
+            || selects)
+    {
+        return Err(USAGE.into());
+    }
     path = path.or_else(|| bench_open.or(bench_select).map(PathBuf::from));
     Ok(Args {
         path: path
@@ -162,6 +181,7 @@ fn parse_args(
         cold,
         bench_open: opens,
         bench_select: selects,
+        bench_search,
     })
 }
 
@@ -205,7 +225,12 @@ fn main() {
             .expect("bundled fonts load");
         let bounds = Bounds::centered(None, size(px(1440.), px(880.)), cx);
         let mut options = frame::window_options(bounds);
-        if args.bench_scroll || args.bench_stage || args.bench_open || args.bench_select {
+        if args.bench_scroll
+            || args.bench_stage
+            || args.bench_open
+            || args.bench_select
+            || args.bench_search.is_some()
+        {
             // GPUI draws an unfocused window at 30 fps, which would be measured.
             options.inactive_frame_interval = None;
         }
@@ -264,8 +289,19 @@ mod tests {
                 cold: false,
                 bench_open: false,
                 bench_select: false,
+                bench_search: None,
             })
         };
+        let search = parse(&["--bench-search", "main rs"]).unwrap();
+        assert_eq!(search.bench_search.as_deref(), Some("main rs"));
+        for bad in [
+            &["--bench-search"][..],
+            &["--bench-search", "a", "/srv"],
+            &["--bench-search", "a", "--sample"],
+            &["--bench-search", "a", "--bench-open", "/srv"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
         let select = parse(&["--bench-select", "/srv"]).unwrap();
         assert!(select.bench_select && select.path.as_os_str() == "/srv");
         for bad in [

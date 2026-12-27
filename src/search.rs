@@ -2,6 +2,7 @@
 //! paths and the live walk of skipped folders. No GPUI types.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::ops::Range;
@@ -340,6 +341,77 @@ impl Engine {
 pub struct Hit {
     pub row: Row,
     pub path: PathBuf,
+    /// The end of the folder's path that tells it from the others of its name.
+    pub place: String,
+}
+
+/// For each of `paths`, the shortest end of its folder's path that no other of
+/// the same name has: the folder's own name if the name is alone.
+pub fn places(paths: &[&Path]) -> Vec<String> {
+    let parents: Vec<Vec<&OsStr>> = paths
+        .iter()
+        .map(|path| {
+            let parent = path.parent().unwrap_or(path);
+            parent.components().map(|part| part.as_os_str()).collect()
+        })
+        .collect();
+    let mut named: HashMap<Option<&OsStr>, Vec<usize>> = HashMap::new();
+    for (at, path) in paths.iter().enumerate() {
+        named.entry(path.file_name()).or_default().push(at);
+    }
+    let mut places = vec![String::new(); paths.len()];
+    for group in named.into_values() {
+        let mut untold = group.clone();
+        let deepest = group.iter().map(|&at| parents[at].len()).max();
+        for length in 1..=deepest.unwrap_or(0) {
+            let end = |at: usize| &parents[at][parents[at].len().saturating_sub(length)..];
+            let mut seen: HashMap<&[&OsStr], usize> = HashMap::new();
+            for &at in &group {
+                *seen.entry(end(at)).or_default() += 1;
+            }
+            untold.retain(|&at| {
+                // The same path twice is never told apart.
+                let told = seen[end(at)] == 1 || Some(length) == deepest;
+                if told {
+                    let shown: PathBuf = end(at).iter().collect();
+                    places[at] = shown.to_string_lossy().into_owned();
+                }
+                !told
+            });
+            if untold.is_empty() {
+                break;
+            }
+        }
+    }
+    places
+}
+
+/// `text`, or as much of its start and end as fits in `room` around an
+/// ellipsis.
+pub fn cut_middle(text: &str, room: f32, width: impl Fn(&str) -> f32) -> String {
+    if width(text) <= room {
+        return text.into();
+    }
+    let letters: Vec<char> = text.chars().collect();
+    let cut = |kept: usize| {
+        let (head, tail) = (kept.div_ceil(2), kept / 2);
+        let start = letters[..head].iter();
+        start
+            .chain(&['…'])
+            .chain(&letters[letters.len() - tail..])
+            .collect::<String>()
+    };
+    // The most that fits.
+    let (mut fits, mut over) = (0, letters.len());
+    while over - fits > 1 {
+        let middle = (fits + over) / 2;
+        if width(&cut(middle)) <= room {
+            fits = middle;
+        } else {
+            over = middle;
+        }
+    }
+    cut(fits)
 }
 
 /// The search that is open: what is typed and what is shown for it.
@@ -387,7 +459,11 @@ impl Search {
         let name = path.file_name().unwrap_or(path.as_os_str()).to_os_string();
         let row = Row::new(self.rows, name, is_dir);
         self.rows += 1;
-        Hit { row, path }
+        Hit {
+            row,
+            path,
+            place: String::new(),
+        }
     }
 
     /// Takes the answer to query number `asked`, unless it is an old one. A
@@ -421,9 +497,29 @@ impl Search {
             .and_then(|at| hits.iter().position(|hit| hit.path == at))
             .unwrap_or(0);
         self.hits = Arc::new(hits);
+        self.place_hits();
         (self.total, self.guess) = (found.total, found.guess);
         self.answered = Some(asked);
         true
+    }
+
+    /// Tells the results apart again, after they have changed.
+    fn place_hits(&mut self) {
+        let hits = Arc::make_mut(&mut self.hits);
+        let paths: Vec<&Path> = hits.iter().map(|hit| hit.path.as_path()).collect();
+        let places = places(&paths);
+        for (hit, place) in hits.iter_mut().zip(places) {
+            hit.place = place;
+        }
+    }
+
+    /// The folder for the stage while a path is typed: the selected one, or
+    /// else the one the path is in. Never what an older text selected.
+    pub fn path_stage(&self, home: &Path) -> Option<PathBuf> {
+        match self.selected().filter(|_| self.ready()) {
+            Some(hit) => Some(hit.path.clone()),
+            None => expand(&split(self.line.text()).0, home),
+        }
     }
 
     /// Adds what a live walk has found, up to the most that are shown.
@@ -439,6 +535,7 @@ impl Search {
             .map(|(path, is_dir)| self.hit(path, is_dir))
             .collect();
         Arc::make_mut(&mut self.hits).extend(new);
+        self.place_hits();
         true
     }
 
@@ -487,6 +584,7 @@ impl Search {
                 self.cursor -= 1;
             }
             self.cursor = self.cursor.min(self.hits.len().saturating_sub(1));
+            self.place_hits();
         }
         let name = path.file_name().unwrap_or(path.as_os_str());
         format!("{} is no longer there", name.to_string_lossy())
@@ -955,6 +1053,78 @@ mod tests {
             (merged.total, merged.guess.as_deref()),
             (1, Some("invoice"))
         );
+    }
+
+    #[test]
+    fn in_path_mode_the_stage_shows_the_selected_or_else_the_typed_folder() {
+        let home = Path::new("/home/x");
+        let mut search = Search::default();
+        let stage = |search: &Search| search.path_stage(home);
+        let ask = |search: &mut Search, text: &str| {
+            search.line.set(text);
+            search.ask()
+        };
+        let asked = ask(&mut search, "/tmp/demo/Pi");
+        // Not answered yet: the typed folder.
+        assert_eq!(stage(&search), Some("/tmp/demo".into()));
+        search.answer(asked, found(&["/tmp/demo/Pictures"]));
+        assert_eq!(stage(&search), Some("/tmp/demo/Pictures".into()));
+        // Tab: what was selected for the older text does not stay.
+        let asked = ask(&mut search, "/tmp/demo/Pictures/");
+        assert_eq!(stage(&search), Some("/tmp/demo/Pictures".into()));
+        search.answer(asked, found(&[]));
+        assert_eq!(stage(&search), Some("/tmp/demo/Pictures".into()));
+        ask(&mut search, "~/Mu");
+        assert_eq!(stage(&search), Some("/home/x".into()));
+        ask(&mut search, "~someone/");
+        assert_eq!(stage(&search), None);
+    }
+
+    #[test]
+    fn places_tell_results_of_one_name_apart() {
+        let told = |paths: &[&str]| places(&paths.iter().map(Path::new).collect::<Vec<_>>());
+        assert_eq!(
+            told(&[
+                "/h/spine/src/main.rs",
+                "/h/sill/src-tauri/src/main.rs",
+                "/h/old/sill/src-tauri/src/main.rs",
+                "/h/docs/notes.md",
+            ]),
+            [
+                "spine/src",
+                "h/sill/src-tauri/src",
+                "old/sill/src-tauri/src",
+                "docs"
+            ]
+        );
+        assert_eq!(
+            told(&["/h/a/projects/x/src/lib.rs", "/h/b/projects/x/src/lib.rs"]),
+            ["a/projects/x/src", "b/projects/x/src"]
+        );
+        // One parent is the end of the other; a file in the root.
+        assert_eq!(told(&["/a/f", "/x/a/f", "/f"]), ["/a", "x/a", "/"]);
+        // Answers carry them.
+        let mut search = Search::default();
+        let asked = search.ask();
+        search.answer(asked, found(&["/p/one/src/m", "/p/two/src/m"]));
+        let of = |search: &Search| -> Vec<String> {
+            search.hits().iter().map(|hit| hit.place.clone()).collect()
+        };
+        assert_eq!(of(&search), ["one/src", "two/src"]);
+        search.stream(asked, vec![("/q/one/src/m".into(), false)]);
+        assert_eq!(of(&search), ["p/one/src", "two/src", "q/one/src"]);
+        search.drop_result(Path::new("/q/one/src/m"));
+        assert_eq!(of(&search), ["one/src", "two/src"]);
+    }
+
+    #[test]
+    fn a_long_place_is_cut_in_the_middle() {
+        let width = |text: &str| text.chars().count() as f32;
+        assert_eq!(cut_middle("spine/src", 9.0, width), "spine/src");
+        assert_eq!(cut_middle("abcdefghij", 7.0, width), "abc…hij");
+        assert_eq!(cut_middle("abcdefghij", 6.0, width), "abc…ij");
+        assert_eq!(cut_middle("ünïcödé", 4.0, width), "ün…é");
+        assert_eq!(cut_middle("abc", 0.0, width), "…");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use gpui::{
 };
 
 use super::{
-    ACCENT, COLUMN, DATE_COLUMN, DIM, DragName, MINI, Mini, ON_ACCENT, RAISED, ROW_GAP, ROW_LEFT,
+    ACCENT, COLUMN, DIM, DragName, MINI, Mini, ON_ACCENT, PLACE_COLUMN, RAISED, ROW_GAP, ROW_LEFT,
     ROW_RIGHT, ROW_TEXT, SELECTED, SIZE_COLUMN, Shell, TEXT, cell, folder_name, line_width,
 };
 use crate::index::library::{self, Library};
@@ -29,6 +29,7 @@ use crate::{open, reader, title};
 const AGAIN: Duration = Duration::from_secs(1);
 /// Results whose size and date are read in one go.
 const STATS: usize = 100;
+const PLACE_TEXT: f32 = 13.0;
 
 /// What to do with a result.
 #[derive(Clone, Copy, PartialEq)]
@@ -85,6 +86,31 @@ impl Shell {
         self.moved = false;
         self.held = None;
         self.indexing = None;
+    }
+
+    /// How many entries the index holds, once it is loaded; for
+    /// `--bench-search`.
+    pub(crate) fn index_ready(&self) -> Option<usize> {
+        let library = self.library()?;
+        if library.indexing().is_some() {
+            return None;
+        }
+        let shown = library.shown();
+        (!shown.is_empty()).then(|| shown.iter().map(|index| index.len()).sum())
+    }
+
+    /// Types `letter` as the keyboard would. Returns the number of the query
+    /// that asked for, if any; for `--bench-search`.
+    pub(crate) fn bench_type(
+        &mut self,
+        letter: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let before = self.search.asked();
+        self.type_into(window, cx, |line| line.insert(letter));
+        let asked = self.search.asked();
+        (self.searching && asked != before).then_some(asked)
     }
 
     /// Changes the typed line, starting or ending the search with it.
@@ -562,7 +588,8 @@ impl Shell {
             .text_size(px(13.))
             .text_color(rgb(DIM))
             .children([guess, indexing, walking].into_iter().flatten().map(note))
-            .child(
+            // No names over an empty list.
+            .children((!self.search.hits().is_empty()).then(|| {
                 div()
                     .h(px(30.))
                     .pl(px(ROW_LEFT))
@@ -572,14 +599,8 @@ impl Shell {
                     .gap(px(ROW_GAP))
                     .child(div().flex_1().child("Name"))
                     .child(div().w(px(SIZE_COLUMN)).flex().justify_end().child("Size"))
-                    .child(
-                        div()
-                            .w(px(DATE_COLUMN))
-                            .flex()
-                            .justify_end()
-                            .child("Folder"),
-                    ),
-            )
+                    .child(div().w(px(PLACE_COLUMN)).child("Folder"))
+            }))
     }
 
     /// What is said when there is no result to list.
@@ -702,7 +723,7 @@ impl Shell {
             .zip(now)
             .map(|(then, now)| listing::format_date(then, now));
         let room =
-            COLUMN - ROW_LEFT - ROW_RIGHT - MINI.0 - 3.0 * ROW_GAP - SIZE_COLUMN - DATE_COLUMN;
+            COLUMN - ROW_LEFT - ROW_RIGHT - MINI.0 - 3.0 * ROW_GAP - SIZE_COLUMN - PLACE_COLUMN;
         let face = if row.is_dir {
             font("Spine Text").bold()
         } else {
@@ -743,7 +764,11 @@ impl Shell {
         }
         .replace(char::is_control, " ")
         .into();
-        let parent = folder_name(folder).replace(char::is_control, " ");
+        let place = hit.place.replace(char::is_control, " ");
+        let plain = font("Spine Text");
+        let place = search::cut_middle(&place, PLACE_COLUMN, |text| {
+            line_width(window, &plain, PLACE_TEXT, text)
+        });
         let (click, behind) = (hit.path.clone(), hit.path.clone());
         div()
             .id(("hit", row.id as usize))
@@ -790,34 +815,58 @@ impl Shell {
             .child(
                 div()
                     .id("folder")
-                    .w(px(DATE_COLUMN))
+                    .w(px(PLACE_COLUMN))
                     .flex_shrink_0()
-                    .text_size(px(13.))
-                    .truncate()
+                    .text_size(px(PLACE_TEXT))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
                     .when(!selected, |d| d.text_color(rgb(DIM)))
                     .tooltip(move |_, cx| cx.new(|_| DragName(full.clone())).into())
-                    .child(parent),
+                    .child(place),
             )
     }
 
     /// Where the mosaic is to show the selected result, a folder.
     pub(super) fn result_mosaic(&mut self) {
+        let path = self.path_typed();
         // Until the first answer, the stage stays as it is.
-        if !self.search.ready() && self.search.hits().is_empty() {
+        if !path && !self.search.ready() && self.search.hits().is_empty() {
             return;
         }
-        let folder = self
-            .search
-            .selected()
-            .filter(|hit| hit.row.is_dir)
-            .and_then(|hit| hit.path.parent().zip(hit.path.file_name()))
-            .map(|(open, name)| mosaic::Key {
-                open: open.to_path_buf(),
-                selected: Some(name.into()),
+        let selected = self.search.selected().filter(|hit| hit.row.is_dir);
+        // A typed folder is opened itself, a selected one looked at from the
+        // folder it is in.
+        let (folder, of_result) = if path {
+            let of_result = self.search.ready() && selected.is_some();
+            (self.search.path_stage(&home()), of_result)
+        } else {
+            (selected.map(|hit| hit.path.clone()), true)
+        };
+        let key = folder.map(|folder| {
+            let within = folder.parent().zip(folder.file_name());
+            let (open, selected) = match within.filter(|_| of_result) {
+                Some((open, name)) => (open.to_path_buf(), Some(name.into())),
+                None => (folder, None),
+            };
+            mosaic::Key {
+                open,
+                selected,
                 hidden: false,
                 revision: self.changes,
-            });
-        match folder {
+            }
+        });
+        // Never another folder's mosaic under a typed path.
+        if path
+            && let Some(key) = &key
+            && self
+                .mosaic
+                .as_ref()
+                .is_some_and(|(base, _)| *base != key.path())
+        {
+            self.mosaic = None;
+            self.scanned = None;
+        }
+        match key {
             Some(key) => {
                 self.mosaic_on = true;
                 self.scan_wanted = Some(key);
