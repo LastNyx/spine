@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Entity, Window};
 
-use crate::stage::Target;
+use crate::stage::{Quality, Target};
 use crate::ui::Shell;
 
 const BENCH_TIME: Duration = Duration::from_secs(5);
@@ -83,9 +83,15 @@ pub fn open_bench_frame(shell: Entity<Shell>, mut bench: OpenBench, window: &mut
     });
 }
 
-/// The line `--bench-stage` prints: median times from selection to picture, the
-/// first time each is seen and after, and the longest frame.
-fn stage_summary(mut first_ms: Vec<f64>, mut cached_ms: Vec<f64>, worst_ms: f64) -> String {
+/// The line `--bench-stage` prints: median times from selection to the first and
+/// the sharp version of a picture not in memory, and to the sharp next one, and
+/// the longest frame.
+fn stage_summary(
+    mut small_ms: Vec<f64>,
+    mut sharp_ms: Vec<f64>,
+    mut next_ms: Vec<f64>,
+    worst_ms: f64,
+) -> String {
     let median = |times: &mut Vec<f64>| {
         times.sort_by(f64::total_cmp);
         // Nearest rank, as in `summary`.
@@ -93,9 +99,10 @@ fn stage_summary(mut first_ms: Vec<f64>, mut cached_ms: Vec<f64>, worst_ms: f64)
         times.get(rank - 1).copied().unwrap_or(0.0)
     };
     format!(
-        "stage first_ms={:.2} cached_ms={:.2} worst_frame_ms={worst_ms:.2}",
-        median(&mut first_ms),
-        median(&mut cached_ms),
+        "stage small_ms={:.2} sharp_ms={:.2} next_ms={:.2} worst_frame_ms={worst_ms:.2}",
+        median(&mut small_ms),
+        median(&mut sharp_ms),
+        median(&mut next_ms),
     )
 }
 
@@ -154,18 +161,30 @@ pub fn bench_frame(shell: Entity<Shell>, mut bench: Bench, window: &mut Window) 
 #[derive(Default)]
 pub struct StageBench {
     warmup: u32,
-    /// Selections finished so far.
+    /// Pairs of pictures finished so far.
     step: usize,
-    /// When the selection being waited for was made.
-    selected: Option<Instant>,
+    waiting: Option<Wait>,
     last: Option<Instant>,
     worst_ms: f64,
-    first_ms: Vec<f64>,
-    cached_ms: Vec<f64>,
+    small_ms: Vec<f64>,
+    sharp_ms: Vec<f64>,
+    next_ms: Vec<f64>,
 }
 
-/// Selects each picture in turn, `STAGE_ROUNDS` times over, timing each until a
-/// frame has drawn it. Then prints the times and quits.
+/// What `--bench-stage` is waiting for, since when.
+#[derive(Clone, Copy)]
+enum Wait {
+    /// A picture with nothing in memory, and when its first version showed.
+    Cold(Instant, Option<f64>),
+    /// The pictures decoded ahead.
+    Ahead(Instant),
+    /// The next picture, sharp.
+    Next(Instant),
+}
+
+/// Selects each picture in turn, `STAGE_ROUNDS` times over, first with nothing
+/// in memory and then moving on to the next, timing each until a frame has drawn
+/// it. Then prints the times and quits.
 pub fn stage_bench_frame(shell: Entity<Shell>, mut bench: StageBench, window: &mut Window) {
     window.on_next_frame(move |window, cx| {
         // Every frame is drawn, so that their times mean something.
@@ -192,43 +211,79 @@ pub fn stage_bench_frame(shell: Entity<Shell>, mut bench: StageBench, window: &m
                 )
                 .collect()
         };
-        if pictures.is_empty() {
-            eprintln!("no pictures to bench");
+        if pictures.len() < 2 {
+            eprintln!("not enough pictures to bench");
             cx.quit();
             return;
         }
-        if let Some(selected) = bench.selected {
-            let (_, path) = &pictures[bench.step % pictures.len()];
-            if shell.read(cx).drawn.as_ref() == Some(path) {
-                let time = (now - selected).as_secs_f64() * 1000.0;
-                if bench.step < pictures.len() {
-                    bench.first_ms.push(time);
-                } else {
-                    bench.cached_ms.push(time);
-                }
-                bench.step += 1;
-                bench.selected = None;
-            } else if now - selected > STAGE_TIMEOUT {
-                eprintln!("{}: never reached the stage", path.display());
-                cx.quit();
-                return;
-            }
-        }
-        if bench.selected.is_none() {
-            if bench.step == pictures.len() * STAGE_ROUNDS {
+        let pairs = pictures.len() - 1;
+        let (from, to) = (bench.step % pairs, bench.step % pairs + 1);
+        let since = |start: Instant| (now - start).as_secs_f64() * 1000.0;
+        // Whether the last frame drew `ix`, and how sharp.
+        let drawn = |ix: usize| {
+            let drawn = shell.read(cx).drawn.as_ref();
+            drawn
+                .filter(|(path, _)| *path == pictures[ix].1)
+                .map(|(_, quality)| *quality)
+        };
+        let mut select = None;
+        match bench.waiting {
+            None if bench.step == pairs * STAGE_ROUNDS => {
                 println!(
                     "{}",
-                    stage_summary(bench.first_ms, bench.cached_ms, bench.worst_ms)
+                    stage_summary(
+                        bench.small_ms,
+                        bench.sharp_ms,
+                        bench.next_ms,
+                        bench.worst_ms
+                    )
                 );
                 cx.quit();
                 return;
             }
-            let (ix, _) = pictures[bench.step % pictures.len()];
+            None => {
+                shell.update(cx, |shell, cx| shell.clear_stage(window, cx));
+                select = Some(from);
+                bench.waiting = Some(Wait::Cold(now, None));
+            }
+            Some(Wait::Cold(start, mut small)) => {
+                let quality = drawn(from);
+                if quality.is_some() {
+                    small.get_or_insert(since(start));
+                }
+                bench.waiting = Some(Wait::Cold(start, small));
+                if let (Some(Quality::Sharp), Some(small)) = (quality, small) {
+                    bench.small_ms.push(small);
+                    bench.sharp_ms.push(since(start));
+                    bench.waiting = Some(Wait::Ahead(now));
+                }
+            }
+            Some(Wait::Ahead(_)) => {
+                if shell.read(cx).stage.is_idle() {
+                    select = Some(to);
+                    bench.waiting = Some(Wait::Next(now));
+                }
+            }
+            Some(Wait::Next(start)) => {
+                if drawn(to) == Some(Quality::Sharp) {
+                    bench.next_ms.push(since(start));
+                    bench.step += 1;
+                    bench.waiting = None;
+                }
+            }
+        }
+        if let Some(Wait::Cold(start, _) | Wait::Ahead(start) | Wait::Next(start)) = bench.waiting
+            && now - start > STAGE_TIMEOUT
+        {
+            eprintln!("{}: never reached the stage", pictures[from].1.display());
+            cx.quit();
+            return;
+        }
+        if let Some(ix) = select {
             shell.update(cx, |shell, cx| {
-                shell.tabs.select(ix);
+                shell.tabs.select(pictures[ix].0);
                 cx.notify();
             });
-            bench.selected = Some(now);
         }
         stage_bench_frame(shell, bench, window);
     });
@@ -254,8 +309,13 @@ mod tests {
     #[test]
     fn stage_bench_line() {
         assert_eq!(
-            stage_summary(vec![30.0, 10.0, 20.0, 40.0], vec![17.0, 16.0, 18.0], 33.456),
-            "stage first_ms=20.00 cached_ms=17.00 worst_frame_ms=33.46"
+            stage_summary(
+                vec![30.0, 10.0, 20.0, 40.0],
+                vec![17.0, 16.0, 18.0],
+                vec![1.5],
+                33.456
+            ),
+            "stage small_ms=20.00 sharp_ms=17.00 next_ms=1.50 worst_frame_ms=33.46"
         );
     }
 

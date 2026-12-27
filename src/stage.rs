@@ -1,19 +1,18 @@
-//! What the stage shows: which picture is wanted, the decoded ones kept, and
-//! decoding. No GPUI types.
+//! What the stage shows: which picture or text is wanted, what to load next and
+//! the decoded pictures kept. No GPUI types.
 
 use std::path::{Path, PathBuf};
-
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage, metadata::Orientation};
+use std::sync::Arc;
 
 use crate::listing::Row;
 
-/// Decoded pictures kept.
-const KEPT: usize = 8;
-/// Decodes running at once; a huge one must not hold up the next selection.
-const DECODING: usize = 2;
-const MAX_PIXELS: u64 = 200_000_000;
-/// Enough for `MAX_PIXELS` of RGBA.
-const MAX_ALLOC: u64 = 1 << 30;
+/// Bytes of decoded pictures kept.
+const LIMIT: usize = 256 << 20;
+/// Loads of one kind running at once; a huge one must not hold up the next
+/// selection.
+const LOADING: usize = 2;
+/// Rows looked through, each way, for the next picture.
+const SCANNED: usize = 64;
 
 /// One picture file, decoded for one stage size in device pixels.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,13 +22,21 @@ pub struct Picture {
     pub size: (u32, u32),
 }
 
+/// A file that is not a picture, by its name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct File {
+    pub path: PathBuf,
+    pub len: u64,
+    pub modified: Option<i64>,
+}
+
 /// What the selection asks the stage to show.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Target {
     #[default]
     Nothing,
-    /// The size of a file that is not a picture.
-    Number(u64),
+    /// Text, or else its size.
+    File(File),
     Picture(Picture),
 }
 
@@ -51,10 +58,31 @@ impl Target {
                 size,
             })
         } else {
-            Target::Number(row.size)
+            Target::File(File {
+                path,
+                len: row.size,
+                modified: row.modified,
+            })
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Quality {
+    Small,
+    Sharp,
+}
+
+/// Something to load off the UI thread.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Job {
+    /// The answer to `Small` may be sharp, if nothing quicker is to be had.
+    Picture(Picture, Quality),
+    Text(File),
+}
+
+/// The first lines of a text file.
+pub type Text = Arc<[String]>;
 
 /// What is on the stage.
 #[derive(Default)]
@@ -62,182 +90,373 @@ pub enum View<T> {
     #[default]
     Nothing,
     Number(u64),
+    Text(Text),
     Picture(T),
+}
+
+struct Kept<T> {
+    picture: Picture,
+    quality: Quality,
+    value: T,
+    bytes: usize,
+}
+
+/// Decoded pictures, one for each path, the most recently used last.
+struct Cache<T> {
+    kept: Vec<Kept<T>>,
+    limit: usize,
+}
+
+impl<T> Cache<T> {
+    /// The picture as wanted, or else another decode of the same file.
+    fn find(&self, wanted: &Picture) -> Option<(&Kept<T>, Quality)> {
+        let kept = self
+            .kept
+            .iter()
+            .find(|kept| kept.picture.path == wanted.path && kept.picture.len == wanted.len)?;
+        // One made for another size stands in until the right one is there.
+        let quality = if kept.picture == *wanted {
+            kept.quality
+        } else {
+            Quality::Small
+        };
+        Some((kept, quality))
+    }
+
+    fn is_sharp(&self, wanted: &Picture) -> bool {
+        matches!(self.find(wanted), Some((_, Quality::Sharp)))
+    }
+
+    fn touch(&mut self, path: &Path) {
+        if let Some(at) = self.kept.iter().position(|kept| kept.picture.path == path) {
+            let kept = self.kept.remove(at);
+            self.kept.push(kept);
+        }
+    }
+
+    /// Keeps `new` and returns what is to be freed: what it replaces, then the
+    /// oldest until the rest is within the limit. Pictures in `held` stay.
+    fn insert(&mut self, new: Kept<T>, held: &[Option<&Path>]) -> Vec<T> {
+        let mut free = Vec::new();
+        if let Some(at) = self
+            .kept
+            .iter()
+            .position(|kept| kept.picture.path == new.picture.path)
+        {
+            free.push(self.kept.remove(at).value);
+        }
+        self.kept.push(new);
+        let mut total: usize = self.kept.iter().map(|kept| kept.bytes).sum();
+        let mut at = 0;
+        while total > self.limit && at < self.kept.len() {
+            if held.contains(&Some(self.kept[at].picture.path.as_path())) {
+                at += 1;
+            } else {
+                let out = self.kept.remove(at);
+                total -= out.bytes;
+                free.push(out.value);
+            }
+        }
+        free
+    }
 }
 
 /// `T` is a decoded picture, as the window holds it.
 pub struct Stage<T> {
     target: Target,
     view: View<T>,
-    /// The target is a picture and `view` holds it.
-    ready: bool,
-    /// The target could not be decoded.
-    failed: bool,
-    /// The most recently shown last.
-    cache: Vec<(Picture, T)>,
-    decoding: Vec<Picture>,
+    /// The picture `view` holds.
+    shown: Option<PathBuf>,
+    /// How good the wanted picture on the stage is, if it is there.
+    quality: Option<Quality>,
+    /// The wanted file has been looked at.
+    read: bool,
+    /// An arrow key is held: no sharp decodes.
+    held: bool,
+    /// Pictures to have ready, the likeliest first.
+    ahead: Vec<Picture>,
+    cache: Cache<T>,
+    decoding: Vec<(Picture, Quality)>,
+    reading: Vec<File>,
+    /// Not to be tried again while they stay wanted.
+    failed: Vec<Picture>,
 }
 
-impl<T> Default for Stage<T> {
+impl<T: Clone> Default for Stage<T> {
     fn default() -> Self {
-        Stage {
-            target: Target::Nothing,
-            view: View::Nothing,
-            ready: false,
-            failed: false,
-            cache: Vec::new(),
-            decoding: Vec::new(),
-        }
+        Stage::with_limit(LIMIT)
     }
 }
 
 impl<T: Clone> Stage<T> {
+    fn with_limit(limit: usize) -> Self {
+        Stage {
+            target: Target::Nothing,
+            view: View::Nothing,
+            shown: None,
+            quality: None,
+            read: false,
+            held: false,
+            ahead: Vec::new(),
+            cache: Cache {
+                kept: Vec::new(),
+                limit,
+            },
+            decoding: Vec::new(),
+            reading: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
+
     pub fn view(&self) -> &View<T> {
         &self.view
     }
 
     /// The wanted picture, once it is the one on the stage.
-    pub fn showing(&self) -> Option<&Picture> {
+    pub fn showing(&self) -> Option<(&Picture, Quality)> {
         match &self.target {
-            Target::Picture(picture) if self.ready => Some(picture),
+            Target::Picture(picture) => self.quality.map(|quality| (picture, quality)),
             _ => None,
         }
     }
 
-    /// Takes the selection's target. Returns the picture to decode now, if any.
-    pub fn want(&mut self, target: Target) -> Option<Picture> {
-        if target == self.target {
-            return None;
+    /// Nothing is being loaded.
+    pub fn is_idle(&self) -> bool {
+        self.decoding.is_empty() && self.reading.is_empty()
+    }
+
+    /// Forgets every picture, and returns them to be freed.
+    pub fn clear(&mut self) -> Vec<T> {
+        self.target = Target::Nothing;
+        self.view = View::Nothing;
+        self.shown = None;
+        self.quality = None;
+        self.cache.kept.drain(..).map(|kept| kept.value).collect()
+    }
+
+    /// Takes the selection's target, the pictures likely to be next, and
+    /// whether an arrow key is held. Returns what to load now.
+    pub fn want(&mut self, target: Target, ahead: Vec<Picture>, held: bool) -> Vec<Job> {
+        self.held = held;
+        self.ahead = ahead;
+        if target != self.target {
+            self.target = target;
+            self.show_target();
         }
-        self.target = target;
-        self.ready = false;
-        self.failed = false;
+        self.jobs()
+    }
+
+    fn show_target(&mut self) {
+        self.quality = None;
+        self.read = false;
+        let wanted = match &self.target {
+            Target::Picture(picture) => Some(picture),
+            _ => None,
+        };
+        self.failed
+            .retain(|failed| Some(failed) != wanted && self.ahead.contains(failed));
+        // What is likely to be seen soon is the last to be thrown out.
+        for picture in self.ahead.iter().rev() {
+            self.cache.touch(&picture.path);
+        }
         match &self.target {
-            Target::Nothing => self.view = View::Nothing,
-            Target::Number(size) => self.view = View::Number(*size),
+            Target::Nothing => {
+                self.view = View::Nothing;
+                self.shown = None;
+            }
+            Target::File(file) => {
+                // Only an old text stays while the new one is read.
+                if !matches!(self.view, View::Text(_)) {
+                    self.view = View::Number(file.len);
+                    self.shown = None;
+                }
+            }
             Target::Picture(picture) => {
-                if let Some(at) = self.cache.iter().position(|(kept, _)| kept == picture) {
-                    let entry = self.cache.remove(at);
-                    self.view = View::Picture(entry.1.clone());
-                    self.ready = true;
-                    self.cache.push(entry);
+                self.cache.touch(&picture.path);
+                if let Some((kept, quality)) = self.cache.find(picture) {
+                    self.view = View::Picture(kept.value.clone());
+                    self.shown = Some(picture.path.clone());
+                    self.quality = Some(quality);
                 } else if !matches!(self.view, View::Picture(_)) {
                     // Only an old picture stays while the new one is decoded.
                     self.view = View::Nothing;
+                    self.shown = None;
                 }
             }
         }
-        self.next()
     }
 
-    /// Takes the result of a decode, `None` if it failed. Returns the picture
-    /// to free and the one to decode now.
+    /// Takes the answer to a picture job: the version decoded with its size in
+    /// bytes, or `None` if it failed. Returns the pictures to free and what to
+    /// load now.
     pub fn finish(
         &mut self,
         picture: &Picture,
-        decoded: Option<T>,
-    ) -> (Option<T>, Option<Picture>) {
-        self.decoding.retain(|running| running != picture);
-        let mut free = None;
+        asked: Quality,
+        decoded: Option<(Quality, T, usize)>,
+    ) -> (Vec<T>, Vec<Job>) {
+        if let Some(at) = self
+            .decoding
+            .iter()
+            .position(|(running, quality)| running == picture && *quality == asked)
+        {
+            self.decoding.remove(at);
+        }
+        let wanted = matches!(&self.target, Target::Picture(wanted) if wanted == picture);
+        let mut free = Vec::new();
         // A result the selection has moved on from is dropped.
-        if matches!(&self.target, Target::Picture(wanted) if wanted == picture) && !self.ready {
+        if wanted || self.ahead.contains(picture) {
             match decoded {
-                Some(decoded) => {
-                    self.view = View::Picture(decoded.clone());
-                    self.ready = true;
-                    let same = self
-                        .cache
-                        .iter()
-                        .position(|(kept, _)| kept.path == picture.path);
-                    let out = same.or((self.cache.len() == KEPT).then_some(0));
-                    free = out.map(|at| self.cache.remove(at).1);
-                    self.cache.push((picture.clone(), decoded));
+                // A small version that comes late is no use.
+                Some((quality, value, bytes))
+                    if quality == Quality::Sharp || !self.cache.is_sharp(picture) =>
+                {
+                    if wanted || self.shown.as_ref() == Some(&picture.path) {
+                        self.view = View::Picture(value.clone());
+                        self.shown = Some(picture.path.clone());
+                    }
+                    if wanted {
+                        self.quality = Some(quality);
+                    }
+                    let on_stage = match &self.target {
+                        Target::Picture(wanted) => Some(wanted.path.as_path()),
+                        _ => None,
+                    };
+                    let kept = Kept {
+                        picture: picture.clone(),
+                        quality,
+                        value,
+                        bytes,
+                    };
+                    free = self.cache.insert(kept, &[on_stage, self.shown.as_deref()]);
                 }
+                Some(_) => {}
                 None => {
-                    self.view = View::Number(picture.len);
-                    self.failed = true;
+                    self.failed.push(picture.clone());
+                    if wanted && self.quality.is_none() {
+                        self.view = View::Number(picture.len);
+                        self.shown = None;
+                    }
                 }
             }
         }
-        (free, self.next())
+        (free, self.jobs())
     }
 
-    fn next(&mut self) -> Option<Picture> {
-        let Target::Picture(wanted) = &self.target else {
-            return None;
-        };
-        if self.ready
-            || self.failed
-            || self.decoding.len() >= DECODING
-            || self.decoding.contains(wanted)
-        {
+    /// Takes the answer to a text job, `None` if the file is not text.
+    pub fn finish_text(&mut self, file: &File, text: Option<Text>) -> Vec<Job> {
+        self.reading.retain(|running| running != file);
+        if matches!(&self.target, Target::File(wanted) if wanted == file) {
+            self.read = true;
+            self.view = match text {
+                Some(text) => View::Text(text),
+                None => View::Number(file.len),
+            };
+            self.shown = None;
+        }
+        self.jobs()
+    }
+
+    fn jobs(&mut self) -> Vec<Job> {
+        let mut jobs = Vec::new();
+        match &self.target {
+            Target::Nothing => {}
+            Target::File(file) => {
+                if !self.read && self.reading.len() < LOADING && !self.reading.contains(file) {
+                    self.reading.push(file.clone());
+                    jobs.push(Job::Text(file.clone()));
+                }
+            }
+            Target::Picture(wanted) => {
+                let next = match self.quality {
+                    _ if self.failed.contains(wanted) => None,
+                    None => Some((wanted, Quality::Small)),
+                    _ if self.held => None,
+                    Some(Quality::Small) => Some((wanted, Quality::Sharp)),
+                    Some(Quality::Sharp) => self.prefetch(wanted).map(|p| (p, Quality::Sharp)),
+                };
+                if let Some((picture, quality)) = next {
+                    let running = |of: Quality| self.decoding.iter().filter(move |d| d.1 == of);
+                    if running(quality).count() < LOADING
+                        && !running(quality).any(|d| d.0 == *picture)
+                    {
+                        let picture = picture.clone();
+                        self.decoding.push((picture.clone(), quality));
+                        jobs.push(Job::Picture(picture, quality));
+                    }
+                }
+            }
+        }
+        jobs
+    }
+
+    /// The next picture to decode ahead of time. One at a time, so that a decode
+    /// is free for the selection, and only what fits beside what comes before
+    /// it: more would push those out again.
+    fn prefetch(&self, wanted: &Picture) -> Option<&Picture> {
+        if self.decoding.iter().any(|d| d.1 == Quality::Sharp) {
             return None;
         }
-        self.decoding.push(wanted.clone());
-        Some(wanted.clone())
+        let bytes = |picture: &Picture| {
+            (picture.size.0 as usize)
+                .saturating_mul(picture.size.1 as usize)
+                .saturating_mul(4)
+        };
+        let mut room = self.cache.limit.saturating_sub(bytes(wanted));
+        for picture in &self.ahead {
+            room = room.checked_sub(bytes(picture))?;
+            if !self.cache.is_sharp(picture) && !self.failed.contains(picture) {
+                return Some(picture);
+            }
+        }
+        None
     }
 }
 
-/// Reads a picture, cropped to the shape of a `width` by `height` stage and no
-/// bigger than it, in the BGRA order GPUI draws. Blocks: call it off the UI
-/// thread.
-pub fn decode(path: &Path, (width, height): (u32, u32)) -> Result<RgbaImage, String> {
-    let error = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    // Opening a pipe would wait for ever.
-    let metadata = std::fs::metadata(path).map_err(|e| error(&e))?;
-    if !metadata.is_file() {
-        return Err(error(&"not a file"));
-    }
-    let mut reader = ImageReader::open(path)
-        .and_then(ImageReader::with_guessed_format)
-        .map_err(|e| error(&e))?;
-    let mut limits = Limits::default();
-    limits.max_alloc = Some(MAX_ALLOC);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().map_err(|e| error(&e))?;
-    let (w, h) = decoder.dimensions();
-    if u64::from(w) * u64::from(h) > MAX_PIXELS {
-        return Err(error(&"over 200 megapixels"));
-    }
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut picture = DynamicImage::from_decoder(decoder).map_err(|e| error(&e))?;
-    picture.apply_orientation(orientation);
+/// Which way the selection last moved.
+#[derive(Default)]
+pub struct Travel {
+    at: usize,
+    pub backwards: bool,
+}
 
-    // The largest centred part with the stage's shape.
-    let (w, h) = (picture.width(), picture.height());
-    let (wide, high) = (u64::from(width.max(1)), u64::from(height.max(1)));
-    let crop_width = (u64::from(h) * wide / high).clamp(1, u64::from(w)) as u32;
-    let crop_height = (u64::from(w) * high / wide).clamp(1, u64::from(h)) as u32;
-    if (crop_width, crop_height) != (w, h) {
-        picture = picture.crop_imm(
-            (w - crop_width) / 2,
-            (h - crop_height) / 2,
-            crop_width,
-            crop_height,
-        );
+impl Travel {
+    pub fn to(&mut self, at: usize) {
+        if at != self.at {
+            self.backwards = at < self.at;
+            self.at = at;
+        }
     }
-    if crop_width > width || crop_height > height {
-        picture = picture.thumbnail_exact(width.max(1), height.max(1));
-    }
-    let mut pixels = picture.into_rgba8();
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    Ok(pixels)
+}
+
+/// The pictures on either side of row `at`, the one in the direction of travel
+/// first.
+pub fn neighbours(
+    rows: usize,
+    at: usize,
+    backwards: bool,
+    picture: impl Fn(usize) -> Option<Picture>,
+) -> Vec<Picture> {
+    let after = (at + 1..rows).take(SCANNED).find_map(&picture);
+    let before = (0..at.min(rows)).rev().take(SCANNED).find_map(&picture);
+    let sides = if backwards {
+        [before, after]
+    } else {
+        [after, before]
+    };
+    sides.into_iter().flatten().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dnd::Sample;
-    use std::fs;
-    use std::path::PathBuf;
+    use Quality::{Sharp, Small};
 
     fn picture(name: &str) -> Picture {
         Picture {
             path: PathBuf::from(name),
             len: 1,
-            size: (100, 100),
+            size: (5, 5),
         }
     }
 
@@ -245,10 +464,38 @@ mod tests {
         Target::Picture(picture(name))
     }
 
-    /// Selects `name` and finishes its decode, returning what is to be freed.
-    fn show(stage: &mut Stage<u32>, name: &str, value: u32) -> Option<u32> {
-        let decode = stage.want(target(name)).expect("not cached");
-        stage.finish(&decode, Some(value)).0
+    fn file(name: &str) -> File {
+        File {
+            path: PathBuf::from(name),
+            len: 7,
+            modified: None,
+        }
+    }
+
+    fn job(name: &str, quality: Quality) -> Job {
+        Job::Picture(picture(name), quality)
+    }
+
+    fn want(stage: &mut Stage<u32>, name: &str) -> Vec<Job> {
+        stage.want(target(name), Vec::new(), false)
+    }
+
+    /// A decode of `quality` that answers the job of the same quality, 100 bytes.
+    fn done(
+        stage: &mut Stage<u32>,
+        name: &str,
+        quality: Quality,
+        value: u32,
+    ) -> (Vec<u32>, Vec<Job>) {
+        stage.finish(&picture(name), quality, Some((quality, value, 100)))
+    }
+
+    /// Selects `name`, which has no quick small version, and finishes its decode.
+    fn show(stage: &mut Stage<u32>, name: &str, value: u32) -> Vec<u32> {
+        assert_eq!(want(stage, name), [job(name, Small)]);
+        stage
+            .finish(&picture(name), Small, Some((Sharp, value, 100)))
+            .0
     }
 
     fn shown(stage: &Stage<u32>) -> Option<u32> {
@@ -259,17 +506,93 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_evicts_the_oldest_and_reports_what_to_free() {
+    fn small_first_then_sharp() {
         let mut stage = Stage::default();
-        for i in 0..8 {
-            assert_eq!(show(&mut stage, &i.to_string(), i), None);
+        assert_eq!(want(&mut stage, "a"), [job("a", Small)]);
+        assert_eq!(want(&mut stage, "a"), []);
+        let (free, jobs) = done(&mut stage, "a", Small, 1);
+        assert_eq!((free, jobs), (vec![], vec![job("a", Sharp)]));
+        assert_eq!(shown(&stage), Some(1));
+        assert_eq!(stage.showing(), Some((&picture("a"), Small)));
+        // The small one is freed once the sharp one takes its place.
+        assert_eq!(done(&mut stage, "a", Sharp, 2), (vec![1], vec![]));
+        assert_eq!(stage.showing(), Some((&picture("a"), Sharp)));
+        assert_eq!(shown(&stage), Some(2));
+    }
+
+    #[test]
+    fn a_held_key_shows_only_small_versions() {
+        let mut stage = Stage::default();
+        let held = |stage: &mut Stage<u32>, name| stage.want(target(name), vec![], true);
+        assert_eq!(held(&mut stage, "a"), [job("a", Small)]);
+        assert_eq!(done(&mut stage, "a", Small, 1).1, []);
+        assert_eq!(held(&mut stage, "b"), [job("b", Small)]);
+        assert_eq!(done(&mut stage, "b", Small, 2).1, []);
+        // Released: the sharp one of the last.
+        assert_eq!(want(&mut stage, "b"), [job("b", Sharp)]);
+    }
+
+    #[test]
+    fn the_cache_stays_under_its_limit_and_reports_what_to_free() {
+        let mut stage = Stage::with_limit(300);
+        for (i, name) in ["0", "1", "2"].iter().enumerate() {
+            assert!(show(&mut stage, name, i as u32).is_empty());
         }
         // Looking at the first again makes the second the oldest.
-        assert_eq!(stage.want(target("0")), None);
+        assert_eq!(want(&mut stage, "0"), []);
         assert_eq!(shown(&stage), Some(0));
-        assert_eq!(show(&mut stage, "8", 8), Some(1));
-        assert_eq!(show(&mut stage, "9", 9), Some(2));
-        assert!(stage.want(target("1")).is_some());
+        assert_eq!(show(&mut stage, "3", 3), [1]);
+        // A bigger one takes the place of two.
+        want(&mut stage, "4");
+        let free = stage.finish(&picture("4"), Small, Some((Sharp, 4, 200))).0;
+        assert_eq!(free, [2, 0]);
+        let total: usize = stage.cache.kept.iter().map(|kept| kept.bytes).sum();
+        assert_eq!(total, 300);
+        assert_eq!(stage.clear(), [3, 4]);
+    }
+
+    #[test]
+    fn prefetch_follows_the_direction_of_travel() {
+        let row = |ix: usize| (ix % 2 == 0).then(|| picture(&ix.to_string()));
+        let forward = neighbours(9, 4, false, row);
+        assert_eq!(forward, [picture("6"), picture("2")]);
+        assert_eq!(neighbours(9, 4, true, row), [picture("2"), picture("6")]);
+        assert_eq!(neighbours(9, 0, false, row), [picture("2")]);
+
+        let mut travel = Travel::default();
+        travel.to(3);
+        assert!(!travel.backwards);
+        travel.to(2);
+        travel.to(2);
+        assert!(travel.backwards);
+
+        let mut stage = Stage::default();
+        let ahead = vec![picture("6"), picture("2")];
+        let want = |stage: &mut Stage<u32>| stage.want(target("4"), ahead.clone(), false);
+        assert_eq!(want(&mut stage), [job("4", Small)]);
+        // Only once the selection is sharp, and one at a time.
+        assert_eq!(done(&mut stage, "4", Small, 4).1, [job("4", Sharp)]);
+        assert_eq!(done(&mut stage, "4", Sharp, 44).1, [job("6", Sharp)]);
+        assert_eq!(want(&mut stage), []);
+        assert_eq!(done(&mut stage, "6", Sharp, 6).1, [job("2", Sharp)]);
+        assert_eq!(done(&mut stage, "2", Sharp, 2).1, []);
+        assert_eq!(shown(&stage), Some(44));
+        // Ready at once when it is selected.
+        assert_eq!(stage.want(target("6"), vec![], false), []);
+        assert_eq!(stage.showing(), Some((&picture("6"), Sharp)));
+    }
+
+    #[test]
+    fn prefetch_stops_where_it_would_push_out_what_it_made() {
+        // Each picture is 100 bytes: room for the selection and one more.
+        let mut stage = Stage::with_limit(250);
+        let ahead = vec![picture("b"), picture("c")];
+        stage.want(target("a"), ahead.clone(), false);
+        let answer = Some((Sharp, 1, 100));
+        let jobs = stage.finish(&picture("a"), Small, answer).1;
+        assert_eq!(jobs, [job("b", Sharp)]);
+        assert_eq!(done(&mut stage, "b", Sharp, 2), (vec![], vec![]));
+        assert_eq!(stage.want(target("a"), ahead, false), []);
     }
 
     #[test]
@@ -277,12 +600,15 @@ mod tests {
         let mut stage = Stage::default();
         show(&mut stage, "a", 1);
         let bigger = Picture {
-            size: (200, 200),
+            size: (20, 20),
             ..picture("a")
         };
-        let decode = stage.want(Target::Picture(bigger)).unwrap();
+        // No small version again: the old one stands in.
+        let jobs = stage.want(Target::Picture(bigger.clone()), vec![], false);
+        assert_eq!(jobs, [Job::Picture(bigger.clone(), Sharp)]);
         assert_eq!(shown(&stage), Some(1));
-        assert_eq!(stage.finish(&decode, Some(2)).0, Some(1));
+        let free = stage.finish(&bigger, Sharp, Some((Sharp, 2, 100))).0;
+        assert_eq!(free, [1]);
         assert_eq!(shown(&stage), Some(2));
     }
 
@@ -290,41 +616,66 @@ mod tests {
     fn a_stale_decode_is_ignored() {
         let mut stage = Stage::default();
         show(&mut stage, "a", 1);
-        let b = stage.want(target("b")).unwrap();
+        want(&mut stage, "b");
         // The old picture stays until the new one is ready.
         assert_eq!(shown(&stage), Some(1));
-        let c = stage.want(target("c")).unwrap();
-        assert_eq!(stage.finish(&b, Some(2)), (None, None));
+        want(&mut stage, "c");
+        assert_eq!(done(&mut stage, "b", Small, 2), (vec![], vec![]));
         assert_eq!(shown(&stage), Some(1));
         assert_eq!(stage.showing(), None);
-        assert_eq!(stage.finish(&c, Some(3)), (None, None));
+        done(&mut stage, "c", Small, 3);
         assert_eq!(shown(&stage), Some(3));
-        assert_eq!(stage.showing(), Some(&picture("c")));
+        assert_eq!(stage.showing(), Some((&picture("c"), Small)));
         // The dropped one was not kept.
-        assert!(stage.want(target("b")).is_some());
+        assert_eq!(want(&mut stage, "b"), [job("b", Small)]);
     }
 
     #[test]
     fn only_two_decodes_run_and_the_latest_wanted_follows() {
         let mut stage = Stage::<u32>::default();
-        let a = stage.want(target("a")).unwrap();
-        assert!(stage.want(target("b")).is_some());
-        assert_eq!(stage.want(target("c")), None);
-        assert_eq!(stage.want(target("d")), None);
-        assert_eq!(stage.finish(&a, Some(1)), (None, Some(picture("d"))));
+        assert_eq!(want(&mut stage, "a").len(), 1);
+        assert_eq!(want(&mut stage, "b").len(), 1);
+        assert_eq!(want(&mut stage, "c"), []);
+        assert_eq!(want(&mut stage, "d"), []);
+        assert_eq!(done(&mut stage, "a", Small, 1).1, [job("d", Small)]);
     }
 
     #[test]
     fn a_failed_decode_shows_the_size_and_is_not_repeated() {
         let mut stage = Stage::<u32>::default();
-        let a = stage.want(target("a")).unwrap();
-        assert_eq!(stage.finish(&a, None), (None, None));
+        want(&mut stage, "a");
+        assert_eq!(stage.finish(&picture("a"), Small, None), (vec![], vec![]));
         assert!(matches!(stage.view(), View::Number(1)));
-        assert_eq!(stage.want(target("a")), None);
+        assert_eq!(want(&mut stage, "a"), []);
         // Coming back to it tries again.
-        stage.want(Target::Number(5));
-        assert!(matches!(stage.view(), View::Number(5)));
-        assert!(stage.want(target("a")).is_some());
+        stage.want(Target::File(file("x")), vec![], false);
+        assert_eq!(want(&mut stage, "a"), [job("a", Small)]);
+        // A small version stays if the sharp one cannot be had.
+        done(&mut stage, "a", Small, 1);
+        assert_eq!(stage.finish(&picture("a"), Sharp, None), (vec![], vec![]));
+        assert_eq!(shown(&stage), Some(1));
+    }
+
+    #[test]
+    fn a_file_shows_its_text_or_else_its_size() {
+        let mut stage = Stage::<u32>::default();
+        let select =
+            |stage: &mut Stage<u32>, name| stage.want(Target::File(file(name)), vec![], false);
+        let text: Text = vec!["hi".to_string()].into();
+        assert_eq!(select(&mut stage, "a"), [Job::Text(file("a"))]);
+        assert!(matches!(stage.view(), View::Number(7)));
+        assert_eq!(stage.finish_text(&file("a"), Some(text.clone())), []);
+        assert!(matches!(stage.view(), View::Text(_)));
+        assert_eq!(select(&mut stage, "a"), []);
+        // The old text stays while the next file is read, and a late answer for
+        // another file changes nothing.
+        select(&mut stage, "b");
+        assert!(matches!(stage.view(), View::Text(_)));
+        select(&mut stage, "c");
+        stage.finish_text(&file("b"), None);
+        assert!(matches!(stage.view(), View::Text(_)));
+        stage.finish_text(&file("c"), None);
+        assert!(matches!(stage.view(), View::Number(7)));
     }
 
     #[test]
@@ -344,69 +695,14 @@ mod tests {
             assert_eq!(of(&row(name, false)), Target::Picture(expected));
         }
         for name in ["a.txt", "png", "a.gif"] {
-            assert_eq!(of(&row(name, false)), Target::Number(7), "{name}");
+            let expected = File {
+                path: Path::new("/d").join(name),
+                len: 7,
+                modified: None,
+            };
+            assert_eq!(of(&row(name, false)), Target::File(expected), "{name}");
         }
         assert_eq!(of(&row("a.png", true)), Target::Nothing);
         assert_eq!(Target::of(Path::new("/d"), None, (1, 1)), Target::Nothing);
-    }
-
-    /// A PNG that only declares its dimensions.
-    fn png_header(width: u32, height: u32) -> Vec<u8> {
-        fn crc(bytes: &[u8]) -> u32 {
-            !bytes.iter().fold(!0u32, |crc, &byte| {
-                (0..8).fold(crc ^ u32::from(byte), |c, _| {
-                    (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg())
-                })
-            })
-        }
-        let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = b"IHDR".to_vec();
-        header.extend(width.to_be_bytes());
-        header.extend(height.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]);
-        for chunk in [header.as_slice(), b"IDAT", b"IEND"] {
-            file.extend((chunk.len() as u32 - 4).to_be_bytes());
-            file.extend(chunk);
-            file.extend(crc(chunk).to_be_bytes());
-        }
-        file
-    }
-
-    #[test]
-    fn decodes_to_the_stage_size_in_bgra() {
-        let temp = Sample::create().unwrap();
-        let path = temp.dir().join("red.png");
-        image::RgbaImage::from_pixel(400, 100, image::Rgba([255, 0, 0, 255]))
-            .save(&path)
-            .unwrap();
-        let pixels = decode(&path, (50, 50)).unwrap();
-        assert_eq!(pixels.dimensions(), (50, 50));
-        assert_eq!(pixels.get_pixel(0, 0).0, [0, 0, 255, 255]);
-        // Never enlarged, only cropped to the stage's shape.
-        assert_eq!(decode(&path, (800, 800)).unwrap().dimensions(), (100, 100));
-        let sample = decode(&temp.dir().join("orange.webp"), (640, 360)).unwrap();
-        assert_eq!(sample.dimensions(), (640, 360));
-    }
-
-    #[test]
-    fn corrupt_and_huge_pictures_are_errors() {
-        let temp = Sample::create().unwrap();
-        let file = |name: &str, bytes: &[u8]| {
-            let path = temp.dir().join(name);
-            fs::write(&path, bytes).unwrap();
-            path
-        };
-        for (name, bytes) in [
-            ("empty.png", &b""[..]),
-            ("text.jpg", b"not a picture"),
-            ("cut.webp", b"RIFF\x10\0\0\0WEBPVP8 "),
-            ("header.png", &png_header(10, 10)),
-        ] {
-            assert!(decode(&file(name, bytes), (10, 10)).is_err(), "{name}");
-        }
-        let huge = file("huge.png", &png_header(20_000, 10_001));
-        let error = decode(&huge, (10, 10)).unwrap_err();
-        assert!(error.contains("200 megapixels"), "{error}");
-        assert!(decode(temp.dir(), (10, 10)).is_err());
     }
 }

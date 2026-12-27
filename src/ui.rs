@@ -22,10 +22,10 @@ use crate::bench::{
 use crate::listing::{Date, Key, Row, Stat};
 use crate::places::{self, Asking, Place};
 use crate::reader::{Reader, Update};
-use crate::stage::{Picture, Stage, Target, View};
+use crate::stage::{Job, Quality, Stage, Target, Text, Travel, View};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
-use crate::{Args, dnd, frame, listing, stage, title, watch};
+use crate::{Args, dnd, frame, listing, preview, stage, title, watch};
 
 const BACKGROUND: u32 = 0x0a0a0b;
 const RAISED: u32 = 0x161618;
@@ -50,6 +50,8 @@ const ROW_RIGHT: f32 = 18.0;
 const ROW_GAP: f32 = 10.0;
 const SIZE_COLUMN: f32 = 68.0;
 const DATE_COLUMN: f32 = 82.0;
+/// How long after the last keyboard step the sharp picture is decoded.
+const SETTLE: Duration = Duration::from_millis(80);
 
 /// The width of `text` on one line. It must hold no line break.
 fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
@@ -175,10 +177,18 @@ pub struct Shell {
     focus: FocusHandle,
     /// `--sample`'s folder: rows may be dragged out of it and nowhere else.
     sample: Option<PathBuf>,
-    stage: Stage<Arc<RenderImage>>,
+    pub(crate) stage: Stage<Arc<RenderImage>>,
+    travel: Travel,
+    /// Keyboard steps taken, and whether the last is still fresh.
+    steps: u64,
+    stepping: bool,
+    /// Where the shared thumbnail cache is.
+    cache_home: PathBuf,
+    /// The system's monospace family.
+    mono: SharedString,
     number_cache: Rc<RefCell<title::Cache>>,
     /// The picture the last frame put on the stage.
-    pub(crate) drawn: Option<PathBuf>,
+    pub(crate) drawn: Option<(PathBuf, Quality)>,
     /// Paths dropped on the window, with the visit and selection they arrived
     /// at; they are shown until either changes.
     dropped: Option<(u64, Option<OsString>, Vec<PathBuf>)>,
@@ -213,6 +223,11 @@ impl Shell {
             focus,
             sample: None,
             stage: Stage::default(),
+            travel: Travel::default(),
+            steps: 0,
+            stepping: false,
+            cache_home: preview::cache_home(),
+            mono: "DejaVu Sans Mono".into(),
             number_cache: Rc::default(),
             drawn: None,
             dropped: None,
@@ -232,7 +247,24 @@ impl Shell {
         }
         shell.start_reads(window, cx);
         shell.follow_places(cx);
+        shell.find_monospace(cx);
         shell
+    }
+
+    /// Asks for the system's monospace family, off the UI thread.
+    fn find_monospace(&self, cx: &mut Context<Self>) {
+        let find = cx.background_spawn(async { preview::monospace_family() });
+        cx.spawn(async move |this, cx| {
+            let Some(family) = find.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.mono = family.into();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Keeps the places column and its free space up to date.
@@ -506,32 +538,91 @@ impl Shell {
             device(f32::from(viewport.height) - frame::HEIGHT),
         );
         let target = Target::of(tab.path(), row, size);
-        if let Some(picture) = self.stage.want(target) {
-            self.decode(picture, window, cx);
+        let mut ahead = Vec::new();
+        if let (Target::Picture(_), Some(at), Ok(rows)) = (&target, tab.selected(), rows) {
+            self.travel.to(at);
+            ahead = stage::neighbours(rows.len(), at, self.travel.backwards, |ix| {
+                let row = rows.get(ix).filter(|row| row.stat == Stat::Done);
+                match Target::of(tab.path(), row, size) {
+                    Target::Picture(picture) => Some(picture),
+                    _ => None,
+                }
+            });
+        }
+        for job in self.stage.want(target, ahead, self.stepping) {
+            self.start(job, window, cx);
         }
     }
 
-    /// Decodes a picture off the UI thread.
-    fn decode(&mut self, picture: Picture, window: &mut Window, cx: &mut Context<Self>) {
-        let (path, size) = (picture.path.clone(), picture.size);
-        let decode = cx.background_spawn(async move {
-            stage::decode(&path, size)
-                .map(|pixels| Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let decoded = decode.await;
-            this.update_in(cx, |this, window, cx| {
-                if let Err(error) = &decoded {
-                    eprintln!("{error}");
+    /// Loads a picture or a text off the UI thread.
+    fn start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
+        match job {
+            Job::Picture(picture, quality) => {
+                let (path, size) = (picture.path.clone(), picture.size);
+                let cache = self.cache_home.clone();
+                let decode = cx.background_spawn(async move {
+                    preview::load(&path, size, quality, &cache).map(|(quality, pixels)| {
+                        let bytes = pixels.len();
+                        let image = RenderImage::new(vec![Frame::new(pixels)]);
+                        (quality, Arc::new(image), bytes)
+                    })
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let decoded = decode.await;
+                    this.update_in(cx, |this, window, cx| {
+                        if let Err(error) = &decoded {
+                            eprintln!("{error}");
+                        }
+                        let (free, next) = this.stage.finish(&picture, quality, decoded.ok());
+                        for image in free {
+                            cx.drop_image(image, Some(window));
+                        }
+                        for job in next {
+                            this.start(job, window, cx);
+                        }
+                        cx.notify();
+                    })
+                })
+                .detach();
+            }
+            Job::Text(file) => {
+                let path = file.path.clone();
+                let read =
+                    cx.background_spawn(async move { preview::read_text(&path).map(Text::from) });
+                cx.spawn_in(window, async move |this, cx| {
+                    let text = read.await;
+                    this.update_in(cx, |this, window, cx| {
+                        for job in this.stage.finish_text(&file, text) {
+                            this.start(job, window, cx);
+                        }
+                        cx.notify();
+                    })
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Empties the stage and its memory, for `--bench-stage`.
+    pub(crate) fn clear_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for image in self.stage.clear() {
+            cx.drop_image(image, Some(window));
+        }
+        self.drawn = None;
+    }
+
+    /// Puts the sharp decode off until the keyboard has been still a moment.
+    fn stepped(&mut self, cx: &mut Context<Self>) {
+        self.steps += 1;
+        self.stepping = true;
+        let step = self.steps;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            this.update(cx, |this, cx| {
+                if this.steps == step {
+                    this.stepping = false;
+                    cx.notify();
                 }
-                let (free, next) = this.stage.finish(&picture, decoded.ok());
-                if let Some(image) = free {
-                    cx.drop_image(image, Some(window));
-                }
-                if let Some(next) = next {
-                    this.decode(next, window, cx);
-                }
-                cx.notify();
             })
         })
         .detach();
@@ -553,6 +644,24 @@ impl Shell {
                 img(picture.clone())
                     .size_full()
                     .object_fit(ObjectFit::Cover),
+            ),
+            View::Text(lines) => area.child(
+                div()
+                    .size_full()
+                    .py(px(40.))
+                    .px(px(32.))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .font_family(self.mono.clone())
+                    .text_size(px(14.))
+                    .children(lines.iter().map(|line| {
+                        div()
+                            .h(px(22.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .child(line.clone())
+                    })),
             ),
             View::Number(bytes) => {
                 area.child(div().size_full().flex().items_center().px(px(32.)).child(
@@ -675,6 +784,7 @@ impl Shell {
 
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(ix) = self.tabs.step(delta) {
+            self.stepped(cx);
             self.shown = self.handle_of;
             self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
             cx.notify();
@@ -1096,7 +1206,10 @@ impl Render for Shell {
                 done: rows.done,
             })
         });
-        self.drawn = self.stage.showing().map(|picture| picture.path.clone());
+        self.drawn = self
+            .stage
+            .showing()
+            .map(|(picture, quality)| (picture.path.clone(), quality));
         let dropped = cx.listener(|this, paths: &ExternalPaths, _, cx| {
             // Listed only: nothing is copied, moved or opened.
             let tab = this.tabs.active();

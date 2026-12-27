@@ -3,6 +3,7 @@ mod dnd;
 mod frame;
 mod listing;
 mod places;
+mod preview;
 mod reader;
 mod stage;
 mod tabs;
