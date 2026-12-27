@@ -1,5 +1,6 @@
 mod bench;
 mod dnd;
+mod frame;
 mod listing;
 mod stage;
 mod tabs;
@@ -10,7 +11,7 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Bounds, prelude::*, px, size};
 use gpui_platform::application;
 
 use crate::ui::Shell;
@@ -91,10 +92,7 @@ fn main() {
             ])
             .expect("bundled fonts load");
         let bounds = Bounds::centered(None, size(px(1440.), px(880.)), cx);
-        let mut options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            ..Default::default()
-        };
+        let mut options = frame::window_options(bounds);
         if args.bench_scroll || args.bench_stage {
             // GPUI draws an unfocused window at 30 fps, which would be measured.
             options.inactive_frame_interval = None;

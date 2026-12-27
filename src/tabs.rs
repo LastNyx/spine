@@ -280,10 +280,95 @@ impl Tabs {
     }
 }
 
+/// Widest and narrowest a tab of the top row gets.
+const TAB_MAX: f32 = 200.0;
+const TAB_MIN: f32 = 110.0;
+
+/// How the tab row is laid out and how far it is scrolled.
+#[derive(Debug, Default)]
+pub struct Strip {
+    offset: f32,
+    /// The count, active tab and room of the last layout.
+    seen: Option<(usize, usize, f32)>,
+}
+
+impl Strip {
+    /// The width of every tab and the scroll offset, for `count` tabs in `room`
+    /// pixels. Scrolls to the active tab when it, the count or the room has
+    /// changed; otherwise the wheel's offset stands.
+    pub fn layout(&mut self, count: usize, active: usize, room: f32) -> (f32, f32) {
+        let width = (room / count as f32).clamp(TAB_MIN, TAB_MAX);
+        let seen = Some((count, active, room));
+        if self.seen != seen {
+            self.seen = seen;
+            let left = active as f32 * width;
+            self.offset = self.offset.max(left + width - room).min(left);
+        }
+        self.offset = self.offset.min(count as f32 * width - room).max(0.0);
+        (width, self.offset)
+    }
+
+    /// Scrolls by the wheel: a negative `delta` shows later tabs.
+    pub fn wheel(&mut self, delta: f32) {
+        self.offset -= delta;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Room beside the window buttons and the drag gap at 1440 and 700 px.
+    const WIDE: f32 = 1440.0 - 186.0;
+    const NARROW: f32 = 700.0 - 186.0;
+
+    fn shows(active: usize, (width, offset): (f32, f32), room: f32) -> bool {
+        let left = active as f32 * width - offset;
+        left >= -0.01 && left + width <= room + 0.01
+    }
+
+    #[test]
+    fn one_and_three_tabs_do_not_scroll() {
+        for room in [WIDE, NARROW] {
+            assert_eq!(Strip::default().layout(1, 0, room), (200.0, 0.0));
+        }
+        assert_eq!(Strip::default().layout(3, 2, WIDE), (200.0, 0.0));
+        assert_eq!(Strip::default().layout(3, 2, NARROW), (NARROW / 3.0, 0.0));
+    }
+
+    #[test]
+    fn thirty_tabs_scroll_to_the_active_one() {
+        for room in [WIDE, NARROW] {
+            for active in [0, 1, 15, 29] {
+                let laid = Strip::default().layout(30, active, room);
+                assert_eq!(laid.0, 110.0);
+                assert!(shows(active, laid, room), "{active} {laid:?}");
+            }
+            let (_, end) = Strip::default().layout(30, 29, room);
+            assert_eq!(end, 30.0 * 110.0 - room);
+        }
+    }
+
+    #[test]
+    fn the_wheel_scrolls_within_the_ends_until_the_active_tab_changes() {
+        let mut strip = Strip::default();
+        assert_eq!(strip.layout(30, 0, NARROW).1, 0.0);
+        strip.wheel(-300.0);
+        assert_eq!(strip.layout(30, 0, NARROW).1, 300.0);
+        strip.wheel(-1e6);
+        assert_eq!(strip.layout(30, 0, NARROW).1, 3300.0 - NARROW);
+        strip.wheel(1e6);
+        assert_eq!(strip.layout(30, 0, NARROW).1, 0.0);
+        strip.wheel(-1000.0);
+        let laid = strip.layout(30, 2, NARROW);
+        assert_eq!(laid.1, 220.0);
+        // A narrower window keeps the active tab in view too.
+        let laid = strip.layout(30, 20, WIDE);
+        assert!(shows(20, laid, WIDE));
+        let laid = strip.layout(30, 20, NARROW);
+        assert!(shows(20, laid, NARROW));
+    }
 
     fn row(name: &str, is_dir: bool) -> Row {
         Row {

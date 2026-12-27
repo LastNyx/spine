@@ -121,6 +121,33 @@ pub fn split_tail(name: &str) -> (&str, &str) {
     name.split_at(at)
 }
 
+/// `name`, or as much of its head as fits in `room` before an ellipsis and the
+/// last `TAIL` characters. Cut in the middle if not even those fit.
+pub fn cut_tail(name: &str, room: f32, width: impl Fn(&str) -> f32) -> String {
+    if width(name) <= room {
+        return name.to_string();
+    }
+    let (head, tail) = split_tail(name);
+    let end = format!("…{tail}");
+    if head.is_empty() || width(&end) > room {
+        return cut_middle(name, room, width);
+    }
+    // Where the head may end: before each of its characters.
+    let ends: Vec<usize> = head.char_indices().map(|(at, _)| at).collect();
+    let shown = |kept: usize| format!("{}{end}", &head[..ends[kept]]);
+    // `low` characters fit, `high` do not or are the whole head.
+    let (mut low, mut high) = (0, ends.len());
+    while high - low > 1 {
+        let kept = (low + high) / 2;
+        if width(&shown(kept)) <= room {
+            low = kept;
+        } else {
+            high = kept;
+        }
+    }
+    shown(low)
+}
+
 /// `name` with its middle replaced by an ellipsis until `width` of it is at
 /// most `room`. Keeps as many characters as fit, half from each end.
 pub fn cut_middle(name: &str, room: f32, width: impl Fn(&str) -> f32) -> String {
@@ -214,6 +241,46 @@ mod tests {
         assert_eq!(cut_middle("Documents", 6.0, width), "Doc…ts");
         assert_eq!(cut_middle("é写真🎞é写真", 4.0, width), "é写…真");
         assert_eq!(cut_middle("Documents", 0.0, width), "…");
+    }
+
+    /// A font of uneven widths: narrow `i`, wide `M`.
+    fn uneven(text: &str) -> f32 {
+        text.chars()
+            .map(|c| match c {
+                'i' => 3.0,
+                'M' => 12.0,
+                _ => 7.0,
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_name_that_fits_is_never_cut() {
+        for name in ["", "a.txt", "A very long file name - final version 3.txt"] {
+            assert_eq!(cut_tail(name, uneven(name), uneven), name);
+        }
+    }
+
+    #[test]
+    fn a_cut_name_uses_the_room_within_one_character() {
+        let name = "Mii invoice MiMi from the shop in town - final version 3.txt";
+        let mut room = uneven("…version 3.txt");
+        while room < uneven(name) {
+            let shown = cut_tail(name, room, uneven);
+            assert!(shown.ends_with("…version 3.txt"), "{shown}");
+            assert!(name.starts_with(shown.split('…').next().unwrap()));
+            let used = uneven(&shown);
+            assert!(used <= room && room - used < 12.0, "{room}: {shown}");
+            room += 1.0;
+        }
+    }
+
+    #[test]
+    fn too_little_room_for_the_tail_cuts_the_middle() {
+        let width = |text: &str| text.chars().count() as f32;
+        assert_eq!(cut_tail("Documents", 6.0, width), "Doc…ts");
+        let name = "é写真🎞".repeat(9);
+        assert_eq!(cut_tail(&name, 5.0, width).chars().count(), 5);
     }
 
     #[cfg(unix)]

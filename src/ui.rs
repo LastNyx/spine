@@ -6,17 +6,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    Context, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
-    NavigationDirection, ObjectFit, RenderImage, ScrollStrategy, SharedString, TextRun,
-    UniformListScrollHandle, Window, div, font, img, point, prelude::*, px, rgb, uniform_list,
+    Context, Decorations, ExternalPaths, FocusHandle, Font, FontWeight, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, NavigationDirection, ObjectFit, RenderImage, ScrollEvent,
+    ScrollStrategy, SharedString, TextRun, UniformListScrollHandle, Window, div, font, img, point,
+    prelude::*, px, rgb, uniform_list,
 };
 use image::Frame;
 
 use crate::bench::{Bench, StageBench, bench_frame, stage_bench_frame};
 use crate::listing::Row;
 use crate::stage::{Picture, Stage, Target, View};
-use crate::tabs::Tabs;
-use crate::{Args, dnd, listing, stage, title};
+use crate::tabs::{Strip, Tabs};
+use crate::{Args, dnd, frame, listing, stage, title};
 
 const BACKGROUND: u32 = 0x0a0a0b;
 const RAISED: u32 = 0x161618;
@@ -28,8 +29,27 @@ const ON_ACCENT: u32 = 0x160400;
 const DROPPED_SHOWN: usize = 100;
 /// Width of the left column.
 const COLUMN: f32 = 430.0;
-const TAB_PADDING: f32 = 3.0;
+const TAB_PADDING: f32 = 10.0;
 const TAB_TEXT: f32 = 13.0;
+const ROW_TEXT: f32 = 14.0;
+/// Space left and right of a row, between its parts, and for its size.
+const ROW_LEFT: f32 = 14.0;
+const ROW_RIGHT: f32 = 18.0;
+const ROW_GAP: f32 = 10.0;
+const SIZE_COLUMN: f32 = 68.0;
+
+/// The width of `text` on one line. It must hold no line break.
+fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
+    let run = TextRun {
+        len: text.len(),
+        font: face.clone(),
+        ..Default::default()
+    };
+    let line = window
+        .text_system()
+        .layout_line(text, px(size), &[run], None);
+    f32::from(line.width)
+}
 
 /// The file a row drags.
 struct RowDrag {
@@ -126,6 +146,9 @@ pub struct Shell {
     dropped: Option<(u64, Option<usize>, Vec<PathBuf>)>,
     /// Set until the first read starts the bench.
     bench_stage: bool,
+    strip: Strip,
+    /// A press on the top row that becomes a window move if the pointer moves.
+    moving: bool,
 }
 
 impl Shell {
@@ -148,6 +171,8 @@ impl Shell {
             drawn: None,
             dropped: None,
             bench_stage: args.bench_stage,
+            strip: Strip::default(),
+            moving: false,
         };
         if args.sample {
             shell.sample = Some(shell.tabs.active().path().to_path_buf());
@@ -203,7 +228,7 @@ impl Shell {
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
         let size = (
             device(f32::from(viewport.width) - COLUMN),
-            device(f32::from(viewport.height)),
+            device(f32::from(viewport.height) - frame::HEIGHT),
         );
         let target = Target::of(tab.path(), row, size);
         if let Some(picture) = self.stage.want(target) {
@@ -405,15 +430,23 @@ impl Shell {
         ix: usize,
         row: &Row,
         visit: u64,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let selected = self.tabs.active().selected() == Some(ix);
-        let (head, tail) = listing::split_tail(&row.name);
-        let size = if row.is_dir {
-            String::new()
+        // A folder has no size, so its name gets that column too.
+        let size = (!row.is_dir).then(|| listing::format_size(row.size));
+        let taken = size.as_ref().map_or(0.0, |_| ROW_GAP + SIZE_COLUMN);
+        let room = COLUMN - ROW_LEFT - ROW_RIGHT - taken;
+        let face = if row.is_dir {
+            font("Spine Text").bold()
         } else {
-            listing::format_size(row.size)
+            font("Spine Text")
         };
+        let name = row.name.replace(char::is_control, " ");
+        let shown = listing::cut_tail(&name, room, |text| {
+            line_width(window, &face, ROW_TEXT, text)
+        });
         let folder = self.tabs.active().path();
         // Compared as text only; `dnd::payload` checks the file itself.
         let drag = self
@@ -439,11 +472,11 @@ impl Shell {
             })
             .w_full()
             .h(px(32.))
-            .pl(px(14.))
-            .pr(px(18.))
+            .pl(px(ROW_LEFT))
+            .pr(px(ROW_RIGHT))
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(ROW_GAP))
             .when(selected, |d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
             .when(!selected, |d| d.hover(|d| d.bg(rgb(RAISED))))
             .on_mouse_down(
@@ -473,29 +506,21 @@ impl Shell {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .flex()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .when(row.is_dir, |d| d.font_weight(FontWeight::BOLD))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(head.to_string()),
-                    )
-                    .child(div().flex_shrink_0().child(tail.to_string())),
+                    .child(shown),
             )
-            .child(
+            .children(size.map(|size| {
                 div()
-                    .w(px(68.))
+                    .w(px(SIZE_COLUMN))
                     .flex_shrink_0()
                     .flex()
                     .justify_end()
                     .text_size(px(13.))
                     .when(!selected, |d| d.text_color(rgb(DIM)))
-                    .child(size),
-            )
+                    .child(size)
+            }))
     }
 
     fn list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -517,9 +542,9 @@ impl Shell {
                     "rows",
                     rows.len(),
                     cx.processor(
-                        move |this: &mut Self, range: std::ops::Range<usize>, _, cx| {
+                        move |this: &mut Self, range: std::ops::Range<usize>, window, cx| {
                             range
-                                .map(|ix| this.row(ix, &rows[ix], visit, cx))
+                                .map(|ix| this.row(ix, &rows[ix], visit, window, cx))
                                 .collect::<Vec<_>>()
                         },
                     ),
@@ -531,47 +556,57 @@ impl Shell {
         }
     }
 
-    /// One equal share of the column per tab, the names cut in the middle.
-    fn tab_strip(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let room = COLUMN / self.tabs.len() as f32 - 2.0 * TAB_PADDING;
+    /// The tabs, `room` pixels at most, scrolled by the wheel; a lone tab is
+    /// just its name. Names are cut in the middle.
+    fn tab_strip(
+        &mut self,
+        room: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let count = self.tabs.len();
+        let (width, offset) = self.strip.layout(count, self.tabs.active_index(), room);
         let mut strip = div()
-            .w_full()
-            .h(px(32.))
-            .flex()
+            .id("tabs")
+            .relative()
+            .w(px((count as f32 * width).min(room)))
+            .h_full()
             .flex_shrink_0()
             .overflow_hidden()
-            .text_size(px(TAB_TEXT));
+            .text_size(px(TAB_TEXT))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(40.));
+                let (x, y) = (f32::from(delta.x), f32::from(delta.y));
+                this.strip.wheel(if x.abs() > y.abs() { x } else { y });
+                cx.notify();
+            }));
         for (ix, tab) in self.tabs.tabs().iter().enumerate() {
             let active = ix == self.tabs.active_index();
-            let face = if active {
+            let marked = active && count > 1;
+            let face = if marked {
                 font("Spine Text").bold()
             } else {
                 font("Spine Text")
             };
             let name = folder_name(tab.path()).replace(char::is_control, " ");
-            let shown = listing::cut_middle(&name, room, |text| {
-                let run = TextRun {
-                    len: text.len(),
-                    font: face.clone(),
-                    ..Default::default()
-                };
-                let line = window
-                    .text_system()
-                    .layout_line(text, px(TAB_TEXT), &[run], None);
-                f32::from(line.width)
+            let shown = listing::cut_middle(&name, width - 2.0 * TAB_PADDING, |text| {
+                line_width(window, &face, TAB_TEXT, text)
             });
             strip = strip.child(
                 div()
                     .id(("tab", ix))
-                    .flex_1()
-                    .min_w_0()
+                    .absolute()
+                    .left(px(ix as f32 * width - offset))
+                    .top_0()
+                    .w(px(width))
+                    .h_full()
                     .px(px(TAB_PADDING))
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .when(count > 1, |d| d.justify_center())
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .when(active, |d| d.bg(rgb(RAISED)).font_weight(FontWeight::BOLD))
+                    .when(marked, |d| d.bg(rgb(RAISED)).font_weight(FontWeight::BOLD))
                     .when(!active, |d| {
                         d.text_color(rgb(DIM)).hover(|d| d.text_color(rgb(TEXT)))
                     })
@@ -589,6 +624,56 @@ impl Shell {
             );
         }
         strip
+    }
+
+    /// The row across the top of the window: the tabs, empty space and, unless
+    /// the server draws a frame, the window buttons. It moves the window.
+    fn top_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let own_frame = matches!(window.window_decorations(), Decorations::Client { .. });
+        let buttons = if own_frame { frame::BUTTONS } else { 0.0 };
+        let room = (f32::from(window.viewport_size().width) - buttons - frame::GRIP).max(0.0);
+        let release = |this: &mut Self| this.moving = false;
+        div()
+            .w_full()
+            .h(px(frame::HEIGHT))
+            .flex()
+            .flex_shrink_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                    this.moving = event.click_count == 1;
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, _| release(this)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, _| release(this)),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, _| {
+                if event.pressed_button == Some(MouseButton::Left)
+                    && std::mem::take(&mut this.moving)
+                {
+                    window.start_window_move();
+                }
+            }))
+            .child(self.tab_strip(room, window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .on_mouse_down(MouseButton::Left, |event, window, _| {
+                        if event.click_count == 2 {
+                            window.zoom_window();
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Right, |event, window, _| {
+                        window.show_window_menu(event.position);
+                    }),
+            )
+            .when(own_frame, |d| d.child(frame::buttons()))
     }
 
     /// Every parent folder, wrapping so that each stays clickable.
@@ -635,7 +720,11 @@ impl Render for Shell {
             this.dropped = Some((tab.visit(), tab.selected(), paths.paths().to_vec()));
             cx.notify();
         });
-        let strip = (self.tabs.len() > 1).then(|| self.tab_strip(window, cx));
+        let top_row = self.top_row(window, cx);
+        let resizable = frame::resizable(
+            window.window_decorations(),
+            window.is_maximized() || window.is_fullscreen(),
+        );
         let title = folder_name(self.tabs.active().path()).into();
         let back = cx.listener(|this, _: &MouseDownEvent, window, cx| {
             this.run(Command::Back, window, cx);
@@ -645,7 +734,9 @@ impl Render for Shell {
         });
         div()
             .size_full()
+            .relative()
             .flex()
+            .flex_col()
             .bg(rgb(BACKGROUND))
             .text_color(rgb(TEXT))
             .font_family("Spine Text")
@@ -656,25 +747,33 @@ impl Render for Shell {
             .on_drop(dropped)
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), back)
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), forward)
+            .child(top_row)
             .child(
                 div()
-                    .w(px(COLUMN))
-                    .h_full()
-                    .flex_shrink_0()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
-                    .flex_col()
-                    .children(strip)
                     .child(
                         div()
-                            .pt(px(20.))
-                            .pl(px(14.))
-                            .pr(px(18.))
-                            .child(self.breadcrumbs(cx))
-                            .child(title::title(title, self.title_cache.clone(), TEXT)),
+                            .w(px(COLUMN))
+                            .h_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .pt(px(20.))
+                                    .pl(px(ROW_LEFT))
+                                    .pr(px(ROW_RIGHT))
+                                    .child(self.breadcrumbs(cx))
+                                    .child(title::title(title, self.title_cache.clone(), TEXT)),
+                            )
+                            .child(div().flex_1().min_h_0().child(self.list(cx))),
                     )
-                    .child(div().flex_1().min_h_0().child(self.list(cx))),
+                    .child(self.stage_area()),
             )
-            .child(self.stage_area())
+            // Last, so that it lies over everything.
+            .when(resizable, |d| d.child(frame::resize_zone()))
     }
 }
 
