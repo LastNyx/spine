@@ -20,7 +20,7 @@ use super::*;
 pub(super) struct Temp(PathBuf);
 
 impl Temp {
-    fn under(base: &Path) -> Temp {
+    pub(super) fn under(base: &Path) -> Temp {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = base.join(format!("spine-ops-{}-{n}", std::process::id()));

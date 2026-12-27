@@ -23,7 +23,7 @@ use crate::places;
 const HEADER: &[u8] = b"[Trash Info]";
 const EXTENSION: &str = ".trashinfo";
 /// The longest name most filesystems take.
-const NAME_MAX: usize = 255;
+pub(super) const NAME_MAX: usize = 255;
 /// More than any path needs, percent signs and all.
 const INFO_MAX: u64 = 64 << 10;
 
@@ -132,7 +132,7 @@ fn prepare(path: &Path, uid: Option<u32>) -> io::Result<()> {
 
 /// `stem` and `.extension` with `mark` between them, cut to `room` bytes. A
 /// folder has no extension, and neither does `.name`.
-fn numbered(name: &OsStr, folder: bool, mark: &str, room: usize) -> OsString {
+pub(super) fn numbered(name: &OsStr, folder: bool, mark: &str, room: usize) -> OsString {
     let name = name.as_bytes();
     let dot = name.iter().rposition(|&b| b == b'.');
     let at = match dot {
@@ -148,7 +148,7 @@ fn numbered(name: &OsStr, folder: bool, mark: &str, room: usize) -> OsString {
     OsString::from_vec([&stem[..keep], mark.as_bytes(), extension].concat())
 }
 
-fn encode(path: &Path) -> String {
+pub(super) fn encode(path: &Path) -> String {
     let mut text = String::new();
     for &byte in path.as_os_str().as_bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
@@ -363,7 +363,12 @@ impl Trash {
         out
     }
 
-    fn trash_into(&self, path: &Path, control: &Control, out: &mut Outcome) -> Result<(), Error> {
+    pub(super) fn trash_into(
+        &self,
+        path: &Path,
+        control: &Control,
+        out: &mut Outcome,
+    ) -> Result<(), Error> {
         control.checkpoint()?;
         let meta = lstat(path)?;
         let name = path
@@ -403,14 +408,19 @@ impl Trash {
             if fs::symlink_metadata(&file).is_ok() || !write_info(&info, &text, out)? {
                 continue;
             }
+            let change = Change::Trashed {
+                from: path.into(),
+                id: Identity::at(path),
+                path: file.clone(),
+                info: info.clone(),
+            };
+            if let Err(error) = out.intend(&change) {
+                discard(&info, &mut out.problems);
+                return Err(error);
+            }
             let Err(error) = rename_to_free(path, &file) else {
                 control.add_item();
-                out.changes.push(Change::Trashed {
-                    from: path.into(),
-                    id: Identity::at(&file),
-                    path: file.clone(),
-                    info,
-                });
+                out.done(change)?;
                 sync_dir(parent(&file))?;
                 return sync_dir(folder);
             };
@@ -554,12 +564,16 @@ fn make_parents(item: &Item, out: &mut Outcome) -> Result<(), Error> {
         }
     }
     for path in missing.into_iter().rev() {
+        out.intend(&Change::CreatedDir {
+            path: path.into(),
+            id: Identity::default(),
+        })?;
         let made = gate(Op::Mkdir, path).and_then(|()| fs::create_dir(path));
         match made {
-            Ok(()) => out.changes.push(Change::CreatedDir {
+            Ok(()) => out.done(Change::CreatedDir {
                 path: path.into(),
                 id: Identity::at(path),
-            }),
+            })?,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(failed("create", path)(error)),
         }
@@ -586,14 +600,16 @@ fn put_back(item: &Item, control: &Control, out: &mut Outcome) -> Result<(), Err
             let mark = format!(" ({number})");
             folder.join(numbered(name, meta.is_dir(), &mark, NAME_MAX))
         };
+        let change = Change::Moved {
+            from: item.file.clone(),
+            id: item.id,
+            path: target.clone(),
+        };
+        out.intend(&change)?;
         match rename_to_free(&item.file, &target) {
             Ok(()) => {
                 control.add_item();
-                out.changes.push(Change::Moved {
-                    from: item.file.clone(),
-                    id: Identity::at(&target),
-                    path: target,
-                });
+                out.done(change)?;
                 sync_dir(folder)?;
                 sync_dir(parent(&item.file))?;
                 discard(&item.info, &mut out.problems);

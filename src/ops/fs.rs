@@ -16,6 +16,7 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
+use super::trash::Trash;
 use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
 
 /// Bytes between two looks at pause and cancel.
@@ -40,6 +41,10 @@ pub enum Op {
     Mkdir,
     Rmdir,
     Symlink,
+    /// Asking whether two paths are on one mount.
+    Mount,
+    /// Asking how much space is free.
+    Space,
 }
 
 /// Stands before each such call; does nothing outside tests.
@@ -97,7 +102,11 @@ pub(super) fn sync_dir(dir: &Path) -> Result<(), Error> {
 
 /// Refuses a target whose folder is `source` or lies below it, however the
 /// path gets there.
-fn refuse_into_itself(source: &Path, meta: &Metadata, target: &Path) -> Result<(), Error> {
+pub(super) fn refuse_into_itself(
+    source: &Path,
+    meta: &Metadata,
+    target: &Path,
+) -> Result<(), Error> {
     if !meta.is_dir() {
         return Ok(());
     }
@@ -165,22 +174,52 @@ fn put_in_place(temp: &Path, target: &Path, problems: &mut Vec<Problem>) -> Resu
     }
 }
 
+/// What stands at a target and goes to the Trash once the new one is whole.
+pub(super) struct Replace<'a> {
+    pub trash: &'a Trash,
+    /// What it was when the choice was made.
+    pub old: Identity,
+}
+
+impl Replace<'_> {
+    /// Moves it to the Trash, unless it is no longer what it was.
+    pub(super) fn make_way(&self, target: &Path, out: &mut Outcome) -> Result<(), Error> {
+        match fs::symlink_metadata(target) {
+            Ok(meta) if Identity::of(&meta) != self.old => Err(Error::Exists(target.into())),
+            Ok(_) => self.trash.trash_into(target, &Control::default(), out),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(failed("look at", target)(error)),
+        }
+    }
+}
+
 /// Puts a finished temporary file in place, tells of it, and syncs the folder.
 fn publish(
     temp: &Path,
     from: Option<&Path>,
     target: &Path,
+    replace: Option<&Replace>,
     out: &mut Outcome,
 ) -> Result<(), Error> {
-    if let Err(error) = put_in_place(temp, target, &mut out.problems) {
+    let from = from.map(Path::to_path_buf);
+    let path = target.to_path_buf();
+    let id = Identity::at(temp);
+    let placed = replace
+        .map_or(Ok(()), |replace| replace.make_way(target, out))
+        .and_then(|()| {
+            let from = from.clone();
+            out.intend(&Change::Created { from, path, id })
+        })
+        .and_then(|()| put_in_place(temp, target, &mut out.problems));
+    if let Err(error) = placed {
         discard(temp, &mut out.problems);
         return Err(error);
     }
-    out.changes.push(Change::Created {
-        from: from.map(Path::to_path_buf),
+    out.done(Change::Created {
+        from,
         path: target.into(),
         id: Identity::at(target),
-    });
+    })?;
     sync_dir(parent(target))
 }
 
@@ -189,6 +228,7 @@ fn publish(
 fn write_file(
     from: Option<&Path>,
     target: &Path,
+    replace: Option<&Replace>,
     out: &mut Outcome,
     fill: impl FnOnce(&File, &Path, &mut Vec<Problem>) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
@@ -215,7 +255,7 @@ fn write_file(
         Ok(keep)
     });
     match filled {
-        Ok(true) => publish(&temp, from, target, out).map(|()| true),
+        Ok(true) => publish(&temp, from, target, replace, out).map(|()| true),
         other => {
             discard(&temp, &mut out.problems);
             other
@@ -234,7 +274,7 @@ pub fn place_new(
         .checkpoint()
         .and_then(|()| refuse_taken(target))
         .and_then(|()| {
-            write_file(None, target, &mut out, |file, _, _| {
+            write_file(None, target, None, &mut out, |file, _, _| {
                 gate(Op::Write, target)
                     .and_then(|()| write(file))
                     .map_err(failed("write", target))?;
@@ -491,27 +531,41 @@ pub(super) fn remove_moved_source(
 }
 
 /// A source that was copied, and where.
-struct Copied {
-    source: PathBuf,
+pub(super) struct Copied {
+    pub source: PathBuf,
     meta: Metadata,
     target: PathBuf,
 }
 
-/// The copy of one file or one whole tree.
-struct Walk<'a> {
-    control: &'a Control,
-    out: &'a mut Outcome,
+/// The copying of one step.
+pub(super) struct Walk<'a> {
+    pub control: &'a Control,
+    pub out: &'a mut Outcome,
+    /// What makes way for the next file or link.
+    pub replace: Option<Replace<'a>>,
     /// Files with more than one name, by their first copy.
     links: HashMap<(u64, u64), (Identity, PathBuf)>,
     /// Folders made here, which must never be read as sources.
     made: HashSet<(u64, u64)>,
-    files: Vec<Copied>,
+    pub files: Vec<Copied>,
     /// Every folder after those inside it.
-    folders: Vec<Copied>,
+    pub folders: Vec<Copied>,
 }
 
-impl Walk<'_> {
-    fn entry(&mut self, source: &Path, target: &Path) -> Result<(), Error> {
+impl<'a> Walk<'a> {
+    pub(super) fn new(control: &'a Control, out: &'a mut Outcome) -> Walk<'a> {
+        Walk {
+            control,
+            out,
+            replace: None,
+            links: HashMap::new(),
+            made: HashSet::new(),
+            files: Vec::new(),
+            folders: Vec::new(),
+        }
+    }
+
+    pub(super) fn entry(&mut self, source: &Path, target: &Path) -> Result<(), Error> {
         self.control.checkpoint()?;
         let meta = lstat(source)?;
         let kind = meta.file_type();
@@ -557,6 +611,10 @@ impl Walk<'_> {
             })
             .map_err(failed("read", source))?;
         names.sort();
+        self.out.intend(&Change::CreatedDir {
+            path: target.into(),
+            id: Identity::default(),
+        })?;
         // Ours alone until it is full; its own mode comes last.
         gate(Op::Mkdir, target)
             .and_then(|()| fs::DirBuilder::new().mode(0o700).create(target))
@@ -565,10 +623,10 @@ impl Walk<'_> {
                 _ => failed("create", target)(error),
             })?;
         let change = self.out.changes.len();
-        self.out.changes.push(Change::CreatedDir {
+        self.out.done(Change::CreatedDir {
             path: target.into(),
             id: Identity::at(target),
-        });
+        })?;
         let made = lstat(target)?;
         self.made.insert((made.dev(), made.ino()));
         let filled = sync_dir(parent(target)).and_then(|()| {
@@ -593,7 +651,8 @@ impl Walk<'_> {
 
     fn file(&mut self, source: &Path, meta: &Metadata, target: &Path) -> Result<bool, Error> {
         let key = (meta.dev(), meta.ino());
-        if meta.nlink() > 1 && self.link_again(source, meta, target)? {
+        let first_name = meta.nlink() > 1 && self.replace.is_none();
+        if first_name && self.link_again(source, meta, target)? {
             return Ok(true);
         }
         // Not blocking, in case it has become a pipe since we looked.
@@ -609,7 +668,8 @@ impl Walk<'_> {
             return Ok(false);
         }
         let control = self.control;
-        let placed = write_file(Some(source), target, self.out, |to, temp, problems| {
+        let (replace, out) = (self.replace.as_ref(), &mut *self.out);
+        let placed = write_file(Some(source), target, replace, out, |to, temp, problems| {
             let whole = copy_data(&from, to, before.len(), source, control)?;
             if whole {
                 copy_meta(source, &before, temp, problems)?;
@@ -642,6 +702,11 @@ impl Walk<'_> {
         if *seen != Identity::of(meta) {
             return Ok(false);
         }
+        self.out.intend(&Change::Created {
+            from: Some(source.into()),
+            path: target.into(),
+            id: Identity::at(first),
+        })?;
         match gate(Op::Link, target).and_then(|()| fs::hard_link(first, target)) {
             Ok(()) => {}
             Err(error) => {
@@ -653,11 +718,11 @@ impl Walk<'_> {
             }
         }
         self.control.add_bytes(meta.len());
-        self.out.changes.push(Change::Created {
+        self.out.done(Change::Created {
             from: Some(source.into()),
             path: target.into(),
             id: Identity::at(target),
-        });
+        })?;
         sync_dir(parent(target))?;
         Ok(true)
     }
@@ -672,7 +737,7 @@ impl Walk<'_> {
             discard(&temp, &mut self.out.problems);
             return Err(error);
         }
-        publish(&temp, Some(source), target, self.out)?;
+        publish(&temp, Some(source), target, self.replace.as_ref(), self.out)?;
         self.control.add_bytes(meta.len());
         Ok(())
     }
@@ -721,14 +786,7 @@ fn copy_into<'a>(
     let folder = parent(target);
     let folder = fs::metadata(folder).map_err(failed("open", folder))?;
     survey(source, &meta, (folder.dev(), folder.ino()), control)?;
-    let mut walk = Walk {
-        control,
-        out,
-        links: HashMap::new(),
-        made: HashSet::new(),
-        files: Vec::new(),
-        folders: Vec::new(),
-    };
+    let mut walk = Walk::new(control, out);
     walk.entry(source, target)?;
     Ok(walk)
 }
@@ -763,16 +821,15 @@ pub fn move_entry(source: &Path, target: &Path, control: &Control) -> Outcome {
     out
 }
 
-fn move_into(
-    source: &Path,
-    target: &Path,
-    control: &Control,
-    out: &mut Outcome,
-) -> Result<(), Error> {
-    control.checkpoint()?;
-    let meta = lstat(source)?;
-    refuse_taken(target)?;
-    refuse_into_itself(source, &meta, target)?;
+/// Moves by renaming, replacing nothing. False where that cannot be done and
+/// the entry has to be copied.
+pub(super) fn rename_entry(source: &Path, target: &Path, out: &mut Outcome) -> Result<bool, Error> {
+    let change = Change::Moved {
+        from: source.into(),
+        path: target.into(),
+        id: Identity::at(source),
+    };
+    out.intend(&change)?;
     let renamed = gate(Op::Rename, target).and_then(|()| {
         Ok(rustix::fs::renameat_with(
             CWD,
@@ -783,21 +840,33 @@ fn move_into(
         )?)
     });
     let Err(error) = renamed else {
-        control.expect(1, 0);
-        control.add_item();
-        out.changes.push(Change::Moved {
-            from: source.into(),
-            path: target.into(),
-            id: Identity::at(target),
-        });
+        out.done(change)?;
         sync_dir(parent(target))?;
-        return sync_dir(parent(source));
+        sync_dir(parent(source))?;
+        return Ok(true);
     };
     match errno(&error) {
-        Some(Errno::EXIST) => return Err(Error::Exists(target.into())),
+        Some(Errno::EXIST) => Err(Error::Exists(target.into())),
         // Another filesystem, or one that cannot rename without replacing.
-        Some(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
-        _ => return Err(failed("move", source)(error)),
+        Some(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => Ok(false),
+        _ => Err(failed("move", source)(error)),
+    }
+}
+
+fn move_into(
+    source: &Path,
+    target: &Path,
+    control: &Control,
+    out: &mut Outcome,
+) -> Result<(), Error> {
+    control.checkpoint()?;
+    let meta = lstat(source)?;
+    refuse_taken(target)?;
+    refuse_into_itself(source, &meta, target)?;
+    if rename_entry(source, target, out)? {
+        control.expect(1, 0);
+        control.add_item();
+        return Ok(());
     }
     // Everything is copied before anything is removed.
     let Walk { files, folders, .. } = copy_into(source, target, control, out)?;
@@ -816,7 +885,7 @@ fn move_into(
     removed.and(synced)
 }
 
-fn remove_sources(
+pub(super) fn remove_sources(
     files: &[Copied],
     folders: &[Copied],
     control: &Control,
@@ -824,7 +893,12 @@ fn remove_sources(
 ) -> Result<(), Error> {
     for copied in files {
         control.checkpoint()?;
-        let id = Identity::of(&copied.meta);
+        let change = Change::RemovedSource {
+            path: copied.source.clone(),
+            copy: copied.target.clone(),
+            id: Identity::of(&copied.meta),
+        };
+        out.intend(&change)?;
         if let Err(error) = remove_moved_source(&copied.source, &copied.meta, &copied.target) {
             out.problems.push(Problem {
                 path: copied.source.clone(),
@@ -832,21 +906,19 @@ fn remove_sources(
             });
             return Err(error);
         }
-        out.changes.push(Change::RemovedSource {
-            path: copied.source.clone(),
-            copy: copied.target.clone(),
-            id,
-        });
+        out.done(change)?;
     }
     for copied in folders {
         control.checkpoint()?;
+        let change = Change::RemovedDir {
+            path: copied.source.clone(),
+            copy: copied.target.clone(),
+        };
+        out.intend(&change)?;
         // Only an empty folder goes: what was skipped or added keeps it.
         let removed = gate(Op::Rmdir, &copied.source).and_then(|()| fs::remove_dir(&copied.source));
         match removed {
-            Ok(()) => out.changes.push(Change::RemovedDir {
-                path: copied.source.clone(),
-                copy: copied.target.clone(),
-            }),
+            Ok(()) => out.done(change)?,
             Err(error) => out.problems.push(Problem {
                 path: copied.source.clone(),
                 kind: ProblemKind::SourceKept(error.to_string()),

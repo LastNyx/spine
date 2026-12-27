@@ -1,6 +1,11 @@
 //! Every call that changes a user's file lives in this folder.
 
 pub mod fs;
+pub mod journal;
+#[cfg(test)]
+mod merge_tests;
+pub mod plan;
+pub mod run;
 #[cfg(test)]
 mod tests;
 pub mod trash;
@@ -11,7 +16,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// What the thread doing a step shares with the one watching it.
@@ -116,7 +121,7 @@ impl Identity {
 }
 
 /// One change on disk, in the order made.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     CreatedDir {
         path: PathBuf,
@@ -186,6 +191,8 @@ pub enum ProblemKind {
     SourceKept(String),
     /// A temporary file of ours that could not be removed.
     Leftover,
+    /// It was to make way, but cannot go to the Trash, so it stays.
+    NoTrash(String),
 }
 
 /// Why a step ended early.
@@ -200,6 +207,11 @@ pub enum Error {
     TrashUnavailable {
         path: PathBuf,
         reason: String,
+    },
+    /// Seen before anything was changed.
+    NoSpace {
+        needed: u64,
+        free: u64,
     },
     Io {
         doing: &'static str,
@@ -224,6 +236,9 @@ impl std::fmt::Display for Error {
             Error::TrashUnavailable { path, reason } => {
                 write!(f, "{} cannot go to the Trash: {reason}", path.display())
             }
+            Error::NoSpace { needed, free } => {
+                write!(f, "{needed} bytes are needed and {free} are free")
+            }
             Error::Io { doing, path, error } => {
                 write!(f, "cannot {doing} {}: {error}", path.display())
             }
@@ -239,4 +254,32 @@ pub struct Outcome {
     pub changes: Vec<Change>,
     pub problems: Vec<Problem>,
     pub error: Option<Error>,
+    /// Where each change is recorded, if anywhere.
+    journal: Option<Arc<journal::Journal>>,
+}
+
+impl Outcome {
+    fn write_down(&self, done: bool, change: &Change) -> Result<(), Error> {
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        journal.append(done, change).map_err(|error| Error::Io {
+            doing: "record the step in",
+            path: journal.path().into(),
+            error,
+        })
+    }
+
+    /// To be called before each change, with what it is going to be. On an
+    /// error the change must not be made.
+    fn intend(&self, change: &Change) -> Result<(), Error> {
+        self.write_down(false, change)
+    }
+
+    /// Tells of a change that was made.
+    fn done(&mut self, change: Change) -> Result<(), Error> {
+        let written = self.write_down(true, &change);
+        self.changes.push(change);
+        written
+    }
 }
