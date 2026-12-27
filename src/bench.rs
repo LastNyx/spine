@@ -181,20 +181,39 @@ fn stage_summary(
 
 /// The line `--bench-search` prints: the times from a key press to the frame
 /// that shows its results, the longest frame and the entries searched.
-fn search_summary(mut answers_ms: Vec<f64>, worst_ms: f64, entries: usize) -> String {
+fn search_summary(
+    mut answers_ms: Vec<f64>,
+    worst_ms: f64,
+    entries: usize,
+    parts: [Vec<f64>; 3],
+) -> String {
+    // Nearest rank, as in `summary`.
+    let median = |times: &mut Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        let at = times.len().div_ceil(2).max(1) - 1;
+        times.get(at).copied().unwrap_or(0.0)
+    };
+    let [engine, queue, draw] = parts.map(|mut times| median(&mut times));
     answers_ms.sort_by(f64::total_cmp);
     let keys = answers_ms.len();
-    // Nearest rank, as in `summary`.
-    let median = answers_ms.get(keys.div_ceil(2).max(1) - 1);
+    let middle = median(&mut answers_ms);
     format!(
-        "search keys={keys} answer_median_ms={:.2} answer_max_ms={:.2} worst_frame_ms={worst_ms:.2} index={entries}",
-        median.copied().unwrap_or(0.0),
+        "search keys={keys} answer_median_ms={middle:.2} answer_max_ms={:.2} worst_frame_ms={worst_ms:.2} index={entries} engine_ms={engine:.2} queue_ms={queue:.2} draw_ms={draw:.2}",
         answers_ms.last().copied().unwrap_or(0.0),
     )
 }
 
+/// When the query whose answer is shown ran.
+#[derive(Clone, Copy)]
+pub struct Answered {
+    pub asked: u64,
+    pub started: Instant,
+    pub finished: Instant,
+}
+
 #[derive(Default)]
 pub struct SearchBench {
+    parts: [Vec<f64>; 3],
     /// Still to be typed.
     letters: VecDeque<char>,
     warmup: u32,
@@ -220,7 +239,17 @@ impl SearchBench {
 
     /// Takes that the frame at `now` has shown the results of query `shown`,
     /// which answers the keys before it too.
-    fn see(&mut self, shown: u64, now: Instant) {
+    fn see(&mut self, shown: u64, now: Instant, answered: Option<Answered>) {
+        let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
+        let pressed = self.waiting.iter().find(|&&(asked, _)| asked == shown);
+        if let Some(&(_, pressed)) = pressed
+            && let Some(answered) = answered.filter(|answered| answered.asked == shown)
+        {
+            let [engine, queue, draw] = &mut self.parts;
+            engine.push(ms(answered.started, answered.finished));
+            queue.push(ms(pressed, answered.started));
+            draw.push(ms(answered.finished, now));
+        }
         self.waiting.retain(|&(asked, pressed)| {
             if asked <= shown {
                 self.answers_ms.push((now - pressed).as_secs_f64() * 1000.0);
@@ -238,8 +267,9 @@ pub fn search_bench_frame(shell: Entity<Shell>, mut bench: SearchBench, window: 
         window.refresh();
         let now = Instant::now();
         let opened = *bench.opened.get_or_insert(now);
-        if let Some(shown) = shell.read(cx).answered_drawn {
-            bench.see(shown, now);
+        let shell_now = shell.read(cx);
+        if let Some(shown) = shell_now.answered_drawn {
+            bench.see(shown, now, shell_now.answered);
         }
         if let Some(last) = bench.last.replace(now)
             && bench.pressed.is_some()
@@ -271,7 +301,15 @@ pub fn search_bench_frame(shell: Entity<Shell>, mut bench: SearchBench, window: 
             bench.pressed = Some(pressed);
         } else if bench.letters.is_empty() && bench.waiting.is_empty() {
             let answers = std::mem::take(&mut bench.answers_ms);
-            println!("{}", search_summary(answers, bench.worst_ms, entries));
+            println!(
+                "{}",
+                search_summary(
+                    answers,
+                    bench.worst_ms,
+                    entries,
+                    std::mem::take(&mut bench.parts),
+                )
+            );
             cx.quit();
             return;
         } else if bench
@@ -540,10 +578,28 @@ mod tests {
 
     #[test]
     fn search_bench_line() {
+        let parts = [vec![3.0, 1.0, 2.0], vec![0.5], Vec::new()];
         assert_eq!(
-            search_summary(vec![30.0, 10.0, 20.0], 33.456, 6_468_927),
-            "search keys=3 answer_median_ms=20.00 answer_max_ms=30.00 worst_frame_ms=33.46 index=6468927"
+            search_summary(vec![30.0, 10.0, 20.0], 33.456, 6_468_927, parts),
+            "search keys=3 answer_median_ms=20.00 answer_max_ms=30.00 worst_frame_ms=33.46 index=6468927 engine_ms=2.00 queue_ms=0.50 draw_ms=0.00"
         );
+    }
+
+    #[test]
+    fn search_bench_splits_the_answer_time() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut bench = SearchBench::new("ab");
+        bench.waiting = vec![(1, at(0)), (2, at(60))];
+        let answered = Answered {
+            asked: 2,
+            started: at(63),
+            finished: at(70),
+        };
+        bench.see(2, at(90), Some(answered));
+        assert_eq!(bench.answers_ms, [90.0, 30.0]);
+        // Only the query whose answer is shown has parts.
+        assert_eq!(bench.parts, [vec![7.0], vec![3.0], vec![20.0]]);
     }
 
     #[test]

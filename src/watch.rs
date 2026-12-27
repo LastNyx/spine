@@ -34,8 +34,13 @@ pub struct Inbox(Mutex<Pending>);
 #[derive(Debug, Default)]
 struct Pending {
     names: HashSet<OsString>,
+    /// Those that came or went, not only had their contents or dates changed:
+    /// all the name index needs.
+    moved: HashSet<OsString>,
     events: usize,
     reread: bool,
+    /// What happened is not known, so neither is what came or went.
+    lost: bool,
     closed: bool,
     waker: Option<Waker>,
 }
@@ -49,8 +54,11 @@ impl Pending {
 }
 
 impl Inbox {
-    fn event(&self, name: &OsStr) {
+    fn event(&self, name: &OsStr, moved: bool) {
         let mut pending = lock(&self.0);
+        if moved {
+            pending.moved.insert(name.to_os_string());
+        }
         pending.events += 1;
         if pending.events > MOST_EVENTS {
             pending.reread = true;
@@ -65,6 +73,7 @@ impl Inbox {
     pub fn reread(&self) {
         let mut pending = lock(&self.0);
         pending.reread = true;
+        pending.lost = true;
         pending.names.clear();
         pending.wake();
     }
@@ -90,17 +99,28 @@ impl Inbox {
         .await
     }
 
-    /// The changed names and whether to read everything again. `None` once
-    /// closed.
-    fn take(&self) -> Option<(HashSet<OsString>, bool)> {
+    /// What has happened since the last call. `None` once closed.
+    fn take(&self) -> Option<Taken> {
         let mut pending = lock(&self.0);
         if pending.closed {
             return None;
         }
         pending.events = 0;
-        let names = std::mem::take(&mut pending.names);
-        Some((names, std::mem::take(&mut pending.reread)))
+        let moved = std::mem::take(&mut pending.moved);
+        Some(Taken {
+            names: std::mem::take(&mut pending.names),
+            reread: std::mem::take(&mut pending.reread),
+            moved: (!std::mem::take(&mut pending.lost)).then_some(moved),
+        })
     }
+}
+
+struct Taken {
+    /// The changed names, unless everything is to be read again.
+    names: HashSet<OsString>,
+    reread: bool,
+    /// The names that came or went, `None` if any may have.
+    moved: Option<HashSet<OsString>>,
 }
 
 /// What has to change in a tab's list.
@@ -246,6 +266,10 @@ fn deliver(folders: &Folders, event: notify::Result<Event>) {
         event.kind,
         EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
     );
+    let moved = !matches!(
+        event.kind,
+        EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
+    );
     for path in &event.paths {
         // The folder itself: reading it again tells what became of it.
         if left && let Some(tickets) = folders.get(path) {
@@ -254,7 +278,9 @@ fn deliver(folders: &Folders, event: notify::Result<Event>) {
         if let Some((parent, name)) = path.parent().zip(path.file_name())
             && let Some(tickets) = folders.get(parent)
         {
-            tickets.iter().for_each(|ticket| ticket.changes.event(name));
+            tickets
+                .iter()
+                .for_each(|ticket| ticket.changes.event(name, moved));
         }
     }
 }
@@ -283,15 +309,21 @@ impl Follow {
     /// What has changed since the last call. `None` once the tab has moved on.
     /// Call it only when the first read is over.
     pub fn collect(&self) -> Option<Change> {
-        let (names, reread) = self.ticket.changes.take()?;
+        let Taken {
+            names,
+            reread,
+            moved,
+        } = self.ticket.changes.take()?;
         // A folder held open elsewhere reports its removal late.
-        if reread || !self.path.is_dir() {
+        let gone = !self.path.is_dir();
+        if reread || gone {
             self.watches.renew(&self.path);
-            self.watches.tell(&self.path, None);
+            let moved = moved.filter(|_| !gone);
+            self.watches.tell(&self.path, moved.as_ref());
             let rows = self.read();
             return (!self.ticket.stopped()).then_some(Change::Reread(rows));
         }
-        self.watches.tell(&self.path, Some(&names));
+        self.watches.tell(&self.path, moved.as_ref());
         let (mut gone, mut put) = (HashSet::new(), Vec::new());
         for name in names {
             let path = self.path.join(&name);
@@ -457,14 +489,14 @@ mod tests {
     fn more_than_2000_events_read_the_folder_again() {
         let inbox = Inbox::default();
         for _ in 0..MOST_EVENTS {
-            inbox.event("a".as_ref());
+            inbox.event("a".as_ref(), true);
         }
-        let (names, reread) = inbox.take().unwrap();
+        let Taken { names, reread, .. } = inbox.take().unwrap();
         assert_eq!((names.len(), reread), (1, false));
         for _ in 0..=MOST_EVENTS {
-            inbox.event("a".as_ref());
+            inbox.event("a".as_ref(), true);
         }
-        let (names, reread) = inbox.take().unwrap();
+        let Taken { names, reread, .. } = inbox.take().unwrap();
         assert_eq!((names.len(), reread), (0, true));
     }
 
@@ -475,7 +507,7 @@ mod tests {
         lock(&folders).insert("/a".into(), vec![ticket.clone()]);
         let overflow = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
         deliver(&folders, Ok(overflow));
-        assert!(ticket.changes.take().unwrap().1);
+        assert!(ticket.changes.take().unwrap().reread);
     }
 
     #[test]
@@ -493,6 +525,46 @@ mod tests {
         follow.ticket.changes.reread();
         follow.collect();
         assert_eq!(*lock(&heard), [(temp.0.clone(), None)]);
+    }
+
+    #[test]
+    fn writes_to_a_file_are_not_told_to_the_listener() {
+        use notify::event::{CreateKind, DataChange, MetadataKind};
+        let temp = Temp::new("writes");
+        fs::write(temp.0.join("log"), "").unwrap();
+        let (_tabs, _, follow, watches) = watched(&temp.0, Watches::none());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let into = heard.clone();
+        watches.listen(move |path, names| lock(&into).push((path, names)));
+        let send = |kind| {
+            let event = Event::new(kind).add_path(temp.0.join("log"));
+            deliver(&watches.folders, Ok(event));
+        };
+
+        for at in 0..1000 {
+            send(EventKind::Modify(if at % 2 == 0 {
+                ModifyKind::Data(DataChange::Any)
+            } else {
+                ModifyKind::Metadata(MetadataKind::Any)
+            }));
+            if at % 10 == 0 {
+                follow.collect();
+            }
+        }
+        follow.collect();
+        assert_eq!(*lock(&heard), []);
+
+        // More at once than the tab takes one by one.
+        for _ in 0..=MOST_EVENTS {
+            send(EventKind::Modify(ModifyKind::Data(DataChange::Any)));
+        }
+        follow.collect();
+        assert_eq!(*lock(&heard), []);
+
+        send(EventKind::Create(CreateKind::File));
+        follow.collect();
+        let log = Some(HashSet::from([OsString::from("log")]));
+        assert_eq!(*lock(&heard), [(temp.0.clone(), log)]);
     }
 
     #[test]
@@ -534,7 +606,7 @@ mod tests {
     #[test]
     fn an_event_and_a_closed_tab_wake_the_waiting_window() {
         for act in [
-            |ticket: &Ticket| ticket.changes.event("a".as_ref()),
+            |ticket: &Ticket| ticket.changes.event("a".as_ref(), true),
             Ticket::stop,
         ] {
             let ticket = Ticket::default();

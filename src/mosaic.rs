@@ -17,8 +17,8 @@ use crate::stage::{self, Text};
 use crate::tabs::Tally;
 
 /// Tiles of the folder on the stage, and of a folder framed inside it.
-const TILES: usize = 16;
-const INNER_TILES: usize = 9;
+pub const TILES: usize = 16;
+pub const INNER_TILES: usize = 9;
 /// Area one tile inside a frame wants.
 const INNER_AREA: f32 = 11_000.0;
 /// A folder tile bigger than this is a frame around its contents.
@@ -478,6 +478,16 @@ pub fn look_into(open: &Path, names: Vec<OsString>, hidden: bool) -> Vec<Item> {
         })
     };
     names.into_iter().filter_map(look).collect()
+}
+
+/// Whether `path`, or what it links to, is in a network or FUSE mount, where no
+/// program is run for a tile or a row. What cannot be resolved counts as such.
+pub fn is_remote(path: &Path) -> bool {
+    leads_far(&System::current(false), path)
+}
+
+fn leads_far(system: &System, path: &Path) -> bool {
+    fs::canonicalize(path).map_or(true, |path| system.remote(&path))
 }
 
 /// The pictures directly in `folder`, by name, for its miniature. None for a
@@ -1628,6 +1638,25 @@ mod tests {
         let (size, children) = count(&system, &root, ROOMY);
         assert_eq!(size.bytes, 10);
         assert!(children.iter().any(|c| c.name == "nas" && c.size.is_none()));
+    }
+
+    #[test]
+    fn a_link_into_a_network_mount_is_remote() {
+        let temp = Sample::create().unwrap();
+        let root = fs::canonicalize(temp.dir()).unwrap().join("root");
+        file(root.join("nas/far.pdf"), 10);
+        file(root.join("near.pdf"), 10);
+        symlink(root.join("nas/far.pdf"), root.join("far-link.pdf")).unwrap();
+        symlink(root.join("near.pdf"), root.join("near-link.pdf")).unwrap();
+        symlink(root.join("gone.pdf"), root.join("broken.pdf")).unwrap();
+        let mut system = system();
+        system.mounts = vec![("/".into(), false), (root.join("nas"), true)];
+        let far = |name: &str| leads_far(&system, &root.join(name));
+        assert!(far("nas/far.pdf"));
+        assert!(far("far-link.pdf"));
+        assert!(far("broken.pdf"));
+        assert!(!far("near.pdf"));
+        assert!(!far("near-link.pdf"));
     }
 
     #[test]

@@ -1,14 +1,14 @@
 //! The indexes of home and the local drives while Spine runs: loaded from
 //! disk, refreshed in the background and told what the open tabs see.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +22,8 @@ const FIRST: Duration = Duration::from_secs(5);
 const EVERY: Duration = Duration::from_secs(600);
 /// How often a first walk hands out what it has.
 const PARTIAL: Duration = Duration::from_secs(2);
+/// From one batch of watch changes to the next, at least.
+const GAP: Duration = Duration::from_millis(500);
 
 /// Reads the mount table.
 type Table<'a> = &'a dyn Fn() -> io::Result<Vec<u8>>;
@@ -44,6 +46,89 @@ fn roots(table: &[u8], home: &Path) -> Vec<PathBuf> {
         .map(|drive| drive.path)
         .filter(|path| path != home && !remote.contains(path));
     std::iter::once(home.to_path_buf()).chain(drives).collect()
+}
+
+/// The roots that a live walk goes through, and the mount points it does not
+/// enter.
+pub fn live(
+    table: Table,
+    home: &Path,
+    drives: Option<&HashSet<PathBuf>>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    // Without the table a network mount could not be told from a folder.
+    let Ok(table) = table() else {
+        return (Vec::new(), Vec::new());
+    };
+    // Mount points are compared by name, so home goes by its real one.
+    let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let mut roots = roots(&table, &home);
+    if let Some(drives) = drives {
+        roots.retain(|root| *root == home || drives.contains(root));
+    }
+    (roots, mount_points(&table))
+}
+
+/// What has changed, by folder: a folder comes before those in it.
+type Batch = BTreeMap<PathBuf, Option<HashSet<OsString>>>;
+
+fn join(batch: &mut Batch, (folder, names): Seen) {
+    let all = batch.entry(folder).or_insert_with(|| Some(HashSet::new()));
+    match (all.as_mut(), names) {
+        (Some(all), Some(names)) => all.extend(names),
+        _ => *all = None,
+    }
+}
+
+/// Hands `apply` what comes from `seen`, joined into one batch every `gap` at
+/// most: the first change at once, what follows it together. Ends when the
+/// senders are gone.
+fn batches(seen: Receiver<Seen>, gap: Duration, mut apply: impl FnMut(Batch)) {
+    let mut next = Instant::now();
+    while let Ok(first) = seen.recv() {
+        let mut batch = Batch::new();
+        join(&mut batch, first);
+        while let Some(left) = next.checked_duration_since(Instant::now()) {
+            match seen.recv_timeout(left) {
+                Ok(more) => join(&mut batch, more),
+                Err(_) => break,
+            }
+        }
+        // What is here already, but no chasing of a sender that goes on.
+        let waiting: Vec<Seen> = seen.try_iter().take(10_000).collect();
+        for more in waiting {
+            join(&mut batch, more);
+        }
+        next = Instant::now() + gap;
+        apply(batch);
+    }
+}
+
+/// Loads the indexes of `file` and replaces each by a refresh that reads every
+/// folder again, as [`Library`] would at worst. Gives their entries and bytes.
+/// The file is only read.
+pub fn refresh_all(file: &Path, home: &Path, table: Table) -> io::Result<(usize, usize)> {
+    let home = fs::canonicalize(home)?;
+    let loaded = store::load(file, &home)
+        .ok_or_else(|| io::Error::other(format!("{}: no index to load", file.display())))?;
+    let table = table()?;
+    let (mounted, mounts) = (roots(&table, &home), mount_points(&table));
+    let mut indexes: Vec<Arc<Index>> = loaded.into_iter().map(Arc::new).collect();
+    for index in &mut indexes {
+        if !mounted.iter().any(|root| root == index.root()) {
+            continue;
+        }
+        let old = Arc::make_mut(index);
+        old.spoil_stamps();
+        // The folder table, as an index that has heard of a change has it.
+        let _ = old.children(None).next();
+        if let Some(new) = walk::refresh(old, &mounts)? {
+            let _ = new.children(None).next();
+            *index = Arc::new(new);
+        }
+    }
+    let entries = indexes.iter().map(|index| index.len()).sum();
+    let bytes = indexes.iter().map(|index| index.bytes()).sum();
+    Ok((entries, bytes))
 }
 
 fn mount_points(table: &[u8]) -> Vec<PathBuf> {
@@ -121,16 +206,10 @@ impl Library {
         Some(partial.map_or(0, |index| index.len()))
     }
 
-    /// The roots that a live walk goes through, and the mount points it does
-    /// not enter.
+    /// [`live`], through the drives that are shown.
     pub fn live(&self, table: Table) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let Ok(table) = table() else {
-            return (Vec::new(), Vec::new());
-        };
         let drives = lock(&self.drives).clone();
-        let mut roots = roots(&table, &self.home);
-        roots.retain(|root| *root == self.home || drives.contains(root));
-        (roots, mount_points(&table))
+        live(table, &self.home, Some(&drives))
     }
 
     /// Takes a file that has been found to be gone out of the index.
@@ -446,9 +525,11 @@ impl Service {
         let (send, seen) = mpsc::channel::<Seen>();
         let library = self.library.clone();
         thread::Builder::new().spawn(move || {
-            for (folder, names) in seen {
-                library.apply(&folder, names.as_ref(), &mount_table);
-            }
+            batches(seen, GAP, |batch| {
+                for (folder, names) in batch {
+                    library.apply(&folder, names.as_ref(), &mount_table);
+                }
+            });
         })?;
         Ok(move |folder, names| {
             let _ = send.send((folder, names));
@@ -592,6 +673,109 @@ mod tests {
         let again = temp.library("other");
         again.tick(&temp.table(false));
         assert_eq!(temp.shown(&again), ["other/z"]);
+    }
+
+    #[test]
+    fn a_thousand_new_files_make_a_few_batches() {
+        let gap = Duration::from_millis(200);
+        let (send, seen) = mpsc::channel::<Seen>();
+        let start = Instant::now();
+        let sender = thread::spawn(move || {
+            for at in 0..1000 {
+                let names = HashSet::from([OsString::from(format!("{at}"))]);
+                send.send(("/h".into(), Some(names))).unwrap();
+                thread::sleep(Duration::from_micros(500));
+            }
+        });
+        let (mut applied, mut names) = (0, HashSet::new());
+        batches(seen, gap, |batch| {
+            applied += 1;
+            names.extend(batch.into_values().flatten().flatten());
+        });
+        sender.join().unwrap();
+        // One at once, one a gap, and what is left at the end.
+        let most = start.elapsed().as_millis() / gap.as_millis() + 2;
+        assert!(applied as u128 <= most, "{applied} batches, {most} at most");
+        assert_eq!(names.len(), 1000);
+    }
+
+    #[test]
+    fn a_batch_joins_the_changes_of_a_folder() {
+        let (send, seen) = mpsc::channel::<Seen>();
+        let names = |name: &str| Some(HashSet::from([OsString::from(name)]));
+        for (folder, names) in [
+            ("/h/in", names("a")),
+            ("/h", names("b")),
+            ("/h/in", names("c")),
+            ("/h", None),
+            ("/h", names("d")),
+        ] {
+            send.send((folder.into(), names)).unwrap();
+        }
+        drop(send);
+        let mut applied = Vec::new();
+        batches(seen, Duration::from_millis(1), |batch| applied.push(batch));
+        let both = HashSet::from(["a".into(), "c".into()]);
+        let expected = Batch::from([("/h".into(), None), ("/h/in".into(), Some(both))]);
+        assert_eq!(applied, [expected]);
+    }
+
+    #[test]
+    fn the_live_walk_enters_no_network_or_fuse_mount() {
+        let temp = Temp::new("live");
+        for file in [
+            "home/here/match",
+            "home/nas/match",
+            "home/cloud/match",
+            "disk/match",
+        ] {
+            temp.file(file);
+        }
+        let mut table = temp.table(true)().unwrap();
+        for (folder, kind) in [("home/nas", "cifs"), ("home/cloud", "fuse.rclone")] {
+            table.extend_from_slice(b"41 30 0:50 / ");
+            table.extend_from_slice(temp.0.join(folder).as_os_str().as_bytes());
+            table.extend_from_slice(format!(" rw - {kind} server rw\n").as_bytes());
+        }
+        let table = move || Ok(table.clone());
+        // Home by another name, as a symlink to it would give.
+        std::os::unix::fs::symlink(temp.0.join("home"), temp.0.join("link")).unwrap();
+        let found = |(roots, mounts): (Vec<PathBuf>, Vec<PathBuf>)| {
+            let walk = crate::search::Live::new(roots, mounts, "match");
+            let mut paths: Vec<String> = walk
+                .flatten()
+                .map(|(path, _)| path.strip_prefix(&temp.0).unwrap().to_string_lossy().into())
+                .collect();
+            paths.sort();
+            paths
+        };
+        let expected = ["disk/match", "home/here/match"];
+        // Without an index, as with `--sample` or `--rows`.
+        assert_eq!(found(live(&table, &temp.0.join("link"), None)), expected);
+        let library = temp.library("home");
+        library.set_drives(disk(&temp));
+        assert_eq!(found(library.live(&table)), expected);
+        // Without the table nothing is walked.
+        let none = || Err(io::Error::other("no table"));
+        assert_eq!(found(live(&none, &temp.0.join("home"), None)), [""; 0]);
+    }
+
+    #[test]
+    fn a_refresh_of_everything_is_counted() {
+        let temp = Temp::new("stats");
+        temp.file("home/in/a");
+        temp.file("home/b");
+        temp.library("home").tick(&temp.table(false));
+        let file = temp.0.join("cache/index");
+        let before = fs::read(&file).unwrap();
+        temp.file("home/c");
+        let (entries, bytes) =
+            refresh_all(&file, &temp.0.join("home"), &temp.table(false)).unwrap();
+        assert_eq!(entries, 4);
+        assert!(bytes > 0);
+        // The file is only read.
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert!(refresh_all(&temp.0.join("none"), &temp.0, &temp.table(false)).is_err());
     }
 
     #[test]

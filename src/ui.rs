@@ -15,13 +15,13 @@ use gpui::{
     Context, Decorations, ExternalPaths, FocusHandle, Font, FontWeight, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, NavigationDirection, ObjectFit, RenderImage, ScrollEvent,
     ScrollStrategy, SharedString, TextRun, UniformListScrollHandle, Window, div, font, img, point,
-    prelude::*, px, rgb, uniform_list,
+    prelude::*, px, relative, rgb, uniform_list,
 };
 use image::Frame;
 
 use crate::bench::{
-    Bench, OpenBench, Painted, SearchBench, SelectBench, StageBench, bench_frame, open_bench_frame,
-    search_bench_frame, select_bench_frame, stage_bench_frame,
+    Answered, Bench, OpenBench, Painted, SearchBench, SelectBench, StageBench, bench_frame,
+    open_bench_frame, search_bench_frame, select_bench_frame, stage_bench_frame,
 };
 use crate::index::library::Service;
 use crate::listing::{Date, Key, Row, Stat};
@@ -29,11 +29,11 @@ use crate::mosaic::{self, Choosing, Content, Face, Folder, Made, Previews, Scan,
 use crate::places::{self, Asking, Place};
 use crate::preview_cache::{self, Store, Warm};
 use crate::reader::{Reader, Update};
-use crate::search::{self, Engine, Search};
-use crate::stage::{Job, Quality, Stage, Steps, Target, Text, Travel, View};
+use crate::search::{self, Engine, Queries, Search};
+use crate::stage::{Found, Job, Quality, Song, Stage, Steps, Target, Text, Travel, View, Wheel};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
-use crate::{Args, dnd, frame, listing, open, preview, stage, title, watch};
+use crate::{Args, archive, dnd, frame, listing, open, preview, stage, title, video, watch};
 use search_view::How;
 
 const BACKGROUND: u32 = 0x0a0a0b;
@@ -123,6 +123,42 @@ fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
     f32::from(line.width)
 }
 
+/// Kept free around a sheet on the stage.
+const SHEET_MARGIN: f32 = 32.0;
+
+/// How long a video is selected before its frames are made without the
+/// pointer.
+const DWELL: Duration = Duration::from_millis(500);
+/// How thick the line is that shows where the pointer is in a video.
+const SCRUB_LINE: f32 = 3.0;
+/// The artist and length of a sound.
+const SONG_TEXT: f32 = 19.0;
+
+/// The length of a video, or with the pointer `across` it the time there too.
+fn time_at(across: Option<f32>, length: f64) -> String {
+    match across {
+        Some(across) => format!(
+            "{} / {}",
+            video::clock(f64::from(across) * length),
+            video::clock(length)
+        ),
+        None => video::clock(length),
+    }
+}
+
+/// A note in the lower right corner of the stage.
+fn corner(text: String) -> gpui::Div {
+    div()
+        .absolute()
+        .right(px(10.))
+        .bottom(px(8.))
+        .px(px(6.))
+        .bg(rgb(BACKGROUND))
+        .text_size(px(13.))
+        .text_color(rgb(DIM))
+        .child(text)
+}
+
 /// The stage's width and height.
 fn stage_size(window: &Window) -> (f32, f32) {
     let viewport = window.viewport_size();
@@ -169,6 +205,8 @@ enum Mini {
     Picture,
     /// A document or text, told by its name alone.
     Paper,
+    Archive,
+    Sound,
     Other,
 }
 
@@ -182,7 +220,7 @@ impl Mini {
         let path = Path::new(row.file_name());
         if row.is_dir {
             Mini::Folder
-        } else if stage::is_picture(path) {
+        } else if stage::has_picture(path) && !stage::is_pdf(path) {
             Mini::Picture
         } else if path.extension().is_some_and(|extension| {
             DOCUMENTS
@@ -190,9 +228,20 @@ impl Mini {
                 .any(|known| extension.eq_ignore_ascii_case(known))
         }) {
             Mini::Paper
+        } else if archive::is_archive(path) {
+            Mini::Archive
+        } else if stage::is_sound(path) {
+            Mini::Sound
         } else {
             Mini::Other
         }
+    }
+
+    /// Whether a picture is asked for and shown in the row. A PDF is `Paper`,
+    /// which it stays until its first page is there.
+    fn has_miniature(row: &Row) -> bool {
+        matches!(Mini::of(row), Mini::Picture | Mini::Folder)
+            || (!row.is_dir && stage::is_pdf(Path::new(row.file_name())))
     }
 
     fn view(self, picture: Option<&Shown>, on_accent: bool) -> gpui::Div {
@@ -213,7 +262,7 @@ impl Mini {
                     .child(div().w(px(12.)).h(px(4.)).flex_shrink_0().bg(colour))
                     .child(div().w_full().flex_1().bg(colour))
             }
-            (Mini::Folder | Mini::Picture, Some((picture, _))) => frame.child(
+            (Mini::Folder | Mini::Picture | Mini::Paper, Some((picture, _))) => frame.child(
                 img(picture.clone())
                     .size_full()
                     .object_fit(ObjectFit::Cover),
@@ -232,6 +281,46 @@ impl Mini {
                     .bg(rgb(PAPER))
                     .children((0..3).map(|_| div().h(px(1.)).bg(rgb(PAPER_LINES)))),
             ),
+            // A box with a band around it.
+            (Mini::Archive, _) => {
+                let (colour, band) = if on_accent {
+                    (ON_ACCENT, ACCENT)
+                } else {
+                    (DIM, BACKGROUND)
+                };
+                frame.items_center().child(
+                    div()
+                        .w(px(18.))
+                        .h(px(16.))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .bg(rgb(colour))
+                        .child(div().w_full().h(px(3.)).bg(rgb(band))),
+                )
+            }
+            // A note: its head, stem and flag.
+            (Mini::Sound, _) => {
+                let colour = rgb(if on_accent { ON_ACCENT } else { DIM });
+                let part = |left, top, width, height| {
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(width))
+                        .h(px(height))
+                        .bg(colour)
+                };
+                frame.child(
+                    div()
+                        .relative()
+                        .w(px(14.))
+                        .h_full()
+                        .child(part(2., 12., 7., 6.).rounded_full())
+                        .child(part(7., 2., 2., 13.))
+                        .child(part(9., 2., 4., 4.)),
+                )
+            }
             (Mini::Other, _) => {
                 frame
                     .border_2()
@@ -359,6 +448,8 @@ pub struct Shell {
     sample: Option<PathBuf>,
     pub(crate) stage: Stage<Shown>,
     travel: Travel,
+    /// The wheel over a PDF on the stage.
+    wheel: Wheel,
     /// Keyboard steps taken, and whether they come in a run still going on.
     steps: u64,
     stepping: bool,
@@ -403,6 +494,11 @@ pub struct Shell {
     tiles: Vec<Tile>,
     previews: Previews<Shown>,
     tile_numbers: Vec<Rc<RefCell<title::Cache>>>,
+    /// The mosaic of the archive on the stage: names that are no paths.
+    archive_tiles: Vec<Tile>,
+    archive_numbers: Vec<Rc<RefCell<title::Cache>>>,
+    /// The title of a sound without a cover.
+    song_cache: Rc<RefCell<title::Cache>>,
     /// The mosaic of selected files on show and the one being chosen.
     choosing: Choosing,
     /// The folders among them are still to be looked into.
@@ -417,6 +513,9 @@ pub struct Shell {
     row_previews: Previews<Shown>,
     /// The number of the query whose results the last frame showed.
     pub(crate) answered_drawn: Option<u64>,
+    /// When the query last answered ran, for `--bench-search`.
+    pub(crate) answered: Option<Answered>,
+    queries: Queries,
     /// The title is being typed in.
     searching: bool,
     search: Search,
@@ -461,6 +560,7 @@ impl Shell {
             sample: None,
             stage: Stage::default(),
             travel: Travel::default(),
+            wheel: Wheel::default(),
             steps: 0,
             stepping: false,
             pace: Steps::default(),
@@ -487,6 +587,9 @@ impl Shell {
             tiles: Vec::new(),
             previews: Previews::default(),
             tile_numbers: Vec::new(),
+            archive_tiles: Vec::new(),
+            archive_numbers: Vec::new(),
+            song_cache: Rc::default(),
             choosing: Choosing::default(),
             to_look: false,
             looking: false,
@@ -494,6 +597,8 @@ impl Shell {
             bench_select: args.bench_select,
             row_previews: Previews::default(),
             answered_drawn: None,
+            answered: None,
+            queries: Queries::default(),
             searching: false,
             search: Search::default(),
             engine: Arc::default(),
@@ -572,7 +677,7 @@ impl Shell {
             let first = rows
                 .shown
                 .iter()
-                .filter(|row| Mini::of(row) == Mini::Picture)
+                .filter(|row| stage::is_picture(Path::new(row.file_name())))
                 .take(preview_cache::FIRST)
                 .map(|row| row.file_name().to_os_string())
                 .collect();
@@ -710,10 +815,13 @@ impl Shell {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            if this.tabs.active().path() != here {
-                                let path = here.clone();
-                                this.change(window, cx, |tabs| tabs.navigate(path));
-                            }
+                            // The current place too: it ends a search.
+                            let path = here.clone();
+                            this.change(window, cx, |tabs| {
+                                if tabs.active().path() != path {
+                                    tabs.navigate(path);
+                                }
+                            });
                         }),
                     )
                     .on_mouse_down(
@@ -886,6 +994,9 @@ impl Shell {
 
     /// Points the stage at the selection, at the size it has now.
     fn sync_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (image, _) in self.stage.spent() {
+            cx.drop_image(image, Some(window));
+        }
         if self.showing_results() {
             self.sync_result_stage(window, cx);
             return;
@@ -917,14 +1028,18 @@ impl Shell {
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
         let (width, height) = stage_size(window);
         let size = (device(width), device(height));
-        let target = Target::of(tab.path(), row, size);
+        let margin = device(SHEET_MARGIN);
+        let target = stage::inset(Target::of(tab.path(), row, size), margin);
         let mut ahead = Vec::new();
-        if let (Target::Picture(_), Some(at), Ok(rows)) = (&target, tab.selected(), rows) {
+        if let (Target::Picture(wanted), Some(at), Ok(rows)) = (&target, tab.selected(), rows)
+            && stage::is_picture(&wanted.path)
+        {
             self.travel.to(at);
             ahead = stage::neighbours(rows.len(), at, self.travel.backwards, |ix| {
                 let row = rows.get(ix).filter(|row| row.stat == Stat::Done);
                 match Target::of(tab.path(), row, size) {
-                    Target::Picture(picture) => Some(picture),
+                    // Only selected documents are read ahead, by their pages.
+                    Target::Picture(picture) if stage::is_picture(&picture.path) => Some(picture),
                     _ => None,
                 }
             });
@@ -932,6 +1047,21 @@ impl Shell {
         for job in self.stage.want(target, ahead, self.stepping) {
             self.start(job, window, cx);
         }
+    }
+
+    /// Asks for the frames of a video that stays selected.
+    fn wait_on_video(&mut self, cx: &mut Context<Self>) {
+        let Some(visit) = self.stage.dwell() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DWELL).await;
+            this.update(cx, |this, cx| {
+                this.stage.dwelt(visit);
+                cx.notify();
+            })
+        })
+        .detach();
     }
 
     /// Points the stage at the selected result.
@@ -953,11 +1083,26 @@ impl Shell {
         }
         let target = hit.map_or(Target::Nothing, |hit| {
             let folder = hit.path.parent().unwrap_or(Path::new("/"));
-            Target::of(folder, Some(&hit.row), (device(width), device(height)))
+            let size = (device(width), device(height));
+            stage::inset(
+                Target::of(folder, Some(&hit.row), size),
+                device(SHEET_MARGIN),
+            )
         });
         for job in self.stage.want(target, Vec::new(), self.stepping) {
             self.start(job, window, cx);
         }
+    }
+
+    /// Lays out the mosaic of the archive on the stage, if it is one.
+    fn sync_archive(&mut self, window: &Window) {
+        let (width, height) = stage_size(window);
+        self.archive_tiles = match self.stage.view() {
+            View::Found(Found::Archive(folder)) => mosaic::tiles(folder, width, height),
+            _ => Vec::new(),
+        };
+        self.archive_numbers
+            .resize_with(self.archive_tiles.len(), Rc::default);
     }
 
     /// Says which folder the mosaic is to show for the tab. Returns false
@@ -1051,7 +1196,7 @@ impl Shell {
                 return None;
             }
             let path = base?.join(&tile.within).join(name);
-            let picture = stage::is_picture(&path);
+            let picture = stage::has_picture(&path);
             if !picture && !mosaic::reads_text(tile.rect) {
                 return None;
             }
@@ -1106,7 +1251,7 @@ impl Shell {
         self.warm.open(self.tabs.active().visit());
         self.warm.see(
             rows.iter()
-                .filter(|row| Mini::of(row) == Mini::Picture)
+                .filter(|row| stage::is_picture(Path::new(row.file_name())))
                 .map(|row| row.file_name().to_os_string())
                 .collect(),
         );
@@ -1116,9 +1261,7 @@ impl Shell {
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
         let wanted = rows
             .iter()
-            .filter(|row| {
-                row.stat == Stat::Done && matches!(Mini::of(row), Mini::Picture | Mini::Folder)
-            })
+            .filter(|row| row.stat == Stat::Done && Mini::has_miniature(row))
             .map(|row| Wanted {
                 path: folder.join(row.file_name()),
                 // A folder has no size; its time tells when to look again.
@@ -1330,6 +1473,21 @@ impl Shell {
                         Content::Picture((Arc::new(image), false))
                     },
                 )
+            } else if stage::is_document(&job.path) || stage::is_video(&job.path) {
+                // No program is run, and nothing read, for one far away.
+                if mosaic::is_remote(&job.path) {
+                    return Content::Number;
+                }
+                match preview::thumb(&job.path, job.size, &cache) {
+                    Ok(pixels) => {
+                        let image = RenderImage::new(vec![Frame::new(pixels)]);
+                        Content::Picture((Arc::new(image), false))
+                    }
+                    Err(error) => {
+                        eprintln!("{}: {error}", job.path.display());
+                        Content::Number
+                    }
+                }
             } else if job.picture {
                 // A row's miniature is filled whatever the picture's size.
                 let zoomed = (!of_row)
@@ -1408,12 +1566,110 @@ impl Shell {
             Some(folder) if folder.count == 0 => return area.child(note("Empty")),
             Some(_) => {}
         }
+        area.children(self.tiles.iter().enumerate().flat_map(|(ix, tile)| {
+            let numbers = self.tile_numbers[ix].clone();
+            self.tile(ix, tile, Some(base), numbers, window, cx)
+        }))
+    }
+
+    /// The treemap of what an archive holds. Its tiles lead nowhere: nothing
+    /// in it is a file.
+    fn archive_view(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let area = div().relative().size_full().overflow_hidden();
+        if self.archive_tiles.is_empty() {
+            return area
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(DIM))
+                .child("Empty");
+        }
         area.children(
-            self.tiles
+            self.archive_tiles
                 .iter()
                 .enumerate()
-                .flat_map(|(ix, tile)| self.tile(ix, tile, base, window, cx)),
+                .flat_map(|(ix, tile)| {
+                    let numbers = self.archive_numbers[ix].clone();
+                    self.tile(ix, tile, None, numbers, window, cx)
+                }),
         )
+    }
+
+    /// The cover of a sound, or else what it says of itself: the title in large
+    /// type, the artist and length below it.
+    fn song_view(&self, song: &Song<Shown>) -> gpui::Div {
+        let area = div().size_full().overflow_hidden();
+        if let Some((cover, _)) = &song.cover {
+            return area.p(px(SHEET_MARGIN)).child(
+                img(cover.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            );
+        }
+        let title = title::title(song.title.clone().into(), self.song_cache.clone(), TEXT);
+        let below = |line: &String| {
+            div()
+                .w_full()
+                .truncate()
+                .text_size(px(SONG_TEXT))
+                .child(line.replace(char::is_control, " "))
+        };
+        area.flex()
+            .flex_col()
+            .justify_center()
+            .px(px(32.))
+            .child(div().w_full().child(title))
+            .children(song.artist.as_ref().map(below))
+            .children(
+                song.length
+                    .as_ref()
+                    .map(|line| below(line).text_color(rgb(DIM))),
+            )
+    }
+
+    /// Over a video: the frame under the pointer, a line that shows where that
+    /// is, and the time there or else the length.
+    fn video_view(&self, area: gpui::Div, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let scale = window.scale_factor();
+        let frame = self
+            .stage
+            .frame()
+            .map(|frame| picture_view(frame, scale).absolute().inset_0());
+        let pointer = cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+            let left = PLACES + COLUMN;
+            let across = (f32::from(event.position.x) - left) / stage_size(window).0;
+            if this.stage.point(Some(across)) {
+                cx.notify();
+            }
+        });
+        let left = cx.listener(|this, over: &bool, _, cx| {
+            if !over && this.stage.point(None) {
+                cx.notify();
+            }
+        });
+        let across = self.stage.pointed();
+        let line = across.map(|across| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(SCRUB_LINE))
+                .bg(rgb(BACKGROUND))
+                .child(div().h_full().w(relative(across)).bg(rgb(ACCENT)))
+        });
+        let time = self.stage.length().map(|length| time_at(across, length));
+        area.children(frame)
+            .children(time.map(corner))
+            .children(line.filter(|_| self.stage.length().is_some()))
+            .child(
+                div()
+                    .id("video")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_move(pointer)
+                    .on_hover(left),
+            )
     }
 
     /// What a folder tile without a frame shows: its pictures, or else how
@@ -1477,12 +1733,16 @@ impl Shell {
         &self,
         ix: usize,
         tile: &Tile,
-        base: &Path,
+        // `None` for an archive: its tiles are told, not looked into.
+        base: Option<&Path>,
+        numbers: Rc<RefCell<title::Cache>>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl Iterator<Item = gpui::Stateful<gpui::Div>> + use<> {
         let rect = tile.rect;
-        let folder = base.join(&tile.within);
+        let real = base.is_some();
+        // Relative for an archive, so that no preview is found under it.
+        let folder = base.unwrap_or(Path::new("")).join(&tile.within);
         let name = tile.name.clone();
         let shown = name.as_ref().map_or_else(String::new, |name| {
             name.to_string_lossy().replace(char::is_control, " ")
@@ -1496,15 +1756,12 @@ impl Shell {
                 .bottom(px(10.))
                 .left(px(10.))
                 .right(px(10.))
-                .child(title::number(
-                    text.into(),
-                    self.tile_numbers[ix].clone(),
-                    TEXT,
-                ))
+                .child(title::number(text.into(), numbers.clone(), TEXT))
         };
         let big = rect.w >= 64.0 && rect.h >= 70.0;
         let content = name
             .as_ref()
+            .filter(|_| real)
             .and_then(|name| self.previews.get(&folder.join(name)));
         let mut body = div()
             .id(("tile", ix))
@@ -1555,7 +1812,9 @@ impl Shell {
             // Too small to be worth reading: a picture or text comes later, or
             // never.
             (Face::File, None)
-                if big && !mosaic::reads_text(rect) && !stage::is_picture(Path::new(&shown)) =>
+                if big
+                    && (!real
+                        || !mosaic::reads_text(rect) && !stage::has_picture(Path::new(&shown))) =>
             {
                 body.child(number(size.clone()))
             }
@@ -1565,7 +1824,9 @@ impl Shell {
             _ => body,
         };
         if !frame {
-            body = body.hover(|d| d.border_color(rgb(ACCENT)));
+            if real {
+                body = body.hover(|d| d.border_color(rgb(ACCENT)));
+            }
             let face = font("Spine Text");
             let width = |text: &str| line_width(window, &face, TAB_TEXT, text);
             let padding = if narrow { 5.0 } else { 10.0 };
@@ -1591,6 +1852,9 @@ impl Shell {
         // A frame is clicked on its lid; a tile anywhere.
         let target = (folder, name);
         let click = cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+            if !real {
+                return;
+            }
             let (folder, name) = target.clone();
             this.reveal(folder, name, window, cx);
         });
@@ -1608,7 +1872,9 @@ impl Shell {
                 .gap(px(6.))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .hover(|d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
+                .when(real, |d| {
+                    d.hover(|d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
+                })
                 .on_mouse_down(MouseButton::Left, click)
                 .child(
                     div()
@@ -1636,28 +1902,62 @@ impl Shell {
     fn start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
         match job {
             Job::Picture(picture, quality) => {
-                let (path, size) = (picture.path.clone(), picture.size);
+                let (path, size, page) = (picture.path.clone(), picture.size, picture.page);
                 let cache = self.cache_home.clone();
+                let cancel = self.stage.cancel_of(&picture, quality);
+                let stop = cancel.clone();
                 let decode = cx.background_spawn(async move {
-                    // A small one is as sharp as it gets.
-                    let loaded = match preview::zoomed(&path, size) {
-                        Some(pixels) => Ok((Quality::Sharp, pixels, true)),
-                        None => preview::load(&path, size, quality, &cache)
-                            .map(|(quality, pixels)| (quality, pixels, false)),
+                    let mut length = None;
+                    let loaded = if stage::is_document(&path) {
+                        preview::sheet(&path, page, size, quality, &cache, &stop)
+                            .map(|(quality, pixels, pages)| (quality, pixels, false, pages))
+                    } else if stage::is_video(&path) {
+                        // One frame, sharp at once.
+                        preview::film(&path, size, &stop).map(|(pixels, seconds)| {
+                            length = seconds;
+                            (Quality::Sharp, pixels, false, None)
+                        })
+                    } else {
+                        // A small one is as sharp as it gets.
+                        match preview::zoomed(&path, size) {
+                            Some(pixels) => Ok((Quality::Sharp, pixels, true, None)),
+                            None => preview::load(&path, size, quality, &cache)
+                                .map(|(quality, pixels)| (quality, pixels, false, None)),
+                        }
                     };
-                    loaded.map(|(quality, pixels, as_is)| {
+                    loaded.map(|(quality, pixels, as_is, pages)| {
                         let bytes = pixels.len();
                         let image = RenderImage::new(vec![Frame::new(pixels)]);
-                        (quality, (Arc::new(image), as_is), bytes)
+                        ((quality, (Arc::new(image), as_is), bytes), pages, length)
                     })
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     let decoded = decode.await;
                     this.update_in(cx, |this, window, cx| {
-                        if let Err(error) = &decoded {
-                            eprintln!("{error}");
-                        }
-                        let (free, next) = this.stage.finish(&picture, quality, decoded.ok());
+                        let (free, next) = match decoded {
+                            Ok((decoded, pages, length)) => {
+                                if let Some(length) = length {
+                                    this.stage.timed(&picture.path, length);
+                                }
+                                if let Some(pages) = pages {
+                                    this.stage.counted(&picture.path, pages);
+                                }
+                                this.stage.finish(&picture, quality, Some(decoded))
+                            }
+                            Err(_) if cancel.is_cancelled() => {
+                                (Vec::new(), this.stage.cancelled(&picture, quality))
+                            }
+                            Err(error) => {
+                                eprintln!("{}: {error}", picture.path.display());
+                                // What a program could not draw says why.
+                                let next = if !stage::is_picture(&picture.path) {
+                                    this.stage.refuse(&picture, quality, error)
+                                } else {
+                                    this.stage.finish(&picture, quality, None).1
+                                };
+                                (Vec::new(), next)
+                            }
+                        };
                         for (image, _) in free {
                             cx.drop_image(image, Some(window));
                         }
@@ -1666,6 +1966,94 @@ impl Shell {
                         }
                         cx.notify();
                     })
+                })
+                .detach();
+            }
+            Job::Look(file) => {
+                let path = file.path.clone();
+                let cancel = self.stage.cancel_of_look(&file);
+                let stop = cancel.clone();
+                let scale = window.scale_factor();
+                let device = |length: f32| (length * scale).round().max(1.0) as u32;
+                let (width, height) = stage_size(window);
+                let size = (device(width), device(height));
+                let look = cx.background_spawn(async move {
+                    if stage::is_sound(&path) {
+                        preview::song(&path, size, &stop).map(|song| {
+                            let cover = song.cover.map(|pixels| {
+                                (Arc::new(RenderImage::new(vec![Frame::new(pixels)])), false)
+                            });
+                            Found::Song(Song {
+                                title: song.title,
+                                artist: song.artist,
+                                length: song.seconds.map(video::clock),
+                                cover,
+                            })
+                        })
+                    } else {
+                        archive::list(&path, &stop).map(|folder| Found::Archive(Arc::new(folder)))
+                    }
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let found = look.await;
+                    this.update_in(cx, |this, window, cx| {
+                        if let Err(error) = &found
+                            && !cancel.is_cancelled()
+                        {
+                            eprintln!("{}: {error}", file.path.display());
+                        }
+                        let found = (!cancel.is_cancelled()).then_some(found);
+                        for job in this.stage.finish_look(&file, found) {
+                            this.start(job, window, cx);
+                        }
+                        cx.notify();
+                    })
+                })
+                .detach();
+            }
+            Job::Frames(picture) => {
+                let mut frames =
+                    preview::Frames::new(&picture.path, picture.size, &self.cache_home);
+                let cancel = self.stage.cancel_of_frames(&picture);
+                cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        let stop = cancel.clone();
+                        let draw = cx.background_spawn(async move {
+                            let drawn = frames.draw(&stop).map(|frame| {
+                                frame.map(|(place, pixels)| {
+                                    let image = RenderImage::new(vec![Frame::new(pixels)]);
+                                    (place, (Arc::new(image), false))
+                                })
+                            });
+                            (frames, drawn)
+                        });
+                        let (back, drawn) = draw.await;
+                        frames = back;
+                        let more = this.update_in(cx, |this, window, cx| {
+                            cx.notify();
+                            match drawn {
+                                Ok(Some((place, frame))) if !cancel.is_cancelled() => {
+                                    this.stage.add_frame(&picture, place, frame);
+                                    true
+                                }
+                                drawn => {
+                                    if let Err(error) = drawn
+                                        && !cancel.is_cancelled()
+                                    {
+                                        eprintln!("{}: {error}", picture.path.display());
+                                    }
+                                    let stopped = cancel.is_cancelled();
+                                    for job in this.stage.finish_frames(&picture, stopped) {
+                                        this.start(job, window, cx);
+                                    }
+                                    false
+                                }
+                            }
+                        });
+                        if !matches!(more, Ok(true)) {
+                            break;
+                        }
+                    }
                 })
                 .detach();
             }
@@ -1751,7 +2139,22 @@ impl Shell {
         area = match self.stage.view() {
             View::Nothing if self.mosaic_on => area.child(self.mosaic_view(window, cx)),
             View::Nothing => area,
+            View::Picture((picture, _)) if self.stage.sheet() => area
+                .child(
+                    div().size_full().p(px(SHEET_MARGIN)).child(
+                        img(picture.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                )
+                .children(
+                    self.stage
+                        .page()
+                        .map(|(page, pages)| corner(format!("{page} of {pages}"))),
+                ),
             View::Picture(picture) => area.child(picture_view(picture, window.scale_factor())),
+            View::Found(Found::Archive(_)) => area.child(self.archive_view(window, cx)),
+            View::Found(Found::Song(song)) => area.child(self.song_view(song)),
             View::Text(lines) => area.child(
                 div()
                     .size_full()
@@ -1772,7 +2175,30 @@ impl Shell {
             ),
             View::Number(bytes) => area.child(self.big_size(None, *bytes)),
             View::Coming(name, bytes) => area.child(self.big_size(Some(name), *bytes)),
+            View::Refused(bytes, why) => area.child(self.big_size(None, *bytes)).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(24.))
+                    .flex()
+                    .justify_center()
+                    .text_color(rgb(DIM))
+                    .child(why.clone()),
+            ),
         };
+        // Also before the first picture: the pointer asks for the frames.
+        if self.stage.on_video() {
+            area = self.video_view(area, window, cx);
+        }
+        if self.stage.page().is_some() {
+            area = area.on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                // Down the wheel is on through the pages.
+                let down = -f32::from(event.delta.pixel_delta(px(40.)).y);
+                let pages = this.wheel.pages(down);
+                this.turn(pages, window, cx);
+            }));
+        }
         let tab = self.tabs.active();
         if let Some((visit, selected, paths)) = &self.dropped
             && *visit == tab.visit()
@@ -1811,6 +2237,17 @@ impl Shell {
                     style.border_color(rgb(ACCENT))
                 }),
         )
+    }
+
+    /// Turns the pages of the PDF on the stage.
+    fn turn(&mut self, by: i32, window: &mut Window, cx: &mut Context<Self>) {
+        if by == 0 {
+            return;
+        }
+        for job in self.stage.turn(by) {
+            self.start(job, window, cx);
+        }
+        cx.notify();
     }
 
     /// Keeps the active tab's scroll position, if its list is the one on screen.
@@ -1984,6 +2421,18 @@ impl Shell {
         let key = event.keystroke.key.as_str();
         let held = event.keystroke.modifiers;
         let command = command(key, held.control, held.alt, held.shift);
+        // With a PDF on the stage, the page keys turn it; the arrows still
+        // move in the list.
+        let turn = match command {
+            Some(Command::Move(Motion::PageUp, false)) => Some(-1),
+            Some(Command::Move(Motion::PageDown, false)) => Some(1),
+            _ => None,
+        };
+        if let Some(by) = turn.filter(|_| self.stage.page().is_some()) {
+            self.turn(by, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         let taken = self.searching
             && command != Some(Command::Search)
             && self.search_key(key, held, window, cx);
@@ -2027,7 +2476,7 @@ impl Shell {
         // The accent marks the selected row the keyboard is on.
         let selected = picked && tab.cursor() == Some(ix);
         let kind = Mini::of(row);
-        let preview = matches!(kind, Mini::Picture | Mini::Folder)
+        let preview = Mini::has_miniature(row)
             .then(|| self.row_previews.get(&tab.path().join(row.file_name())))
             .flatten();
         let mini = match preview {
@@ -2424,7 +2873,9 @@ impl Render for Shell {
         // A folder that was left gets no more small versions made.
         self.warm.open(self.tabs.active().visit());
         self.sync_stage(window, cx);
+        self.wait_on_video(cx);
         self.sync_mosaic(window, cx);
+        self.sync_archive(window);
         let rows = self.tabs.active().rows();
         self.painted = rows.and_then(|rows| {
             let rows = rows.as_ref().ok()?;
@@ -2549,8 +3000,32 @@ mod tests {
         assert_eq!(mini("a.JPG", false), Mini::Picture);
         assert_eq!(mini("notes.MD", false), Mini::Paper);
         assert_eq!(mini("report.pdf", false), Mini::Paper);
-        assert_eq!(mini("disk.iso", false), Mini::Other);
+        assert_eq!(mini("disk.iso", false), Mini::Archive);
+        assert_eq!(mini("disk.bin", false), Mini::Other);
         assert_eq!(mini("README", false), Mini::Other);
+        assert_eq!(mini("a.tar.xz", false), Mini::Archive);
+        assert_eq!(mini("a.ZIP", false), Mini::Archive);
+        assert_eq!(mini("a.flac", false), Mini::Sound);
+        assert_eq!(mini("a.zip", true), Mini::Folder);
+    }
+
+    #[test]
+    fn a_row_asks_for_a_picture_where_there_is_one() {
+        let has = |name: &str, is_dir| Mini::has_miniature(&Row::new(0, name.into(), is_dir));
+        for name in ["a.jpg", "report.PDF", "drawing.svg", "clip.mp4"] {
+            assert!(has(name, false), "{name}");
+        }
+        for name in ["a.zip", "a.tar.xz", "a.flac", "notes.md", "disk.bin"] {
+            assert!(!has(name, false), "{name}");
+        }
+        assert!(has("folder", true));
+    }
+
+    #[test]
+    fn a_video_tells_the_time_under_the_pointer() {
+        assert_eq!(time_at(None, 760.0), "12:40");
+        assert_eq!(time_at(Some(0.0), 760.0), "0:00 / 12:40");
+        assert_eq!(time_at(Some(0.329), 760.0), "4:10 / 12:40");
     }
 
     #[test]

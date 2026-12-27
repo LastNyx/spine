@@ -1,3 +1,4 @@
+mod archive;
 mod bench;
 mod dnd;
 mod frame;
@@ -8,23 +9,26 @@ mod open;
 // Its callers come with the Trash, the plan and the shelf.
 #[allow(dead_code)]
 mod ops;
+mod pdf;
 mod places;
 mod preview;
 mod preview_cache;
 mod reader;
+mod sandbox;
 mod search;
 mod selection;
 mod stage;
 mod tabs;
 mod title;
 mod ui;
+mod video;
 mod watch;
 
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use gpui::{App, Bounds, prelude::*, px, size};
@@ -33,7 +37,7 @@ use gpui_platform::application;
 use crate::index::query::Searcher;
 use crate::ui::Shell;
 
-const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage [--cold] (with --sample)]\n       spine --bench-open PATH\n       spine --bench-select PATH\n       spine --bench-search \"words\"\n       spine --index-build ROOT\n       spine --index-query ROOT \"words\"";
+const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage [--cold] (with --sample)]\n       spine --bench-open PATH\n       spine --bench-select PATH\n       spine --bench-search \"words\"\n       spine --index-build ROOT\n       spine --index-query ROOT \"words\"\n       spine --index-stats";
 
 /// Runs of the query that `--index-query` takes the median of.
 const QUERY_RUNS: usize = 20;
@@ -98,6 +102,32 @@ fn measure_index(command: IndexCommand, out: &mut impl Write) -> std::io::Result
         write!(out, " guess={guess}")?;
     }
     writeln!(out)
+}
+
+/// The most memory this process has had in RAM, in bytes, from the text of
+/// `/proc/self/status`.
+fn peak_memory(status: &str) -> Option<u64> {
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))?;
+    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// Loads the index of the home folder and refreshes all of it, without
+/// writing it, and says what that takes.
+fn index_stats(out: &mut impl Write) -> std::io::Result<()> {
+    let home = std::env::var_os("HOME").ok_or_else(|| std::io::Error::other("HOME is not set"))?;
+    let file = preview::cache_home().join("spine").join("index");
+    index::walk::lower_priority();
+    let (entries, bytes) =
+        index::library::refresh_all(&file, Path::new(&home), &index::library::mount_table)?;
+    let peak = peak_memory(&std::fs::read_to_string("/proc/self/status")?)
+        .ok_or_else(|| std::io::Error::other("no VmHWM in /proc/self/status"))?;
+    writeln!(
+        out,
+        "index-stats entries={entries} bytes={bytes} peak_bytes={peak}"
+    )
 }
 
 #[derive(Debug, PartialEq)]
@@ -211,6 +241,13 @@ fn main() {
         }
         return;
     }
+    if line == ["--index-stats"] {
+        if let Err(error) = index_stats(&mut std::io::stdout().lock()) {
+            eprintln!("index: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(command) = parse_index(&line) {
         let command = command.unwrap_or_else(|usage| {
             eprintln!("{usage}");
@@ -276,6 +313,13 @@ mod tests {
             args.iter().map(OsString::from),
             Some("/home/someone".into()),
         )
+    }
+
+    #[test]
+    fn the_peak_memory_is_read_from_the_process_status() {
+        let status = "Name:\tspine\nVmPeak:\t  9000 kB\nVmHWM:\t    2048 kB\nVmRSS:\t 12 kB\n";
+        assert_eq!(peak_memory(status), Some(2048 * 1024));
+        assert_eq!(peak_memory("Name:\tspine\n"), None);
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod walk;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FOLDER: u8 = 1;
@@ -20,6 +21,19 @@ const LOWER: u8 = 4;
 const DEAD: u8 = 8;
 /// The parent of the entries directly in the root.
 const ROOT: u32 = u32::MAX;
+
+/// Entries added since the folder table was made are looked at one by one;
+/// past this many it is made again.
+const LOOSE: usize = 4096;
+
+/// Where the contents of each folder are. A walk adds them in one run.
+#[derive(Clone)]
+struct Runs {
+    /// The folder and first entry of each run of entries in one folder, sorted.
+    starts: Vec<(u32, u32)>,
+    /// How many entries the runs take in.
+    covered: u32,
+}
 
 /// Tells whether a folder is still the one that was read, and unchanged.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,6 +76,8 @@ pub struct Index {
     stamps: Vec<(u32, Stamp)>,
     /// With `entries.len()`, tells a searcher that its last answer is stale.
     id: u64,
+    /// Made when a folder is first looked into.
+    runs: OnceLock<Runs>,
 }
 
 impl Index {
@@ -76,6 +92,7 @@ impl Index {
             root_stamp: None,
             stamps: Vec::new(),
             id: next_id(),
+            runs: OnceLock::new(),
         }
     }
 
@@ -100,6 +117,10 @@ impl Index {
             kind,
             depth,
         });
+        let loose = |runs: &Runs| self.entries.len() - runs.covered as usize > LOOSE;
+        if self.runs.get().is_some_and(loose) {
+            self.runs.take();
+        }
         id
     }
 
@@ -138,21 +159,20 @@ impl Index {
 
     /// Takes out an entry and, if it is a folder, all that is in it.
     pub fn kill(&mut self, id: u32) {
-        // Nothing is in a file, so there is no need to look further.
-        let end = if self.is_dir(id) {
-            self.entries.len()
-        } else {
-            id as usize + 1
-        };
-        for at in id as usize..end {
-            let entry = self.entries[at];
-            // A folder comes before what is in it, so one pass is enough.
-            let below =
-                entry.parent != ROOT && self.entries[entry.parent as usize].kind & DEAD != 0;
-            if entry.kind & DEAD != 0 || !(at == id as usize || below) {
+        let mut doomed = vec![id];
+        let mut next = 0;
+        while let Some(&at) = doomed.get(next) {
+            if self.is_dir(at) {
+                doomed.extend(self.children(Some(at)));
+            }
+            next += 1;
+        }
+        for at in doomed {
+            let entry = self.entries[at as usize];
+            if entry.kind & DEAD != 0 {
                 continue;
             }
-            self.entries[at].kind |= DEAD;
+            self.entries[at as usize].kind |= DEAD;
             self.dead += 1;
             self.folders -= usize::from(entry.kind & FOLDER != 0);
             self.skipped -= usize::from(entry.kind & SKIPPED != 0);
@@ -166,19 +186,45 @@ impl Index {
 
     /// What is in the folder `parent`, `None` for the root.
     pub fn children(&self, parent: Option<u32>) -> impl Iterator<Item = u32> {
-        let from = parent.map_or(0, |at| at + 1);
         let parent = parent.unwrap_or(ROOT);
-        (from..self.entries.len() as u32).filter(move |&id| {
-            let entry = self.entries[id as usize];
-            entry.parent == parent && entry.kind & DEAD == 0
-        })
+        let runs = self.runs.get_or_init(|| self.make_runs());
+        let from = runs.starts.partition_point(|run| run.0 < parent);
+        let count = runs.starts[from..].partition_point(|run| run.0 == parent);
+        let within = move |id: &u32| self.entries[*id as usize].parent == parent;
+        runs.starts[from..from + count]
+            .iter()
+            .flat_map(move |&(_, start)| (start..runs.covered).take_while(within))
+            .chain((runs.covered..self.entries.len() as u32).filter(within))
+            .filter(|&id| !self.is_dead(id))
+    }
+
+    fn make_runs(&self) -> Runs {
+        let mut starts = Vec::new();
+        let mut last = None;
+        for (id, entry) in self.entries.iter().enumerate() {
+            if last.replace(entry.parent) != Some(entry.parent) {
+                starts.push((entry.parent, id as u32));
+            }
+        }
+        starts.sort_unstable();
+        starts.shrink_to_fit();
+        Runs {
+            starts,
+            covered: self.entries.len() as u32,
+        }
+    }
+
+    /// Has the next refresh take every folder for a changed one.
+    fn spoil_stamps(&mut self) {
+        let root = self.root_stamp.iter_mut();
+        for stamp in root.chain(self.stamps.iter_mut().map(|(_, stamp)| stamp)) {
+            stamp.mtime = i64::MIN;
+        }
     }
 
     /// The folder at `path` below the root, `Some(None)` for the root itself.
     pub fn folder(&self, path: &Path) -> Option<Option<u32>> {
         let mut at = None;
-        // Each name of the path comes after the one before it, so this is one
-        // pass over the entries.
         for name in path.iter() {
             at = Some(
                 self.children(at)
@@ -230,6 +276,10 @@ impl Index {
         self.names.capacity()
             + self.entries.capacity() * size_of::<Entry>()
             + self.stamps.capacity() * size_of::<(u32, Stamp)>()
+            + self
+                .runs
+                .get()
+                .map_or(0, |runs| runs.starts.capacity() * size_of::<(u32, u32)>())
     }
 
     pub fn name(&self, id: u32) -> &OsStr {
@@ -328,6 +378,41 @@ mod tests {
         assert_eq!(index.folded(b), b"b");
         assert_eq!(index.folded(c), "ünï.txt".as_bytes());
         assert_eq!((index.len(), index.folders()), (3, 2));
+    }
+
+    #[test]
+    fn a_folder_has_its_contents_however_they_came_in() {
+        // By looking at every entry.
+        fn check(index: &Index) {
+            let folders = (0..index.len() as u32).filter(|&id| index.is_dir(id));
+            for at in std::iter::once(None).chain(folders.map(Some)) {
+                let all = (0..index.len() as u32)
+                    .filter(|&id| !index.is_dead(id) && index.parent(id) == at);
+                assert_eq!(
+                    index.children(at).collect::<Vec<_>>(),
+                    all.collect::<Vec<_>>()
+                );
+            }
+        }
+        let mut index = Index::new("/r".into());
+        let a = index.push(None, b"a", true);
+        let b = index.push(None, b"b", true);
+        index.push(Some(b), b"1", false);
+        let deep = index.push(Some(a), b"deep", true);
+        index.push(Some(a), b"2", false);
+        check(&index);
+        // Later ones, of folders that have some and of folders that had none.
+        for i in 0..5000 {
+            let folder = [None, Some(a), Some(b), Some(deep)][i % 4];
+            index.push(folder, format!("{i}").as_bytes(), false);
+            if i % 1000 == 0 {
+                check(&index);
+            }
+        }
+        check(&index);
+        index.kill(a);
+        assert!(index.is_dead(deep));
+        check(&index);
     }
 
     #[test]
