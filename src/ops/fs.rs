@@ -16,7 +16,7 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
-use super::trash::Trash;
+use super::trash::{Trash, take_back};
 use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
 
 /// Bytes between two looks at pause and cancel.
@@ -182,8 +182,36 @@ pub(super) struct Replace<'a> {
 }
 
 impl Replace<'_> {
+    /// Moves the old one to the Trash and calls `put`, which must record the
+    /// new one once it is at `target`. If nothing was recorded, the new one
+    /// did not arrive, and the old one is put back.
+    pub(super) fn replacing<T>(
+        &self,
+        target: &Path,
+        out: &mut Outcome,
+        put: impl FnOnce(&mut Outcome) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let before = out.changes.len();
+        let made = self.make_way(target, out);
+        // Also after an error, if the old one had left by then.
+        let trashed = out.changes.len() > before;
+        let mark = out.changes.len();
+        let done = made.and_then(|()| put(out));
+        if trashed
+            && out.changes.len() == mark
+            && let Err(error) = take_back(before, out)
+        {
+            // Told as a problem too; an earlier error stays the reason.
+            return done.and(Err(match errno(&error) {
+                Some(Errno::EXIST) => Error::Exists(target.into()),
+                _ => failed("restore", target)(error),
+            }));
+        }
+        done
+    }
+
     /// Moves it to the Trash, unless it is no longer what it was.
-    pub(super) fn make_way(&self, target: &Path, out: &mut Outcome) -> Result<(), Error> {
+    fn make_way(&self, target: &Path, out: &mut Outcome) -> Result<(), Error> {
         match fs::symlink_metadata(target) {
             Ok(meta) if Identity::of(&meta) != self.old => Err(Error::Exists(target.into())),
             Ok(_) => self.trash.trash_into(target, &Control::default(), out),
@@ -204,22 +232,25 @@ fn publish(
     let from = from.map(Path::to_path_buf);
     let path = target.to_path_buf();
     let id = Identity::at(temp);
-    let placed = replace
-        .map_or(Ok(()), |replace| replace.make_way(target, out))
-        .and_then(|()| {
-            let from = from.clone();
-            out.intend(&Change::Created { from, path, id })
-        })
-        .and_then(|()| put_in_place(temp, target, &mut out.problems));
+    let put = |out: &mut Outcome| {
+        let change = |id| Change::Created {
+            from: from.clone(),
+            path: path.clone(),
+            id,
+        };
+        out.intend(&change(id))?;
+        put_in_place(temp, target, &mut out.problems)?;
+        out.done(change(Identity::at(target)))
+    };
+    let placed = match replace {
+        Some(replace) => replace.replacing(target, out, put),
+        None => put(out),
+    };
     if let Err(error) = placed {
+        // Gone already if it was put in place.
         discard(temp, &mut out.problems);
         return Err(error);
     }
-    out.done(Change::Created {
-        from,
-        path: target.into(),
-        id: Identity::at(target),
-    })?;
     sync_dir(parent(target))
 }
 

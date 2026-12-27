@@ -199,6 +199,9 @@ pub enum ProblemKind {
     Leftover,
     /// It was to make way, but cannot go to the Trash, so it stays.
     NoTrash(String),
+    /// It made way, the new one did not arrive and it could not be put back:
+    /// it is at `file` in a Trash folder.
+    LeftInTrash { file: PathBuf, reason: String },
 }
 
 /// Why a step ended early.

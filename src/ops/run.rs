@@ -205,16 +205,18 @@ impl<'a> Run<'a> {
     }
 
     fn put(&mut self, node: &Node, target: &Path, old: Option<Side>) -> Result<(), Error> {
-        let mut replace = old.map(|old| Replace {
+        let replace = old.map(|old| Replace {
             trash: self.trash,
             old: old.id,
         });
         if self.mode == Mode::Move && same_mount(&node.source, parent(target)) {
             // The new one is whole already: it is the source itself.
-            if let Some(replace) = replace.take() {
-                replace.make_way(target, self.walk.out)?;
-            }
-            if rename_entry(&node.source, target, self.walk.out)? {
+            let rename = |out: &mut Outcome| rename_entry(&node.source, target, out);
+            let renamed = match &replace {
+                Some(replace) => replace.replacing(target, self.walk.out, rename),
+                None => rename(self.walk.out),
+            };
+            if renamed? {
                 self.passed(node);
                 return Ok(());
             }

@@ -10,13 +10,15 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{CWD, OFlags, RenameFlags};
 use rustix::io::Errno;
 
 use super::fs::{Op, discard, errno, failed, gate, lstat, parent, plain, sync_dir};
-use super::{Change, Control, Error, Identity, Outcome};
+use super::journal::Journal;
+use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
 use crate::listing::Date;
 use crate::places;
 
@@ -264,6 +266,48 @@ pub(super) fn take_out(
     sync_dir(parent(file))?;
     discard(info, &mut out.problems);
     sync_dir(parent(info))
+}
+
+/// Undoes the move to the Trash told at `out.changes[at]`, whose place the new
+/// file did not take. On success the step is left without it. Otherwise it
+/// stays in the Trash, which is told as a problem.
+pub(super) fn take_back(at: usize, out: &mut Outcome) -> io::Result<()> {
+    let Some(Change::Trashed {
+        from,
+        path,
+        info,
+        id,
+    }) = out.changes.get(at).cloned()
+    else {
+        return Ok(());
+    };
+    let change = Change::Moved {
+        from: path.clone(),
+        path: from.clone(),
+        id,
+    };
+    // Unlike other changes this one is made even if it cannot be recorded: the
+    // disk may be full, and the user's file must not stay away for that.
+    let _ = out.intend(&change);
+    if let Err(error) = rename_to_free(&path, &from) {
+        let reason = match errno(&error) {
+            Some(Errno::EXIST) => "its name was taken meanwhile".into(),
+            _ => error.to_string(),
+        };
+        out.problems.push(Problem {
+            path: from,
+            kind: ProblemKind::LeftInTrash { file: path, reason },
+        });
+        return Err(error);
+    }
+    out.changes.truncate(at);
+    // The file is back. What failed before is what the step reports.
+    let _ = out.write_down(true, &change);
+    let _ = sync_dir(parent(&from));
+    let _ = sync_dir(parent(&path));
+    discard(&info, &mut out.problems);
+    let _ = sync_dir(parent(&info));
+    Ok(())
 }
 
 impl Trash {
@@ -552,6 +596,21 @@ impl Trash {
     /// folders are made again.
     pub fn restore(&self, item: &Item, control: &Control) -> Outcome {
         let mut out = Outcome::default();
+        out.error = put_back(item, control, &mut out).err();
+        out
+    }
+
+    /// `restore`, with each change recorded in `journal` before and after.
+    pub fn restore_journaled(
+        &self,
+        item: &Item,
+        journal: Arc<Journal>,
+        control: &Control,
+    ) -> Outcome {
+        let mut out = Outcome {
+            journal: Some(journal),
+            ..Outcome::default()
+        };
         out.error = put_back(item, control, &mut out).err();
         out
     }

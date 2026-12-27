@@ -686,3 +686,259 @@ fn progress_reaches_its_total_whatever_was_chosen() {
         }
     }
 }
+
+/// The three ways a new file reaches a name: copied, renamed, or copied by a
+/// move across filesystems.
+const WAYS: [(Mode, bool); 3] = [(Mode::Copy, false), (Mode::Move, false), (Mode::Move, true)];
+
+/// `src/f` to take the place of `dst/f`.
+fn replacing() -> World {
+    let w = world();
+    w.put("src/f", "new");
+    w.put("dst/f", "old");
+    w
+}
+
+/// Answers `hook` for the first rename to `target`, which puts the new one
+/// there; the old one has left by then.
+fn at_placing(
+    target: PathBuf,
+    across: bool,
+    mut hook: impl FnMut() -> Option<Errno> + 'static,
+) -> inject::Guard {
+    let mut first = true;
+    inject::set(move |op, path| match op {
+        Op::Mount if across => Some(Errno::XDEV),
+        Op::Rename if path == target && std::mem::take(&mut first) => hook(),
+        _ => None,
+    })
+}
+
+fn inode(path: PathBuf) -> u64 {
+    fs::symlink_metadata(path).unwrap().ino()
+}
+
+fn entries(path: PathBuf) -> usize {
+    fs::read_dir(path).map_or(0, |entries| entries.count())
+}
+
+fn left_in_trash(report: &Report) -> Vec<(&Path, &Path)> {
+    report
+        .outcome
+        .problems
+        .iter()
+        .filter_map(|problem| match &problem.kind {
+            ProblemKind::LeftInTrash { file, .. } => Some((&*problem.path, &**file)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn failed_replace_puts_the_old_file_back() {
+    for (mode, across) in WAYS {
+        let w = replacing();
+        let old = inode(w.at("dst/f"));
+        let plan = w.plan(&["src/f"], mode);
+        let journal = w.journal();
+        let report = {
+            let _hook = at_placing(w.at("dst/f"), across, || Some(Errno::IO));
+            let control = Control::default();
+            run(
+                &plan,
+                &all(&plan, Choice::Take),
+                &w.trash,
+                journal.clone(),
+                &control,
+            )
+        };
+        assert!(report.outcome.error.is_some(), "{mode:?} {across}");
+        assert!(
+            report.outcome.problems.is_empty(),
+            "{:?}",
+            report.outcome.problems
+        );
+        assert_eq!(inode(w.at("dst/f")), old);
+        assert_eq!(w.read("dst/f"), "old");
+        assert_eq!(w.read("src/f"), "new");
+        assert_eq!(entries(w.at("dst")), 1);
+        assert_eq!(entries(w.at("data/Trash/files")), 0);
+        assert_eq!(entries(w.at("data/Trash/info")), 0);
+        // Nothing is left for undo to reverse.
+        assert_eq!(report.outcome.changes, []);
+        // The `before` line of the failed change is not the last one.
+        assert!(
+            journal::unfinished(&w.at("state/journal"))
+                .unwrap()
+                .is_empty()
+        );
+        let records = journal::read(journal.path()).unwrap();
+        assert!(records.iter().any(|record| record.done
+            && matches!(&record.change, Change::Moved { from, path, .. }
+                if from.starts_with(w.at("data/Trash/files")) && *path == w.at("dst/f"))));
+    }
+}
+
+#[test]
+fn failed_replace_with_the_name_taken_keeps_both_and_says_so() {
+    for (mode, across) in WAYS {
+        let w = replacing();
+        let old = inode(w.at("dst/f"));
+        let plan = w.plan(&["src/f"], mode);
+        let report = {
+            let taken = w.at("dst/f");
+            let _hook = at_placing(w.at("dst/f"), across, move || {
+                fs::write(&taken, "other").unwrap();
+                None
+            });
+            w.run(&plan, Choice::Take)
+        };
+        assert!(report.outcome.error.is_none(), "{:?}", report.outcome.error);
+        assert_eq!(report.clashes.len(), 1);
+        let kept = w.at("data/Trash/files/f");
+        assert_eq!(left_in_trash(&report), [(&*w.at("dst/f"), &*kept)]);
+        assert_eq!(w.read("dst/f"), "other");
+        assert_eq!(w.read("src/f"), "new");
+        assert_eq!(inode(kept), old);
+        assert_eq!(w.trashed(), ["old"]);
+        assert_eq!(entries(w.at("data/Trash/info")), 1);
+        // Still known, so that undo can bring it back.
+        assert!(matches!(
+            report.outcome.changes[..],
+            [Change::Trashed { .. }]
+        ));
+    }
+}
+
+#[test]
+fn failed_replace_after_a_rename_that_would_have_to_replace() {
+    let w = replacing();
+    let old = inode(w.at("dst/f"));
+    let plan = w.plan(&["src/f"], Mode::Move);
+    let report = {
+        let target = w.at("dst/f");
+        let mut first = true;
+        // The rename is not supported, and then the copy cannot be made.
+        let _hook = inject::set(move |op, path| match op {
+            Op::Rename if path == target && std::mem::take(&mut first) => Some(Errno::INVAL),
+            Op::Create if path.starts_with(target.parent().unwrap()) => Some(Errno::NOSPC),
+            _ => None,
+        });
+        w.run(&plan, Choice::Take)
+    };
+    assert!(report.outcome.error.is_some());
+    assert_eq!(inode(w.at("dst/f")), old);
+    assert_eq!(w.read("src/f"), "new");
+    assert_eq!(entries(w.at("data/Trash/files")), 0);
+    assert_eq!(entries(w.at("data/Trash/info")), 0);
+}
+
+/// A full disk takes the journal with it; the old file must come back anyway.
+#[test]
+fn failed_replace_when_the_journal_can_no_longer_be_written() {
+    // From the line after the Trash step, and from the one before the new file.
+    for (mode, from) in [
+        (Mode::Copy, 2),
+        (Mode::Copy, 3),
+        (Mode::Move, 2),
+        (Mode::Move, 3),
+    ] {
+        let w = replacing();
+        let old = inode(w.at("dst/f"));
+        let plan = w.plan(&["src/f"], mode);
+        let report = {
+            let mut lines = 0;
+            let _hook = inject::set(move |op, path| {
+                let line = op == Op::Write && path.extension() == Some(OsStr::new("journal"));
+                lines += u32::from(line);
+                (line && lines >= from).then_some(Errno::NOSPC)
+            });
+            w.run(&plan, Choice::Take)
+        };
+        assert!(report.outcome.error.is_some());
+        assert_eq!(inode(w.at("dst/f")), old, "{mode:?} {from}");
+        assert_eq!(w.read("src/f"), "new");
+        assert_eq!(entries(w.at("data/Trash/files")), 0);
+        assert_eq!(entries(w.at("data/Trash/info")), 0);
+    }
+}
+
+#[test]
+fn unfinished_finds_the_step_cut_after_any_line_of_a_merge() {
+    let w = world();
+    for n in 0..10 {
+        w.put(&format!("src/d/{n}"), "new");
+        if n % 2 == 0 {
+            w.put(&format!("dst/d/{n}"), "old");
+        }
+    }
+    let plan = w.plan(&["src/d"], Mode::Move);
+    let journal = w.journal();
+    {
+        let _hook = across();
+        let control = Control::default();
+        clean(&run(
+            &plan,
+            &all(&plan, Choice::Take),
+            &w.trash,
+            journal.clone(),
+            &control,
+        ));
+    }
+    let text = fs::read_to_string(journal.path()).unwrap();
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let records = journal::read(journal.path()).unwrap();
+    assert_eq!(records.len(), lines.len());
+    let cut = w.at("cut");
+    fs::create_dir(&cut).unwrap();
+    let file = cut.join("1.journal");
+    for count in 0..=lines.len() {
+        // Whole lines, and then with half of the next one.
+        for half in [0, lines.get(count).map_or(0, |line| line.len() / 2)] {
+            let next = lines.get(count).map_or("", |line| &line[..half]);
+            let held = lines[..count].concat() + next;
+            fs::write(&file, &held).unwrap();
+            let before = tree(&w.root);
+            let found = journal::unfinished(&cut).unwrap();
+            assert_eq!(tree(&w.root), before);
+            match records[..count].last().filter(|record| !record.done) {
+                None => assert!(found.is_empty(), "{count}: {found:?}"),
+                Some(record) => {
+                    let [step] = &found[..] else {
+                        panic!("{count}: {found:?}");
+                    };
+                    assert_eq!(step.journal, file);
+                    assert_eq!(step.change, record.change);
+                    assert_eq!(step.on_disk[0].path, record.change.path());
+                    for seen in &step.on_disk {
+                        let now = fs::symlink_metadata(&seen.path).ok();
+                        assert_eq!(seen.id.map(|id| id.inode), now.map(|meta| meta.ino()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unfinished_is_empty_without_a_journal_folder() {
+    let w = world();
+    assert!(journal::unfinished(&w.at("none")).unwrap().is_empty());
+}
+
+#[test]
+fn restore_can_be_given_a_journal() {
+    let w = world();
+    w.put("src/f", "text");
+    let out = w.trash.trash(&w.at("src/f"), &Control::default());
+    assert!(out.error.is_none(), "{:?}", out.error);
+    let item = w.trash.list().items.remove(0);
+    let journal = w.journal();
+    let out = w
+        .trash
+        .restore_journaled(&item, journal.clone(), &Control::default());
+    assert!(out.error.is_none(), "{:?}", out.error);
+    let records = journal::read(journal.path()).unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(matches!(&records[1].change, Change::Moved { path, .. } if *path == w.at("src/f")));
+}

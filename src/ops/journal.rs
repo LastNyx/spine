@@ -202,6 +202,78 @@ fn parse(line: &[u8]) -> Option<Record> {
     Some(Record { done, change })
 }
 
+/// A path of a cut-off change, and what is there now.
+#[derive(Debug)]
+pub struct Seen {
+    pub path: PathBuf,
+    /// `None` if nothing can be seen there.
+    pub id: Option<Identity>,
+}
+
+/// A step whose last change may or may not have been made.
+#[derive(Debug)]
+pub struct Unfinished {
+    pub journal: PathBuf,
+    pub change: Change,
+    /// Where the change was made first, then the other paths it names.
+    pub on_disk: Vec<Seen>,
+}
+
+/// The steps in `folder` that were cut off, oldest first: those whose journal
+/// ends with a `before` line. An earlier one without its `after` is of a change
+/// that failed, after which the step went on. Changes nothing. To be called at
+/// start, as a step still running looks the same.
+pub fn unfinished(folder: &Path) -> io::Result<Vec<Unfinished>> {
+    let entries = match fs::read_dir(folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut journals = entries
+        .map(|entry| Ok(entry?.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    journals.retain(|path| path.extension().is_some_and(|end| end == EXTENSION));
+    journals.sort();
+    let mut found = Vec::new();
+    for journal in journals {
+        let Some(Record {
+            done: false,
+            change,
+        }) = read(&journal)?.pop()
+        else {
+            continue;
+        };
+        let on_disk = named(&change)
+            .into_iter()
+            .map(|path| Seen {
+                path: path.into(),
+                id: fs::symlink_metadata(path)
+                    .ok()
+                    .map(|meta| Identity::of(&meta)),
+            })
+            .collect();
+        found.push(Unfinished {
+            journal,
+            change,
+            on_disk,
+        });
+    }
+    Ok(found)
+}
+
+/// The paths of a change, where it was made first.
+fn named(change: &Change) -> Vec<&Path> {
+    let path = change.path();
+    match change {
+        Change::CreatedDir { .. } | Change::Created { from: None, .. } => vec![path],
+        Change::Created {
+            from: Some(from), ..
+        }
+        | Change::Moved { from, .. } => vec![path, from],
+        Change::RemovedSource { copy, .. } | Change::RemovedDir { copy, .. } => vec![path, copy],
+        Change::Trashed { from, info, .. } => vec![path, from, info],
+    }
+}
+
 /// The records of a journal, in order. A line that a crash cut short, or that
 /// cannot be understood, is passed over.
 pub fn read(path: &Path) -> io::Result<Vec<Record>> {
