@@ -91,6 +91,51 @@ pub fn make_small(path: &Path, cache: &Path) {
     }));
 }
 
+/// A tiny mosaic of up to four of `pictures`, of those that have a small
+/// version already; none is made. In the BGRA order GPUI draws.
+pub fn folder_miniature(
+    pictures: &[PathBuf],
+    (width, height): (u32, u32),
+    cache: &Path,
+) -> Option<RgbaImage> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let store = Store::under(cache);
+        let kept = |path: &PathBuf| {
+            cached_thumbnail(cache, path)
+                .or_else(|| store.entry(path).and_then(|entry| store.load(&entry)))
+        };
+        let found: Vec<DynamicImage> = pictures.iter().filter_map(kept).take(4).collect();
+        let count = found.len() as u32;
+        if count == 0 {
+            return None;
+        }
+        let mut miniature = RgbaImage::new(width, height);
+        let columns = count.min(2);
+        let rows = count.div_ceil(2);
+        for (ix, picture) in (0..).zip(found) {
+            let (x, y) = (width / columns * (ix % columns), height / rows * (ix / 2));
+            // The last of an odd number takes the room beside it too.
+            let wide = if ix + 1 == count && ix % columns == 0 {
+                width
+            } else if ix % columns + 1 == columns {
+                width - x
+            } else {
+                width / columns
+            };
+            let high = if ix / 2 + 1 == rows {
+                height - y
+            } else {
+                height / rows
+            };
+            let part = fit(picture, (wide, high));
+            image::imageops::replace(&mut miniature, &part, x.into(), y.into());
+        }
+        Some(miniature)
+    }))
+    .ok()
+    .flatten()
+}
+
 /// A JPEG decoded at an eighth, a quarter or half of its size, whichever is
 /// still no smaller than a small version, and turned upright. `None` for
 /// anything that does not work out this way.
@@ -661,5 +706,38 @@ mod tests {
         assert_eq!(read_text(&path).unwrap()[0].chars().count(), LINE_CHARS);
         assert_eq!(read_text(temp.dir()), None);
         assert_eq!(read_text(&temp.dir().join("missing")), None);
+    }
+
+    #[test]
+    fn a_folder_miniature_uses_only_the_small_versions_there_are() {
+        let temp = crate::dnd::Sample::create().unwrap();
+        let cache = temp.dir().join("cache");
+        let pictures: Vec<PathBuf> = (0..3)
+            .map(|i| {
+                let path = temp.dir().join(format!("{i}.png"));
+                let colour = image::Rgb([i * 100, 0, 0]);
+                image::RgbImage::from_pixel(40, 40, colour)
+                    .save(&path)
+                    .unwrap();
+                path
+            })
+            .collect();
+        let miniature = || folder_miniature(&pictures, (28, 20), &cache);
+        assert_eq!(miniature(), None);
+        // Nothing was made by asking.
+        assert!(!cache.exists());
+        make_small(&pictures[1], &cache);
+        let one = miniature().unwrap();
+        assert_eq!(one.dimensions(), (28, 20));
+        // BGRA: the red of the second picture is third.
+        assert_eq!(one.get_pixel(27, 19).0, [0, 0, 100, 255]);
+        make_small(&pictures[2], &cache);
+        let two = miniature().unwrap();
+        assert_eq!(two.get_pixel(0, 0).0, [0, 0, 100, 255]);
+        assert_eq!(two.get_pixel(27, 0).0, [0, 0, 200, 255]);
+        make_small(&pictures[0], &cache);
+        let three = miniature().unwrap();
+        assert_eq!(three.get_pixel(27, 0).0, [0, 0, 100, 255]);
+        assert_eq!(three.get_pixel(27, 19).0, [0, 0, 200, 255]);
     }
 }

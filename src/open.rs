@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::{Read, Seek};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -14,6 +14,10 @@ use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create
 pub const NO_PROGRAMS: &str = "Spine does not run programs yet";
 /// The most that is kept of what `gio` says.
 const REASON: u64 = 4096;
+/// Name endings of what runs when opened.
+const PROGRAM_NAMES: [&str; 8] = [
+    "desktop", "appimage", "jar", "msi", "bat", "cmd", "com", "lnk",
+];
 
 /// Opens `path`, or says why not.
 pub fn open(path: &Path) -> Result<(), String> {
@@ -52,23 +56,44 @@ fn open_with(mut gio: Command, path: &Path) -> Result<(), String> {
     })
 }
 
-/// Refuses what could be run: anything with an executable bit and desktop
-/// entries, by the name given or the one a link leads to.
+/// Refuses what would run, and what cannot be read to tell.
 fn check(path: &Path) -> Result<(), String> {
     let error = |e: std::io::Error| format!("{}: {e}", path.display());
-    let real = fs::canonicalize(path).map_err(error)?;
-    let metadata = fs::metadata(&real).map_err(error)?;
-    if !metadata.is_file() {
+    if !fs::metadata(path).map_err(error)?.is_file() {
         return Err(format!("{}: not a file", path.display()));
     }
-    let entry = |path: &Path| {
-        path.extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("desktop"))
-    };
-    if metadata.mode() & 0o111 != 0 || entry(path) || entry(&real) {
+    if is_program(path).map_err(error)? {
         return Err(NO_PROGRAMS.into());
     }
     Ok(())
+}
+
+/// Whether the file at `path` would run when opened: told by its first bytes,
+/// or by its name or that of what a link leads to. The executable bit alone
+/// says nothing, as every file on an NTFS drive has it.
+fn is_program(path: &Path) -> std::io::Result<bool> {
+    let real = fs::canonicalize(path)?;
+    let named = |path: &Path| {
+        path.extension().is_some_and(|extension| {
+            PROGRAM_NAMES
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
+    };
+    if named(path) || named(&real) {
+        return Ok(true);
+    }
+    // Should a pipe have taken the file's place, do not wait for it.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(&real)?;
+    let executable = file.metadata()?.mode() & 0o111 != 0;
+    let mut head = Vec::new();
+    file.take(4).read_to_end(&mut head)?;
+    Ok(head.starts_with(b"\x7fELF")
+        || head.starts_with(b"MZ")
+        || executable && head.starts_with(b"#!"))
 }
 
 /// A file in memory for stderr. The program `gio` starts inherits it, so a pipe
@@ -133,36 +158,83 @@ mod tests {
         );
     }
 
+    fn file(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> std::path::PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
     #[test]
-    fn programs_and_desktop_entries_are_refused_also_through_links() {
+    fn programs_are_refused_also_through_links() {
         let temp = Sample::create().unwrap();
-        let file = |name: &str, mode: u32| {
-            let path = temp.dir().join(name);
-            fs::write(&path, "[Desktop Entry]\n").unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            path
-        };
-        let program = file("program", 0o755);
-        let entry = file("start.desktop", 0o644);
-        let shouting = file("START.DESKTOP", 0o644);
-        let plain = file("plain", 0o644);
-        let link = |to: &Path, name: &str| {
-            let path = temp.dir().join(name);
-            symlink(to, &path).unwrap();
-            path
-        };
-        for path in [
-            link(&program, "photo.jpg"),
-            link(&entry, "notes.txt"),
-            // Named like an entry, whatever it leads to.
-            link(&plain, "link.desktop"),
-            program,
-            entry,
-            shouting,
+        let dir = temp.dir();
+        let mut programs = vec![
+            file(dir, "elf", b"\x7fELF\x02\x01", 0o644),
+            file(dir, "windows.txt", b"MZ\x90\0", 0o644),
+            file(dir, "script", b"#!/bin/sh\n", 0o755),
+        ];
+        for name in [
+            "start.desktop",
+            "START.DESKTOP",
+            "a.AppImage",
+            "a.appimage",
+            "a.jar",
+            "a.MSI",
+            "a.bat",
+            "a.Cmd",
+            "a.com",
+            "a.lnk",
         ] {
-            let asked = open_with(fake(temp.dir(), RECORD), &path);
+            programs.push(file(dir, name, b"text", 0o644));
+        }
+        let plain = file(dir, "plain", b"text", 0o644);
+        let mut paths = Vec::new();
+        for (ix, program) in programs.iter().enumerate() {
+            let link = dir.join(format!("link-{ix}.jpg"));
+            symlink(program, &link).unwrap();
+            paths.push(link);
+        }
+        // Named like an entry, whatever it leads to.
+        let named = dir.join("link.desktop");
+        symlink(&plain, &named).unwrap();
+        paths.push(named);
+        paths.extend(programs);
+        for path in paths {
+            let asked = open_with(fake(dir, RECORD), &path);
             assert_eq!(asked, Err(NO_PROGRAMS.to_string()), "{}", path.display());
         }
+        assert!(!dir.join("fake-gio.args").exists());
+    }
+
+    #[test]
+    fn other_files_open_with_or_without_the_executable_bit() {
+        let temp = Sample::create().unwrap();
+        let dir = temp.dir();
+        for path in [
+            file(dir, "a.pdf", b"%PDF-1.7\n", 0o755),
+            file(dir, "a.png", b"\x89PNG\r\n\x1a\n", 0o755),
+            file(dir, "a.txt", b"words\n", 0o755),
+            file(dir, "script.sh", b"#!/bin/sh\n", 0o644),
+            file(dir, "empty", b"", 0o755),
+            file(dir, "short", b"M", 0o644),
+        ] {
+            let asked = open_with(fake(dir, RECORD), &path);
+            assert_eq!(asked, Ok(()), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_opened_and_says_why() {
+        let temp = Sample::create().unwrap();
+        let path = file(temp.dir(), "locked.txt", b"words", 0o000);
+        // Root reads it all the same.
+        if fs::File::open(&path).is_ok() {
+            return;
+        }
+        let reason = open_with(fake(temp.dir(), RECORD), &path).unwrap_err();
+        assert!(reason.contains("locked.txt"), "{reason}");
+        assert!(reason.contains("ermission denied"), "{reason}");
         assert!(!temp.dir().join("fake-gio.args").exists());
     }
 

@@ -41,6 +41,8 @@ const SELECTED: u32 = 0x3a1810;
 /// The miniature of a document, and the lines on it.
 const PAPER: u32 = 0xedebe4;
 const PAPER_LINES: u32 = 0x5b5a56;
+/// The shape of a folder without pictures to show.
+const FOLDER: u32 = 0x6b6a70;
 /// The size of a row's miniature.
 const MINI: (f32, f32) = (28.0, 20.0);
 /// How long the line at the bottom stays.
@@ -115,6 +117,17 @@ fn item_count(count: usize) -> String {
     format!("{} item{plural}", listing::group(count))
 }
 
+/// What is said of more than one selected row, out of `total`.
+fn selection_text(selected: usize, total: usize, size: mosaic::Size) -> String {
+    let (selected, total) = (listing::group(selected), listing::group(total));
+    let shown = format!("{selected} of {total} selected");
+    if size.over && size.bytes == 0 {
+        shown
+    } else {
+        format!("{shown}, {}", size.text())
+    }
+}
+
 /// What the miniature of a row shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mini {
@@ -157,8 +170,16 @@ impl Mini {
             .justify_center()
             .overflow_hidden();
         match (self, picture) {
-            (Mini::Folder, _) => frame.bg(rgb(FRAME)),
-            (Mini::Picture, Some(picture)) => frame.child(
+            // A block with a tab: not to be taken for a picture still to come.
+            (Mini::Folder, None) => {
+                let colour = rgb(if on_accent { ON_ACCENT } else { FOLDER });
+                frame
+                    .flex_col()
+                    .py(px(1.))
+                    .child(div().w(px(12.)).h(px(4.)).flex_shrink_0().bg(colour))
+                    .child(div().w_full().flex_1().bg(colour))
+            }
+            (Mini::Folder | Mini::Picture, Some(picture)) => frame.child(
                 img(picture.clone())
                     .size_full()
                     .object_fit(ObjectFit::Cover),
@@ -346,6 +367,10 @@ pub struct Shell {
     tile_numbers: Vec<Rc<RefCell<title::Cache>>>,
     /// The visit and revision the mosaic of selected files was made for.
     picked_shown: Option<(u64, u64)>,
+    /// The folders among them are still to be looked into.
+    to_look: bool,
+    /// They are being looked into, one selection at a time.
+    looking: bool,
     /// The miniatures of the rows on screen.
     row_previews: Previews<Arc<RenderImage>>,
     typed: Typed,
@@ -400,6 +425,8 @@ impl Shell {
             previews: Previews::default(),
             tile_numbers: Vec::new(),
             picked_shown: None,
+            to_look: false,
+            looking: false,
             row_previews: Previews::default(),
             typed: Typed::default(),
             message: None,
@@ -812,7 +839,14 @@ impl Shell {
                 self.scanned = None;
                 let made = (tab.visit(), tab.revision());
                 if self.picked_shown != Some(made) {
-                    let picked = Folder::of_rows(tab.picked());
+                    let mut picked = Folder::of_rows(tab.picked());
+                    if let Some((base, Some(before))) = &self.mosaic
+                        && base == tab.path()
+                        && before.picked
+                    {
+                        picked.keep(before);
+                    }
+                    self.to_look = true;
                     self.mosaic = Some((tab.path().to_path_buf(), Some(picked)));
                     self.picked_shown = Some(made);
                 }
@@ -836,6 +870,7 @@ impl Shell {
         // A held arrow key passes folders by; they are not all read.
         if !self.stepping {
             self.scan(window, cx);
+            self.look(window, cx);
         }
 
         let (width, height) = stage_size(window);
@@ -898,7 +933,8 @@ impl Shell {
         }
     }
 
-    /// Asks for the miniatures of the pictures among the rows on screen.
+    /// Asks for the miniatures of the pictures and folders among the rows on
+    /// screen.
     fn row_pictures(&mut self, rows: &[Row], window: &mut Window, cx: &mut Context<Self>) {
         // Made-up rows have no files behind them.
         if self.generated.is_some() {
@@ -917,12 +953,20 @@ impl Shell {
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
         let wanted = rows
             .iter()
-            .filter(|row| row.stat == Stat::Done && Mini::of(row) == Mini::Picture)
+            .filter(|row| {
+                row.stat == Stat::Done && matches!(Mini::of(row), Mini::Picture | Mini::Folder)
+            })
             .map(|row| Wanted {
                 path: folder.join(row.file_name()),
-                len: row.size,
+                // A folder has no size; its time tells when to look again.
+                len: if row.is_dir {
+                    row.modified.unwrap_or(0) as u64
+                } else {
+                    row.size
+                },
                 size: (device(MINI.0), device(MINI.1)),
-                picture: true,
+                // Of a row, what is no picture is a folder.
+                picture: !row.is_dir,
             })
             .collect();
         let (jobs, free) = self.row_previews.want(wanted);
@@ -932,6 +976,40 @@ impl Shell {
         for job in jobs {
             self.preview(job, true, window, cx);
         }
+    }
+
+    /// Looks into the folders of the selection's mosaic, off the UI thread.
+    fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.looking || !self.to_look || !self.mosaic_on {
+            return;
+        }
+        let (Some(made), Some((base, Some(folder)))) = (self.picked_shown, &self.mosaic) else {
+            return;
+        };
+        let (base, names) = (base.clone(), folder.folder_names());
+        self.to_look = false;
+        if names.is_empty() {
+            return;
+        }
+        let tab = self.tabs.active();
+        let rows = tab.rows().and_then(|rows| rows.as_ref().ok());
+        let hidden = rows.is_some_and(|rows| rows.show_hidden());
+        self.looking = true;
+        let look = cx.background_spawn(async move { mosaic::look_into(&base, names, hidden) });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = look.await;
+            this.update(cx, |this, cx| {
+                this.looking = false;
+                // Dropped if the selection has changed meanwhile.
+                if this.picked_shown == Some(made)
+                    && let Some((_, Some(folder))) = &mut this.mosaic
+                {
+                    folder.fill(found);
+                }
+                cx.notify();
+            })
+        })
+        .detach();
     }
 
     /// Reads the wanted folder off the UI thread, one scan at a time.
@@ -1015,7 +1093,13 @@ impl Shell {
         let job = wanted.clone();
         let cache = self.cache_home.clone();
         let load = cx.background_spawn(async move {
-            if job.picture {
+            if of_row && !job.picture {
+                let pictures = mosaic::folder_pictures(&job.path);
+                preview::folder_miniature(&pictures, job.size, &cache)
+                    .map_or(Content::Number, |pixels| {
+                        Content::Picture(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
+                    })
+            } else if job.picture {
                 match preview::load(&job.path, job.size, Quality::Small, &cache) {
                     Ok((_, pixels)) => {
                         let image = RenderImage::new(vec![Frame::new(pixels)]);
@@ -1292,10 +1376,12 @@ impl Shell {
                         .font_weight(FontWeight::BOLD)
                         .child(shown),
                 )
-                .child(div().flex_shrink_0().child(if tile.holds == Some(0) {
-                    "Empty".into()
-                } else {
-                    size
+                .child(div().flex_shrink_0().child(match tile.holds {
+                    Some(0) => "Empty".into(),
+                    Some(count) if tile.picked => item_count(count),
+                    // Not looked into (yet): nothing to count.
+                    None if tile.picked => String::new(),
+                    _ => size,
                 }));
             Some(lid)
         } else {
@@ -1696,13 +1782,13 @@ impl Shell {
         // The accent marks the selected row the keyboard is on.
         let selected = picked && tab.cursor() == Some(ix);
         let kind = Mini::of(row);
-        let preview = (kind == Mini::Picture)
+        let preview = matches!(kind, Mini::Picture | Mini::Folder)
             .then(|| self.row_previews.get(&tab.path().join(row.file_name())))
             .flatten();
         let mini = match preview {
             Some(Content::Picture(picture)) => kind.view(Some(picture), selected),
             // A picture that cannot be read is like any other file.
-            Some(Content::Number) => Mini::Other.view(None, selected),
+            Some(Content::Number) if kind == Mini::Picture => Mini::Other.view(None, selected),
             _ => kind.view(None, selected),
         };
         // A folder has no size, so its name gets that column too.
@@ -2061,8 +2147,23 @@ impl Shell {
                     .child(name.replace(char::is_control, " ")),
             );
         }
-        let rows = self.tabs.active().rows();
-        let count = rows.and_then(|rows| rows.as_ref().ok().map(|rows| item_count(rows.len())));
+        let tab = self.tabs.active();
+        let count = tab.rows().and_then(|rows| rows.as_ref().ok()).map(|rows| {
+            if !tab.several() {
+                return item_count(rows.len());
+            }
+            let mut size = mosaic::Size::default();
+            let mut selected = 0;
+            for row in tab.picked() {
+                selected += 1;
+                if !row.is_dir && row.stat == Stat::Done {
+                    size.bytes += row.size;
+                } else {
+                    size.over = true;
+                }
+            }
+            selection_text(selected, rows.len(), size)
+        });
         div()
             .min_h(px(20.))
             .flex()
@@ -2203,6 +2304,27 @@ mod tests {
         assert_eq!(item_count(1000), "1,000 items");
         assert_eq!(item_count(100_000), "100,000 items");
         assert_eq!(item_count(1_234_567), "1,234,567 items");
+    }
+
+    #[test]
+    fn a_selection_is_told_with_its_size() {
+        let size = |bytes, over| mosaic::Size { bytes, over };
+        let mb = 41 * 1_000_000;
+        let shown = listing::format_size(mb);
+        assert_eq!(
+            selection_text(3, 6, size(mb, false)),
+            format!("3 of 6 selected, {shown}")
+        );
+        // Folders are not counted: there is at least this much.
+        assert_eq!(
+            selection_text(3, 6, size(mb, true)),
+            format!("3 of 6 selected, over {shown}")
+        );
+        assert_eq!(selection_text(2, 6, size(0, true)), "2 of 6 selected");
+        assert_eq!(
+            selection_text(1_000, 2_000, size(0, false)),
+            format!("1,000 of 2,000 selected, {}", listing::format_size(0))
+        );
     }
 
     #[test]

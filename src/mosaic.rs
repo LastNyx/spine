@@ -28,6 +28,13 @@ const PADDING: f32 = 4.0;
 /// Sizes are eased with this power, so that small files stay visible.
 const EASE: f32 = 0.42;
 const SMALLEST: u64 = 300;
+/// The least a selected folder gets of the selection's mosaic; a little over
+/// 12%, as the outer borders lie off the stage.
+const FOLDER_SHARE: f32 = 0.13;
+/// Selected folders that are sure of a tile.
+const SURE_FOLDERS: usize = 7;
+/// Entries of a folder looked through for the pictures of its miniature.
+const MINIATURE_ENTRIES: usize = 2000;
 /// What one folder's size may cost.
 const LIMITS: Limits = Limits {
     entries: 20_000,
@@ -90,11 +97,13 @@ pub struct Folder {
     /// How many there are, and their size together.
     pub count: usize,
     pub bytes: u64,
+    /// These are selected rows, not what a folder holds.
+    pub picked: bool,
 }
 
 impl Folder {
     /// Selected rows, to show as a mosaic of their own. Folders among them are
-    /// not counted: that would read the disk.
+    /// not counted here, as that reads the disk: see `look_into`.
     pub fn of_rows<'a>(rows: impl Iterator<Item = &'a Row>) -> Folder {
         let items: Vec<Item> = rows
             .map(|row| Item {
@@ -107,7 +116,43 @@ impl Folder {
                 inside: None,
             })
             .collect();
-        Folder::of(items.iter(), TILES)
+        let mut picked = Folder::of(items.iter(), items.len());
+        // The folders go first, so that they are not left to the rest.
+        let (mut folders, files): (Vec<Item>, Vec<Item>) = picked
+            .items
+            .into_iter()
+            .partition(|item| item.kind == Kind::Folder);
+        let more = folders.split_off(folders.len().min(SURE_FOLDERS));
+        picked.items = folders.into_iter().chain(files).chain(more).collect();
+        picked.items.truncate(TILES);
+        picked.picked = true;
+        picked
+    }
+
+    /// The names of the folders that have a tile.
+    pub fn folder_names(&self) -> Vec<OsString> {
+        self.items
+            .iter()
+            .filter(|item| item.kind == Kind::Folder)
+            .map(|item| item.name.clone())
+            .collect()
+    }
+
+    /// Takes what was found in folders among the items.
+    pub fn fill(&mut self, found: Vec<Item>) {
+        for found in found {
+            let same = |item: &&mut Item| item.kind == Kind::Folder && item.name == found.name;
+            if let Some(item) = self.items.iter_mut().find(same) {
+                self.bytes = self.bytes - item.bytes() + found.bytes();
+                *item = found;
+            }
+        }
+    }
+
+    /// Takes over what an earlier mosaic of selected rows had found.
+    pub fn keep(&mut self, before: &Folder) {
+        let looked = before.items.iter().filter(|item| item.inside.is_some());
+        self.fill(looked.cloned().collect());
     }
 
     fn of<'a>(all: impl Iterator<Item = &'a Item>, keep: usize) -> Folder {
@@ -117,6 +162,7 @@ impl Folder {
             count: all.len(),
             bytes: all.iter().map(|item| item.bytes()).sum(),
             items: all.into_iter().take(keep).cloned().collect(),
+            picked: false,
         }
     }
 }
@@ -253,7 +299,7 @@ fn count(system: &System, folder: &Path, limits: Limits) -> (Size, Vec<Item>) {
             children[child].inside = Some(Folder {
                 items: pictures,
                 count: holds,
-                bytes: 0,
+                ..Folder::default()
             });
         }
     }
@@ -264,6 +310,71 @@ fn mark_over(children: &mut [Item], of: Option<usize>) {
     if let Some(size) = of.and_then(|of| children[of].size.as_mut()) {
         size.over = true;
     }
+}
+
+/// Counts the folders `names` of the open folder, for the mosaic of selected
+/// rows. Links, and folders in a network or FUSE mount or that cannot be read,
+/// are left out.
+pub fn look_into(open: &Path, names: Vec<OsString>, hidden: bool) -> Vec<Item> {
+    let system = System::current(hidden);
+    let Ok(open) = fs::canonicalize(open) else {
+        return Vec::new();
+    };
+    let look = |name: OsString| {
+        let path = open.join(&name);
+        if system.remote(&path) || !fs::symlink_metadata(&path).ok()?.is_dir() {
+            return None;
+        }
+        // All that is directly in it, however long the size count may take.
+        let count = fs::read_dir(&path)
+            .ok()?
+            .flatten()
+            .filter(|entry| hidden || !is_hidden(&entry.file_name()))
+            .count();
+        let (size, mut children) = self::count(&system, &path, LIMITS);
+        if !hidden {
+            children.retain(|child| !is_hidden(&child.name));
+        }
+        let mut inside = Folder::of(children.iter(), INNER_TILES);
+        inside.count = count;
+        Some(Item {
+            name,
+            kind: Kind::Folder,
+            size: Some(size),
+            inside: Some(inside),
+        })
+    };
+    names.into_iter().filter_map(look).collect()
+}
+
+/// The pictures directly in `folder`, by name, for its miniature. None for a
+/// link, or in a network or FUSE mount.
+pub fn folder_pictures(folder: &Path) -> Vec<PathBuf> {
+    let system = System::current(false);
+    let (Some(parent), Some(name)) = (folder.parent(), folder.file_name()) else {
+        return Vec::new();
+    };
+    // The user opened the parent, so it may be asked where it leads.
+    let Ok(parent) = fs::canonicalize(parent) else {
+        return Vec::new();
+    };
+    let folder = parent.join(name);
+    if system.remote(&folder) || !fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+        return Vec::new();
+    }
+    let Ok(read) = fs::read_dir(&folder) else {
+        return Vec::new();
+    };
+    let mut pictures: Vec<PathBuf> = read
+        .take(MINIATURE_ENTRIES)
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter(|entry| !is_hidden(&entry.file_name()))
+        .map(|entry| entry.path())
+        .filter(|path| stage::is_picture(path))
+        .collect();
+    pictures.sort();
+    pictures
 }
 
 /// Which folder a scan reads.
@@ -436,11 +547,51 @@ pub struct Rect {
 
 /// Squarified treemap: a rectangle for each of `bytes`, in their order, which
 /// together cover `width` by `height`.
-pub fn squarify(bytes: &[u64], width: f32, height: f32) -> Vec<Rect> {
-    let values: Vec<f32> = bytes
-        .iter()
-        .map(|&bytes| (bytes.max(SMALLEST) as f32).powf(EASE))
-        .collect();
+#[cfg(test)]
+fn squarify(bytes: &[u64], width: f32, height: f32) -> Vec<Rect> {
+    let values: Vec<f32> = bytes.iter().map(|&bytes| eased(bytes)).collect();
+    lay_out(&values, width, height)
+}
+
+fn eased(bytes: u64) -> f32 {
+    (bytes.max(SMALLEST) as f32).powf(EASE)
+}
+
+/// Raises the `values` of the folders until each has `FOLDER_SHARE` of them
+/// all, or less if there are too many for that.
+fn raise(values: &mut [f32], folders: &[bool]) {
+    let count = folders.iter().filter(|&&folder| folder).count();
+    let share = FOLDER_SHARE.min(0.96 / count.max(1) as f32);
+    let mut raised = vec![false; values.len()];
+    loop {
+        let (mut others, mut low) = (0.0, 0);
+        for (&value, &raised) in values.iter().zip(&raised) {
+            if raised {
+                low += 1;
+            } else {
+                others += value;
+            }
+        }
+        let least = share * others / (1.0 - share * low as f32);
+        let mut again = false;
+        for ((&value, &folder), raised) in values.iter().zip(folders).zip(&mut raised) {
+            if folder && !*raised && value < least {
+                (*raised, again) = (true, true);
+            }
+        }
+        if !again {
+            for (value, &raised) in values.iter_mut().zip(&raised) {
+                if raised {
+                    *value = least;
+                }
+            }
+            return;
+        }
+    }
+}
+
+/// `squarify` of values that are areas already.
+fn lay_out(values: &[f32], width: f32, height: f32) -> Vec<Rect> {
     let mut order: Vec<usize> = (0..values.len()).collect();
     order.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
     let mut rects = vec![
@@ -540,6 +691,8 @@ pub struct Tile {
     pub pictures: Vec<(OsString, u64)>,
     /// Inside a frame.
     pub inner: bool,
+    /// A selected folder: its lid tells how many it holds.
+    pub picked: bool,
 }
 
 /// Pictures one folder tile shows.
@@ -597,7 +750,13 @@ fn place(folder: &Folder, area: Rect, within: Option<&Path>, tiles: &mut Vec<Til
     if rest > 0 {
         bytes.push(rest_bytes);
     }
-    let rects = squarify(&bytes, area.w, area.h);
+    let mut values: Vec<f32> = bytes.iter().map(|&bytes| eased(bytes)).collect();
+    if folder.picked {
+        let mut folders: Vec<bool> = items.iter().map(|item| item.kind == Kind::Folder).collect();
+        folders.resize(values.len(), false);
+        raise(&mut values, &folders);
+    }
+    let rects = lay_out(&values, area.w, area.h);
     let at = |rect: &Rect| Rect {
         x: area.x + rect.x,
         y: area.y + rect.y,
@@ -612,24 +771,30 @@ fn place(folder: &Folder, area: Rect, within: Option<&Path>, tiles: &mut Vec<Til
         holds: None,
         pictures: Vec::new(),
         inner: within.is_some(),
+        picked: false,
     };
     for (item, rect) in items.iter().zip(&rects) {
         let rect = at(rect);
         let inside = item.inside.as_ref();
-        let framed = within.is_none() && rect.w > FRAME.0 && rect.h > FRAME.1;
+        let roomy = rect.w > FRAME.0 && rect.h > FRAME.1;
+        let framed = within.is_none() && roomy && inside.is_some();
+        // A selected folder has its lid wherever one fits.
+        let lidded = folder.picked && rect.w >= 40.0 && rect.h >= LID + 2.0 * EDGE;
         let face = match item.kind {
             Kind::File => Face::File,
             Kind::Other => Face::Other,
-            Kind::Folder if framed && inside.is_some() => Face::Frame,
+            Kind::Folder if framed || lidded => Face::Frame,
             Kind::Folder => Face::Folder,
         };
         let mut shown = tile(rect, Some(item.name.clone()), face, item.size);
         shown.holds = inside.map(|inside| inside.count);
+        shown.picked = folder.picked && item.kind == Kind::Folder;
         if face == Face::Folder {
             shown.pictures = inside.map(pictures).unwrap_or_default();
         }
         tiles.push(shown);
         if face == Face::Frame
+            && roomy
             && let Some(inside) = inside
         {
             let area = Rect {
@@ -905,6 +1070,104 @@ mod tests {
         assert_eq!(inner("papers").holds, Some(1));
         assert!(inner("papers").pictures.is_empty());
         assert_eq!(inner("none").holds, Some(0));
+    }
+
+    fn row(name: &str, is_dir: bool, size: u64) -> Row {
+        let mut row = Row::new(0, name.into(), is_dir);
+        (row.size, row.stat) = (size, Stat::Done);
+        row
+    }
+
+    #[test]
+    fn a_selected_folder_has_its_share_and_a_lid_among_large_files() {
+        let mut rows: Vec<Row> = (0..5)
+            .map(|i| row(&format!("film {i}"), false, 4_000_000_000))
+            .collect();
+        rows.push(row("folder", true, 0));
+        let picked = Folder::of_rows(rows.iter());
+        for (width, height) in [(878.0, 830.0), (300.0, 900.0), (600.0, 300.0)] {
+            let shown = tiles(&picked, width, height);
+            let folder = shown
+                .iter()
+                .find(|tile| tile.name.as_deref() == Some("folder".as_ref()))
+                .unwrap();
+            let r = folder.rect;
+            let across = (r.x + r.w).min(width) - r.x.max(0.0);
+            let down = (r.y + r.h).min(height) - r.y.max(0.0);
+            let share = across * down / (width * height);
+            assert!((0.12..0.2).contains(&share), "{share}");
+            assert_eq!((folder.face, folder.picked), (Face::Frame, true));
+        }
+    }
+
+    #[test]
+    fn many_selected_folders_stay_in_sight_beside_files() {
+        let mut rows: Vec<Row> = (0..30)
+            .map(|i| row(&format!("film {i:02}"), false, 4_000_000_000))
+            .collect();
+        rows.extend((0..3).map(|i| row(&format!("folder {i}"), true, 0)));
+        let shown = tiles(&Folder::of_rows(rows.iter()), 878.0, 830.0);
+        let framed = shown.iter().filter(|tile| tile.face == Face::Frame);
+        assert_eq!(framed.count(), 3);
+        // Nothing but folders: they share the area.
+        let only = tiles(&Folder::of_rows(rows[30..].iter()), 878.0, 830.0);
+        assert_eq!(only.len(), 3);
+        assert!(only.iter().all(|tile| tile.face == Face::Frame));
+        assert!(
+            only.iter()
+                .all(|tile| tile.rect.w * tile.rect.h > 100_000.0)
+        );
+    }
+
+    #[test]
+    fn selected_folders_are_looked_into() {
+        let temp = Sample::create().unwrap();
+        let root = temp.dir().join("root");
+        file(root.join("folder/a.png"), 30);
+        file(root.join("folder/sub/b"), 70);
+        file(root.join("folder/.hidden"), 5);
+        file(root.join("film"), 10);
+        symlink(root.join("folder"), root.join("link")).unwrap();
+        let rows = [
+            row("folder", true, 0),
+            row("film", false, 10),
+            row("link", true, 0),
+        ];
+        let mut picked = Folder::of_rows(rows.iter());
+        let found = look_into(&root, picked.folder_names(), false);
+        picked.fill(found);
+        let folder = |picked: &Folder, name: &str| {
+            let found = picked.items.iter().find(|item| item.name == name);
+            found.unwrap().clone()
+        };
+        assert_eq!(folder(&picked, "folder").size.unwrap().bytes, 105);
+        assert_eq!(folder(&picked, "folder").inside.unwrap().count, 2);
+        assert_eq!(picked.bytes, 115);
+        // A link is not followed.
+        assert_eq!(folder(&picked, "link").inside, None);
+        // What was found stays when the selection changes.
+        let mut again = Folder::of_rows(rows[..2].iter());
+        again.keep(&picked);
+        assert_eq!(folder(&again, "folder"), folder(&picked, "folder"));
+        assert_eq!(again.bytes, 115);
+    }
+
+    #[test]
+    fn a_folder_row_finds_its_pictures() {
+        let temp = Sample::create().unwrap();
+        let root = temp.dir().join("root");
+        for name in ["b.png", "a.jpg", "notes.txt", ".c.png", "sub/d.png"] {
+            file(root.join("folder").join(name), 1);
+        }
+        symlink(root.join("folder/a.jpg"), root.join("folder/e.jpg")).unwrap();
+        symlink(root.join("folder"), root.join("link")).unwrap();
+        let folder = fs::canonicalize(root.join("folder")).unwrap();
+        assert_eq!(
+            folder_pictures(&root.join("folder")),
+            [folder.join("a.jpg"), folder.join("b.png")]
+        );
+        assert!(folder_pictures(&root.join("link")).is_empty());
+        assert!(folder_pictures(&root.join("gone")).is_empty());
     }
 
     #[test]
