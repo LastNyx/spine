@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::listing::{self, cut_middle};
+use crate::listing::{self, Row, Stat, cut_middle};
 use crate::places;
 use crate::stage::Text;
 
@@ -93,6 +93,23 @@ pub struct Folder {
 }
 
 impl Folder {
+    /// Selected rows, to show as a mosaic of their own. Folders among them are
+    /// not counted: that would read the disk.
+    pub fn of_rows<'a>(rows: impl Iterator<Item = &'a Row>) -> Folder {
+        let items: Vec<Item> = rows
+            .map(|row| Item {
+                name: row.file_name().to_os_string(),
+                kind: if row.is_dir { Kind::Folder } else { Kind::File },
+                size: (!row.is_dir && row.stat == Stat::Done).then_some(Size {
+                    bytes: row.size,
+                    over: false,
+                }),
+                inside: None,
+            })
+            .collect();
+        Folder::of(items.iter(), TILES)
+    }
+
     fn of<'a>(all: impl Iterator<Item = &'a Item>, keep: usize) -> Folder {
         let mut all: Vec<&Item> = all.collect();
         all.sort_by(|a, b| b.bytes().cmp(&a.bytes()).then_with(|| a.name.cmp(&b.name)));

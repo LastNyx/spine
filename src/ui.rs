@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     Context, Decorations, ExternalPaths, FocusHandle, Font, FontWeight, KeyDownEvent, MouseButton,
@@ -23,10 +23,11 @@ use crate::listing::{Date, Key, Row, Stat};
 use crate::mosaic::{self, Content, Face, Folder, Previews, Scan, Tile, Wanted};
 use crate::places::{self, Asking, Place};
 use crate::reader::{Reader, Update};
+use crate::selection::Typed;
 use crate::stage::{Job, Quality, Stage, Target, Text, Travel, View};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
-use crate::{Args, dnd, frame, listing, preview, stage, title, watch};
+use crate::{Args, dnd, frame, listing, open, preview, stage, title, watch};
 
 const BACKGROUND: u32 = 0x0a0a0b;
 const RAISED: u32 = 0x161618;
@@ -34,6 +35,15 @@ const TEXT: u32 = 0xf3f2ef;
 const DIM: u32 = 0xadacb1;
 const ACCENT: u32 = 0xff5a36;
 const ON_ACCENT: u32 = 0x160400;
+/// A selected row that is not the one the keyboard is on.
+const SELECTED: u32 = 0x3a1810;
+/// The miniature of a document, and the lines on it.
+const PAPER: u32 = 0xedebe4;
+const PAPER_LINES: u32 = 0x5b5a56;
+/// The size of a row's miniature.
+const MINI: (f32, f32) = (28.0, 20.0);
+/// How long the line at the bottom stays.
+const MESSAGE_FOR: Duration = Duration::from_secs(5);
 /// A mosaic's tile, and a folder's frame.
 const TILE: u32 = 0x1d1d20;
 const FRAME: u32 = 0x2b2b2f;
@@ -102,6 +112,77 @@ fn item_count(count: usize) -> String {
     format!("{count} item{}", if count == 1 { "" } else { "s" })
 }
 
+/// What the miniature of a row shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mini {
+    Folder,
+    Picture,
+    /// A document or text, told by its name alone.
+    Paper,
+    Other,
+}
+
+impl Mini {
+    fn of(row: &Row) -> Mini {
+        const DOCUMENTS: [&str; 34] = [
+            "c", "conf", "cpp", "css", "csv", "doc", "docx", "h", "html", "ini", "java", "js",
+            "json", "log", "md", "odp", "ods", "odt", "pdf", "ppt", "pptx", "py", "rs", "rtf",
+            "sh", "tex", "toml", "ts", "txt", "xls", "xlsx", "xml", "yaml", "yml",
+        ];
+        let path = Path::new(row.file_name());
+        if row.is_dir {
+            Mini::Folder
+        } else if stage::is_picture(path) {
+            Mini::Picture
+        } else if path.extension().is_some_and(|extension| {
+            DOCUMENTS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        }) {
+            Mini::Paper
+        } else {
+            Mini::Other
+        }
+    }
+
+    fn view(self, picture: Option<&Arc<RenderImage>>, on_accent: bool) -> gpui::Div {
+        let frame = div()
+            .w(px(MINI.0))
+            .h(px(MINI.1))
+            .flex_shrink_0()
+            .flex()
+            .justify_center()
+            .overflow_hidden();
+        match (self, picture) {
+            (Mini::Folder, _) => frame.bg(rgb(FRAME)),
+            (Mini::Picture, Some(picture)) => frame.child(
+                img(picture.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            ),
+            // Not loaded yet.
+            (Mini::Picture, None) => frame.bg(rgb(RAISED)),
+            (Mini::Paper, _) => frame.child(
+                div()
+                    .w(px(16.))
+                    .h_full()
+                    .py(px(4.))
+                    .px(px(3.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .bg(rgb(PAPER))
+                    .children((0..3).map(|_| div().h(px(1.)).bg(rgb(PAPER_LINES)))),
+            ),
+            (Mini::Other, _) => {
+                frame
+                    .border_2()
+                    .border_color(rgb(if on_accent { ON_ACCENT } else { DIM }))
+            }
+        }
+    }
+}
+
 /// The file a row drags.
 struct RowDrag {
     path: PathBuf,
@@ -143,10 +224,23 @@ fn crumbs(path: &Path) -> Vec<(PathBuf, String)> {
     crumbs
 }
 
+/// Where a key moves the cursor.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Command {
+enum Motion {
     Up,
     Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Command {
+    /// With `true`, the selection stretches along.
+    Move(Motion, bool),
+    SelectAll,
+    SelectNone,
     Open,
     Parent,
     Back,
@@ -172,8 +266,14 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
         (false, true, "up") | (false, false, "backspace") => Command::Parent,
         (false, false, "f5") => Command::Reload,
         (false, false, "enter") => Command::Open,
-        (false, false, "up") => Command::Up,
-        (false, false, "down") => Command::Down,
+        (false, false, "up") => Command::Move(Motion::Up, shift),
+        (false, false, "down") => Command::Move(Motion::Down, shift),
+        (false, false, "pageup") => Command::Move(Motion::PageUp, shift),
+        (false, false, "pagedown") => Command::Move(Motion::PageDown, shift),
+        (false, false, "home") => Command::Move(Motion::Home, shift),
+        (false, false, "end") => Command::Move(Motion::End, shift),
+        (true, false, "a") if !shift => Command::SelectAll,
+        (false, false, "escape") => Command::SelectNone,
         _ => return None,
     })
 }
@@ -236,6 +336,14 @@ pub struct Shell {
     tiles: Vec<Tile>,
     previews: Previews<Arc<RenderImage>>,
     tile_numbers: Vec<Rc<RefCell<title::Cache>>>,
+    /// The visit and revision the mosaic of selected files was made for.
+    picked_shown: Option<(u64, u64)>,
+    /// The miniatures of the rows on screen.
+    row_previews: Previews<Arc<RenderImage>>,
+    typed: Typed,
+    /// The line at the bottom, and how many there have been.
+    message: Option<SharedString>,
+    messages: u64,
 }
 
 impl Shell {
@@ -280,6 +388,11 @@ impl Shell {
             tiles: Vec::new(),
             previews: Previews::default(),
             tile_numbers: Vec::new(),
+            picked_shown: None,
+            row_previews: Previews::default(),
+            typed: Typed::default(),
+            message: None,
+            messages: 0,
         };
         if args.sample {
             shell.sample = Some(shell.tabs.active().path().to_path_buf());
@@ -567,6 +680,13 @@ impl Shell {
         let Some(rows) = tab.rows() else {
             return;
         };
+        // Several files are shown as a mosaic, by `sync_mosaic`.
+        if tab.several() {
+            for job in self.stage.want(Target::Nothing, Vec::new(), self.stepping) {
+                self.start(job, window, cx);
+            }
+            return;
+        }
         let row = tab
             .selected()
             .and_then(|ix| rows.as_ref().ok().and_then(|rows| rows.get(ix)));
@@ -610,11 +730,27 @@ impl Shell {
         let folder = match row {
             Some(row) => row.is_dir,
             // The open folder waits until it is read.
-            None if tab.reading() => return,
+            None if tab.reading() && !tab.several() => return,
             None => true,
         };
+        let several = tab.several();
+        // A mosaic of selected files is no folder's: it goes at once.
+        if !several && self.picked_shown.take().is_some() {
+            self.mosaic = None;
+        }
         // Made-up rows have no folder behind them.
         match rows {
+            Ok(_) if several => {
+                self.mosaic_on = self.generated.is_none();
+                self.scan_wanted = None;
+                self.scanned = None;
+                let made = (tab.visit(), tab.revision());
+                if self.picked_shown != Some(made) {
+                    let picked = Folder::of_rows(tab.picked());
+                    self.mosaic = Some((tab.path().to_path_buf(), Some(picked)));
+                    self.picked_shown = Some(made);
+                }
+            }
             Ok(rows) if folder && self.generated.is_none() => {
                 self.mosaic_on = true;
                 self.scan_wanted = Some(mosaic::Key {
@@ -676,7 +812,35 @@ impl Shell {
             cx.drop_image(image, Some(window));
         }
         for job in jobs {
-            self.preview(job, window, cx);
+            self.preview(job, false, window, cx);
+        }
+    }
+
+    /// Asks for the miniatures of the pictures among the rows on screen.
+    fn row_pictures(&mut self, rows: &[Row], window: &mut Window, cx: &mut Context<Self>) {
+        // Made-up rows have no files behind them.
+        if self.generated.is_some() {
+            return;
+        }
+        let folder = self.tabs.active().path();
+        let scale = window.scale_factor();
+        let device = |length: f32| (length * scale).round().max(1.0) as u32;
+        let wanted = rows
+            .iter()
+            .filter(|row| row.stat == Stat::Done && Mini::of(row) == Mini::Picture)
+            .map(|row| Wanted {
+                path: folder.join(row.file_name()),
+                len: row.size,
+                size: (device(MINI.0), device(MINI.1)),
+                picture: true,
+            })
+            .collect();
+        let (jobs, free) = self.row_previews.want(wanted);
+        for image in free {
+            cx.drop_image(image, Some(window));
+        }
+        for job in jobs {
+            self.preview(job, true, window, cx);
         }
     }
 
@@ -750,8 +914,14 @@ impl Shell {
         .detach();
     }
 
-    /// Loads the preview of one tile off the UI thread.
-    fn preview(&mut self, wanted: Wanted, window: &mut Window, cx: &mut Context<Self>) {
+    /// Loads the preview of one tile, or of a row, off the UI thread.
+    fn preview(
+        &mut self,
+        wanted: Wanted,
+        of_row: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let job = wanted.clone();
         let cache = self.cache_home.clone();
         let load = cx.background_spawn(async move {
@@ -774,7 +944,12 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let content = load.await;
             this.update_in(cx, |this, window, cx| {
-                if let Some(image) = this.previews.finish(&wanted, content) {
+                let previews = if of_row {
+                    &mut this.row_previews
+                } else {
+                    &mut this.previews
+                };
+                if let Some(image) = previews.finish(&wanted, content) {
                     cx.drop_image(image, Some(window));
                 }
                 cx.notify();
@@ -1209,20 +1384,83 @@ impl Shell {
         }
     }
 
-    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if let Some(ix) = self.tabs.step(delta) {
+    /// Moves the cursor with the keyboard and brings it into view.
+    fn travel_to(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
+        let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+        // One row stays in sight from page to page.
+        let page = ((f32::from(height) / ROW_HEIGHT) as isize - 1).max(1);
+        let delta = match motion {
+            Motion::Up => -1,
+            Motion::Down => 1,
+            Motion::PageUp => -page,
+            Motion::PageDown => page,
+            Motion::Home | Motion::End => 0,
+        };
+        let ix = match motion {
+            Motion::Home => self.tabs.go_end(false, extend),
+            Motion::End => self.tabs.go_end(true, extend),
+            _ if extend => self.tabs.extend_step(delta),
+            _ => self.tabs.step(delta),
+        };
+        if let Some(ix) = ix {
             self.stepped(cx);
-            self.shown = self.handle_of;
-            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
-            cx.notify();
+            self.show_row(ix, cx);
         }
+    }
+
+    fn show_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.shown = self.handle_of;
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Enters the selected folder, or opens the selected file.
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut file = None;
+        self.change(window, cx, |tabs| file = tabs.open_selected());
+        // Made-up rows have no files behind them.
+        let Some(path) = file.filter(|_| self.generated.is_none()) else {
+            return;
+        };
+        let run = cx.background_spawn(async move { open::open(&path) });
+        cx.spawn(async move |this, cx| {
+            if let Err(reason) = run.await {
+                this.update(cx, |this, cx| this.say(&reason, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Shows `text` in the line at the bottom for a while.
+    fn say(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.message = Some(text.replace(char::is_control, " ").into());
+        self.messages += 1;
+        let said = self.messages;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MESSAGE_FOR).await;
+            this.update(cx, |this, cx| {
+                if this.messages == said {
+                    this.message = None;
+                    cx.notify();
+                }
+            })
+        })
+        .detach();
     }
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
-            Command::Up => self.step(-1, cx),
-            Command::Down => self.step(1, cx),
-            Command::Open => self.change(window, cx, Tabs::open_selected),
+            Command::Move(motion, extend) => self.travel_to(motion, extend, cx),
+            Command::SelectAll => {
+                self.tabs.select_all();
+                cx.notify();
+            }
+            Command::SelectNone => {
+                self.tabs.select_none();
+                cx.notify();
+            }
+            Command::Open => self.open_selected(window, cx),
             Command::Parent => self.change(window, cx, Tabs::up),
             Command::Back => self.change(window, cx, |tabs| {
                 tabs.back();
@@ -1245,6 +1483,15 @@ impl Shell {
         let held = event.keystroke.modifiers;
         if let Some(command) = command(key, held.control, held.alt, held.shift) {
             self.run(command, window, cx);
+        } else if !(held.control || held.alt || held.platform)
+            && let Some(text) = &event.keystroke.key_char
+            && !text.is_empty()
+            && !text.chars().any(char::is_control)
+        {
+            let prefix = self.typed.push(text, Instant::now());
+            if let Some(ix) = self.tabs.jump(prefix) {
+                self.show_row(ix, cx);
+            }
         }
     }
 
@@ -1273,7 +1520,20 @@ impl Shell {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let selected = self.tabs.active().selected() == Some(ix);
+        let tab = self.tabs.active();
+        let picked = tab.is_picked(row.file_name());
+        // The accent marks the selected row the keyboard is on.
+        let selected = picked && tab.cursor() == Some(ix);
+        let kind = Mini::of(row);
+        let preview = (kind == Mini::Picture)
+            .then(|| self.row_previews.get(&tab.path().join(row.file_name())))
+            .flatten();
+        let mini = match preview {
+            Some(Content::Picture(picture)) => kind.view(Some(picture), selected),
+            // A picture that cannot be read is like any other file.
+            Some(Content::Number) => Mini::Other.view(None, selected),
+            _ => kind.view(None, selected),
+        };
         // A folder has no size, so its name gets that column too.
         let size = (!row.is_dir).then(|| match row.stat {
             Stat::Done => listing::format_size(row.size),
@@ -1285,7 +1545,7 @@ impl Shell {
             .zip(now)
             .map_or_else(String::new, |(then, now)| listing::format_date(then, now));
         let taken = size.as_ref().map_or(0.0, |_| ROW_GAP + SIZE_COLUMN) + ROW_GAP + DATE_COLUMN;
-        let room = COLUMN - ROW_LEFT - ROW_RIGHT - taken;
+        let room = COLUMN - ROW_LEFT - ROW_RIGHT - MINI.0 - ROW_GAP - taken;
         let id = row.id;
         let face = if row.is_dir {
             font("Spine Text").bold()
@@ -1327,7 +1587,8 @@ impl Shell {
             .items_center()
             .gap(px(ROW_GAP))
             .when(selected, |d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
-            .when(!selected, |d| d.hover(|d| d.bg(rgb(RAISED))))
+            .when(picked && !selected, |d| d.bg(rgb(SELECTED)))
+            .when(!picked, |d| d.hover(|d| d.bg(rgb(RAISED))))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1336,14 +1597,19 @@ impl Shell {
                     let Some(ix) = tab.index_of(id).filter(|_| tab.visit() == visit) else {
                         return;
                     };
-                    this.tabs.select(ix);
                     // Used where it is: do not move it later.
                     this.shown = Some(visit);
-                    if event.click_count == 2 {
-                        this.change(window, cx, Tabs::open_selected);
+                    if event.modifiers.control {
+                        this.tabs.toggle(ix);
+                    } else if event.modifiers.shift {
+                        this.tabs.extend_to(ix);
                     } else {
-                        cx.notify();
+                        this.tabs.select(ix);
+                        if event.click_count == 2 {
+                            this.open_selected(window, cx);
+                        }
                     }
+                    cx.notify();
                 }),
             )
             .on_mouse_down(
@@ -1355,6 +1621,7 @@ impl Shell {
                     }
                 }),
             )
+            .child(mini)
             .child(
                 div()
                     .flex_1()
@@ -1441,6 +1708,11 @@ impl Shell {
                         move |this: &mut Self, range: std::ops::Range<usize>, window, cx| {
                             // Their sizes are read before the others'.
                             this.tabs.want(range.clone());
+                            // The list also asks for its first row alone, to
+                            // measure it: that is not what is on screen.
+                            if range != (0..1) || rows.len() == 1 {
+                                this.row_pictures(&rows[range.clone()], window, cx);
+                            }
                             let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
                             let now = now.and_then(|now| Date::local(now.as_secs() as i64));
                             range
@@ -1695,7 +1967,17 @@ impl Render for Shell {
                                     .child(title::title(title, self.title_cache.clone(), TEXT)),
                             )
                             .child(self.columns(cx))
-                            .child(div().flex_1().min_h_0().child(self.list(cx))),
+                            .child(div().flex_1().min_h_0().child(self.list(cx)))
+                            .children(self.message.clone().map(|message| {
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(ROW_LEFT))
+                                    .py(px(10.))
+                                    .bg(rgb(TEXT))
+                                    .text_color(rgb(BACKGROUND))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(message)
+                            })),
                     )
                     .child(self.stage_area(window, cx)),
             )
@@ -1715,6 +1997,17 @@ mod tests {
             "Documents"
         );
         assert_eq!(folder_name(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn rows_get_the_miniature_of_their_kind() {
+        let mini = |name: &str, is_dir| Mini::of(&Row::new(0, name.into(), is_dir));
+        assert_eq!(mini("photos.jpg", true), Mini::Folder);
+        assert_eq!(mini("a.JPG", false), Mini::Picture);
+        assert_eq!(mini("notes.MD", false), Mini::Paper);
+        assert_eq!(mini("report.pdf", false), Mini::Paper);
+        assert_eq!(mini("disk.iso", false), Mini::Other);
+        assert_eq!(mini("README", false), Mini::Other);
     }
 
     #[test]
@@ -1740,8 +2033,21 @@ mod tests {
         assert_eq!(plain("backspace"), Some(Command::Parent));
         assert_eq!(plain("enter"), Some(Command::Open));
         assert_eq!(plain("f5"), Some(Command::Reload));
-        assert_eq!(plain("up"), Some(Command::Up));
-        assert_eq!(plain("down"), Some(Command::Down));
+        for (key, motion) in [
+            ("up", Motion::Up),
+            ("down", Motion::Down),
+            ("pageup", Motion::PageUp),
+            ("pagedown", Motion::PageDown),
+            ("home", Motion::Home),
+            ("end", Motion::End),
+        ] {
+            assert_eq!(plain(key), Some(Command::Move(motion, false)), "{key}");
+            let shifted = command(key, false, false, true);
+            assert_eq!(shifted, Some(Command::Move(motion, true)), "{key}");
+        }
+        assert_eq!(ctrl("a", false), Some(Command::SelectAll));
+        assert_eq!(plain("escape"), Some(Command::SelectNone));
+        assert_eq!(plain("a"), None);
         for key in ["t", "w", "tab", "left"] {
             assert_eq!(plain(key), None, "{key}");
         }

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::listing::{self, Key, Listing, Order, Row, Stat};
 use crate::reader::{Ticket, Update};
+use crate::selection::{self, Selection};
 use crate::watch::Change;
 
 /// Height of one row of the list.
@@ -23,16 +24,20 @@ pub type Rows = Result<Listing, String>;
 #[derive(Clone, Debug)]
 struct Place {
     path: PathBuf,
-    selected: Option<OsString>,
+    selection: Selection,
     /// `None` until the list has been looked at: show the selection.
     scroll: Option<f32>,
 }
 
 impl Place {
     fn new(path: PathBuf, selected: Option<OsString>) -> Self {
+        let mut selection = Selection::default();
+        if let Some(name) = selected {
+            selection.only(name);
+        }
         Place {
             path,
-            selected,
+            selection,
             scroll: None,
         }
     }
@@ -45,8 +50,14 @@ pub struct Tab {
     visit: u64,
     /// `None` until the first batch.
     rows: Option<Rows>,
-    /// Where the selected name is in `rows`.
+    /// Where the one file to show is in `rows`.
     selected: Option<usize>,
+    /// Where the keyboard is.
+    cursor: Option<usize>,
+    /// How many of `rows` are selected.
+    count: usize,
+    /// Goes up whenever the selected rows or what is known of them may have.
+    revision: u64,
     ticket: Arc<Ticket>,
     /// A remembered scroll position waits until the whole list is back.
     hold: bool,
@@ -88,7 +99,32 @@ impl Tab {
 
     /// The selected name, whether or not it has arrived.
     pub fn selected_name(&self) -> Option<&OsStr> {
-        self.place.selected.as_deref()
+        self.place.selection.lead()
+    }
+
+    pub fn is_picked(&self, name: &OsStr) -> bool {
+        self.place.selection.contains(name)
+    }
+
+    pub fn cursor(&self) -> Option<usize> {
+        self.cursor
+    }
+
+    /// Whether more than one row is selected.
+    pub fn several(&self) -> bool {
+        self.count > 1
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The selected rows, in the order shown.
+    pub fn picked(&self) -> impl Iterator<Item = &Row> {
+        let selection = &self.place.selection;
+        self.list()
+            .iter()
+            .filter(|row| selection.contains(row.file_name()))
     }
 
     pub fn index_of(&self, id: u32) -> Option<usize> {
@@ -109,15 +145,42 @@ impl Tab {
     pub fn holding(&self) -> bool {
         self.hold
             || (self.place.scroll.is_none()
-                && self.place.selected.is_some()
+                && self.selected_name().is_some()
                 && self.selected.is_none()
                 && self.reading())
     }
 
+    /// Finds the selection in the rows again.
     fn reselect(&mut self) {
-        let name = self.place.selected.as_deref();
-        self.selected =
-            name.and_then(|name| self.list().iter().position(|row| row.file_name() == name));
+        let selection = &self.place.selection;
+        let (mut cursor, mut only, mut count) = (None, None, 0);
+        if selection.cursor().is_some() || selection.len() > 0 {
+            for (ix, row) in self.list().iter().enumerate() {
+                let name = row.file_name();
+                if selection.cursor() == Some(name) {
+                    cursor = Some(ix);
+                }
+                if selection.contains(name) {
+                    only = Some(ix);
+                    count += 1;
+                }
+            }
+        }
+        let on_cursor = selection
+            .cursor()
+            .is_some_and(|name| selection.contains(name));
+        self.selected = match count {
+            _ if on_cursor && cursor.is_some() => cursor,
+            1 => only,
+            _ => None,
+        };
+        (self.cursor, self.count) = (cursor, count);
+        self.revision += 1;
+    }
+
+    fn unselect(&mut self) {
+        (self.selected, self.cursor, self.count) = (None, None, 0);
+        self.revision += 1;
     }
 
     /// Applies a change made on disk. A selected file that is `gone` passes the
@@ -130,13 +193,23 @@ impl Tab {
         change: impl FnOnce(&mut Listing),
     ) {
         let list = self.list();
-        if let Some(ix) = self.selected
-            && list.get(ix).is_some_and(&gone)
-        {
+        let name = |row: &Row| row.file_name().to_os_string();
+        let neighbour = self.cursor.filter(|&ix| list.get(ix).is_some_and(&gone));
+        let neighbour = neighbour.and_then(|ix| {
             let mut others = list[ix + 1..].iter().chain(list[..ix].iter().rev());
-            let neighbour = others.find(|row| !gone(row));
-            self.place.selected = neighbour.map(|row| row.file_name().to_os_string());
-        }
+            others.find(|row| !gone(row)).map(name)
+        });
+        let selection = &self.place.selection;
+        let lost: Vec<OsString> = list
+            .iter()
+            .filter(|row| {
+                let marked = selection.cursor() == Some(row.file_name())
+                    || selection.contains(row.file_name());
+                marked && gone(row)
+            })
+            .map(name)
+            .collect();
+        self.place.selection.vanish(&lost, neighbour);
         let anchor = self.place.scroll.filter(|&at| at > 0.0 && !self.hold);
         let anchor = anchor.and_then(|at| {
             let first = (at / ROW_HEIGHT) as usize;
@@ -268,7 +341,7 @@ impl Tabs {
             Ok(update) => update,
             Err(error) => {
                 tab.rows = Some(Err(error));
-                tab.selected = None;
+                tab.unselect();
                 tab.hold = false;
                 return true;
             }
@@ -341,7 +414,7 @@ impl Tabs {
             }
             Change::Reread(Err(error)) => {
                 tab.rows = Some(Err(error));
-                tab.selected = None;
+                tab.unselect();
             }
         }
         true
@@ -396,7 +469,7 @@ impl Tabs {
         tab.ticket = Arc::default();
         tab.hold = tab.place.scroll.is_some();
         tab.rows = None;
-        tab.selected = None;
+        tab.unselect();
         self.reads.push((tab.visit, tab.place.path.clone()));
     }
 
@@ -408,6 +481,9 @@ impl Tabs {
             visit: 0,
             rows: None,
             selected: None,
+            cursor: None,
+            count: 0,
+            revision: 0,
             ticket: Arc::default(),
             hold: false,
         };
@@ -464,12 +540,58 @@ impl Tabs {
         true
     }
 
+    /// Selects row `ix` and nothing else.
     pub fn select(&mut self, ix: usize) {
         let tab = self.active_mut();
-        if let Some(row) = tab.list().get(ix) {
-            tab.place.selected = Some(row.file_name().to_os_string());
-            tab.selected = Some(ix);
+        let Some(row) = tab.list().get(ix) else {
+            return;
+        };
+        let name = row.file_name().to_os_string();
+        tab.place.selection.only(name);
+        // Known without looking through the rows.
+        (tab.selected, tab.cursor, tab.count) = (Some(ix), Some(ix), 1);
+        tab.revision += 1;
+    }
+
+    /// Adds row `ix` to the selection, or takes it out.
+    pub fn toggle(&mut self, ix: usize) {
+        let tab = self.active_mut();
+        let Some(row) = tab.list().get(ix) else {
+            return;
+        };
+        let name = row.file_name().to_os_string();
+        tab.place.selection.toggle(name);
+        tab.reselect();
+    }
+
+    /// Selects from where the range started to row `ix`.
+    pub fn extend_to(&mut self, ix: usize) {
+        let tab = self.active_mut();
+        if let Some(Ok(rows)) = &tab.rows {
+            tab.place.selection.extend(rows, ix);
+            tab.reselect();
         }
+    }
+
+    pub fn select_all(&mut self) {
+        let tab = self.active_mut();
+        if let Some(Ok(rows)) = &tab.rows {
+            tab.place.selection.all(rows);
+            tab.reselect();
+        }
+    }
+
+    pub fn select_none(&mut self) {
+        let tab = self.active_mut();
+        tab.place.selection.none();
+        tab.reselect();
+    }
+
+    /// Selects the first row whose name starts with `prefix`, and returns it.
+    pub fn jump(&mut self, prefix: &str) -> Option<usize> {
+        let ix = selection::starting_with(self.active().list(), prefix)?;
+        self.select(ix);
+        Some(ix)
     }
 
     /// Selects `name` in `folder`, opening that folder first if it is not the
@@ -489,8 +611,28 @@ impl Tabs {
     /// Moves the selection `delta` rows and returns where it is now.
     pub fn step(&mut self, delta: isize) -> Option<usize> {
         let tab = self.active();
-        let ix = listing::step(tab.selected, delta, tab.list().len())?;
+        let ix = listing::step(tab.cursor, delta, tab.list().len())?;
         self.select(ix);
+        Some(ix)
+    }
+
+    /// Moves `delta` rows, selecting all from where the range started.
+    pub fn extend_step(&mut self, delta: isize) -> Option<usize> {
+        let tab = self.active();
+        let ix = listing::step(tab.cursor, delta, tab.list().len())?;
+        self.extend_to(ix);
+        Some(ix)
+    }
+
+    /// Goes to the first or the `last` row, `extend`ing the selection or not.
+    pub fn go_end(&mut self, last: bool, extend: bool) -> Option<usize> {
+        let end = self.active().list().len().checked_sub(1)?;
+        let ix = if last { end } else { 0 };
+        if extend {
+            self.extend_to(ix);
+        } else {
+            self.select(ix);
+        }
         Some(ix)
     }
 
@@ -522,12 +664,17 @@ impl Tabs {
         tab.hold = false;
     }
 
-    /// Enters the selected row, if it is a folder.
-    pub fn open_selected(&mut self) {
+    /// Enters the selected row, if it is a folder; a file's path is returned,
+    /// to be opened.
+    pub fn open_selected(&mut self) -> Option<PathBuf> {
         let tab = self.active();
-        if let Some(path) = tab.selected.and_then(|ix| tab.folder(ix)) {
+        let ix = tab.selected?;
+        if let Some(path) = tab.folder(ix) {
             self.navigate(path);
+            return None;
         }
+        let row = tab.list().get(ix)?;
+        Some(tab.place.path.join(row.file_name()))
     }
 
     /// Opens the folder at row `ix` in a new last tab, staying on this one.
@@ -1070,6 +1217,63 @@ mod tests {
         tabs.apply(visit, Ok(listed));
         assert!(!tabs.active().holding());
         assert_eq!(tabs.active().scroll(), Some(ROW_HEIGHT));
+    }
+
+    fn picked(tabs: &Tabs) -> Vec<&str> {
+        tabs.active()
+            .picked()
+            .map(|row| row.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_selection_survives_streaming_sorting_and_a_vanished_file() {
+        let (mut tabs, visit) = five(1);
+        tabs.toggle(3);
+        tabs.apply(visit, batch(5, &["a0", "c0"]));
+        assert_eq!(picked(&tabs), ["b", "d"]);
+        assert!(tabs.active().several());
+        tabs.sort_by(Key::Name);
+        assert_eq!(picked(&tabs), ["d", "b"]);
+        // From "d", toggled last, up to the top of the new order: e d.
+        tabs.extend_to(0);
+        assert_eq!(picked(&tabs), ["e", "d"]);
+        tabs.apply_change(visit, change(&["e"], &[]));
+        assert_eq!(picked(&tabs), ["d"]);
+        assert!(!tabs.active().several());
+        assert_eq!(tabs.active().selected_name(), Some("d".as_ref()));
+    }
+
+    #[test]
+    fn keys_move_and_stretch_the_selection() {
+        let (mut tabs, _) = five(2);
+        assert_eq!(tabs.extend_step(1), Some(3));
+        assert_eq!(tabs.extend_step(1), Some(4));
+        assert_eq!(picked(&tabs), ["c", "d", "e"]);
+        assert_eq!(tabs.go_end(false, true), Some(0));
+        assert_eq!(picked(&tabs), ["a", "b", "c"]);
+        assert_eq!(tabs.step(3), Some(3));
+        assert_eq!(picked(&tabs), ["d"]);
+        assert_eq!(tabs.go_end(true, false), Some(4));
+        tabs.select_all();
+        assert_eq!(picked(&tabs).len(), 5);
+        tabs.select_none();
+        assert!(picked(&tabs).is_empty());
+        assert_eq!(tabs.active().selected(), None);
+        // The cursor is still on the last row.
+        assert_eq!(tabs.step(-1), Some(3));
+        assert_eq!(tabs.jump("b"), Some(1));
+        assert_eq!(picked(&tabs), ["b"]);
+    }
+
+    #[test]
+    fn enter_on_a_file_hands_back_its_path() {
+        let mut tabs = Tabs::new("/a".into());
+        let (visit, _) = tabs.take_reads().remove(0);
+        tabs.finish_read(visit, Ok(vec![row("file", false)]));
+        assert_eq!(tabs.open_selected(), None);
+        tabs.select(0);
+        assert_eq!(tabs.open_selected(), Some("/a/file".into()));
     }
 
     #[test]
