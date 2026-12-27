@@ -4661,6 +4661,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "notify",
+ "rustix",
  "skrifa 0.40.0",
 ]
 

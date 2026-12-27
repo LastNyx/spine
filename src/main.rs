@@ -2,6 +2,7 @@ mod bench;
 mod dnd;
 mod frame;
 mod listing;
+mod places;
 mod reader;
 mod stage;
 mod tabs;

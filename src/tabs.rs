@@ -523,6 +523,11 @@ impl Tabs {
         }
     }
 
+    /// Opens `path` in a new last tab, staying on this one.
+    pub fn open_path_in_background(&mut self, path: PathBuf) {
+        self.insert(self.tabs.len(), Place::new(path, None));
+    }
+
     /// Opens the current folder again, in a new tab next to this one.
     pub fn duplicate(&mut self) {
         let place = self.active().place.clone();
@@ -669,6 +674,15 @@ mod tests {
 
     fn path(tabs: &Tabs) -> &Path {
         tabs.active().path()
+    }
+
+    #[test]
+    fn a_path_opens_in_a_background_tab() {
+        let mut tabs = Tabs::new("/a".into());
+        tabs.open_path_in_background("/mnt/data".into());
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(path(&tabs), Path::new("/a"));
+        assert_eq!(tabs.tabs()[1].path(), Path::new("/mnt/data"));
     }
 
     #[test]

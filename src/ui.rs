@@ -1,11 +1,12 @@
 //! The window's views.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     Context, Decorations, ExternalPaths, FocusHandle, Font, FontWeight, KeyDownEvent, MouseButton,
@@ -19,6 +20,7 @@ use crate::bench::{
     Bench, OpenBench, Painted, StageBench, bench_frame, open_bench_frame, stage_bench_frame,
 };
 use crate::listing::{Date, Key, Row, Stat};
+use crate::places::{self, Asking, Place};
 use crate::reader::{Reader, Update};
 use crate::stage::{Picture, Stage, Target, View};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
@@ -33,7 +35,11 @@ const ACCENT: u32 = 0xff5a36;
 const ON_ACCENT: u32 = 0x160400;
 /// Paths the drop list shows before it only counts.
 const DROPPED_SHOWN: usize = 100;
-/// Width of the left column.
+/// Width of the places column.
+const PLACES: f32 = 132.0;
+/// How often the free space of the drives is asked for.
+const SPACE_EVERY: Duration = Duration::from_secs(30);
+/// Width of the files column.
 const COLUMN: f32 = 430.0;
 const TAB_PADDING: f32 = 10.0;
 const TAB_TEXT: f32 = 13.0;
@@ -183,6 +189,10 @@ pub struct Shell {
     strip: Strip,
     /// A press on the top row that becomes a window move if the pointer moves.
     moving: bool,
+    places: Vec<Place>,
+    /// Free bytes of the drives that have answered.
+    free: HashMap<PathBuf, u64>,
+    asking: Asking,
 }
 
 impl Shell {
@@ -210,6 +220,9 @@ impl Shell {
             bench_stage: args.bench_stage,
             strip: Strip::default(),
             moving: false,
+            places: Vec::new(),
+            free: HashMap::new(),
+            asking: Asking::default(),
         };
         if args.sample {
             shell.sample = Some(shell.tabs.active().path().to_path_buf());
@@ -218,7 +231,134 @@ impl Shell {
             open_bench_frame(cx.entity(), OpenBench::starting_now(), window);
         }
         shell.start_reads(window, cx);
+        shell.follow_places(cx);
         shell
+    }
+
+    /// Keeps the places column and its free space up to date.
+    fn follow_places(&self, cx: &mut Context<Self>) {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|config| config.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        let feed = places::follow(home, config);
+        cx.spawn(async move |this, cx| {
+            loop {
+                let places = feed.next().await;
+                let updated = this.update(cx, |this, cx| {
+                    this.free
+                        .retain(|path, _| places.iter().any(|place| place.path == *path));
+                    this.places = places;
+                    this.measure(cx);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SPACE_EVERY).await;
+                if this.update(cx, |this, cx| this.measure(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Asks every drive for its free space, off the UI thread.
+    fn measure(&self, cx: &mut Context<Self>) {
+        for drive in self.places.iter().filter(|place| place.drive) {
+            let (asking, path) = (self.asking.clone(), drive.path.clone());
+            cx.spawn(async move |this, cx| {
+                let asked = path.clone();
+                let ask = cx.background_spawn(async move {
+                    asking.ask(&asked, places::TIMEOUT, places::free_space)
+                });
+                let free = ask.await;
+                this.update(cx, |this, cx| {
+                    let before = match free {
+                        Some(free) => this.free.insert(path, free),
+                        None => this.free.remove(&path),
+                    };
+                    if before != free {
+                        cx.notify();
+                    }
+                })
+            })
+            .detach();
+        }
+    }
+
+    /// The column of places, the one holding the open folder in bold.
+    fn places_column(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let current = places::current(&self.places, self.tabs.active().path());
+        let first_drive = self.places.iter().position(|place| place.drive);
+        let mut column = div()
+            .id("places")
+            .w(px(PLACES))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .pt(px(17.))
+            .pb(px(9.))
+            .pl(px(20.))
+            .pr(px(8.));
+        for (ix, place) in self.places.iter().enumerate() {
+            let bold = current == Some(ix);
+            let free = self.free.get(&place.path);
+            let (here, behind) = (place.path.clone(), place.path.clone());
+            column = column.child(
+                div()
+                    .id(("place", ix))
+                    .min_h(px(28.))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .when(first_drive == Some(ix), |d| d.mt(px(16.)))
+                    .text_color(rgb(if bold { TEXT } else { DIM }))
+                    .hover(|d| d.text_color(rgb(TEXT)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            if this.tabs.active().path() != here {
+                                let path = here.clone();
+                                this.change(window, cx, |tabs| tabs.navigate(path));
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            let path = behind.clone();
+                            this.change(window, cx, |tabs| tabs.open_path_in_background(path));
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .when(bold, |d| d.font_weight(FontWeight::BOLD))
+                            .child(place.name.replace(char::is_control, " ")),
+                    )
+                    .children(free.map(|&free| {
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgb(DIM))
+                            .child(format!("{} free", listing::format_size(free)))
+                    })),
+            );
+        }
+        column
     }
 
     /// Reads, off the UI thread, every folder the tabs have asked for, and then
@@ -362,7 +502,7 @@ impl Shell {
         let scale = window.scale_factor();
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
         let size = (
-            device(f32::from(viewport.width) - COLUMN),
+            device(f32::from(viewport.width) - PLACES - COLUMN),
             device(f32::from(viewport.height) - frame::HEIGHT),
         );
         let target = Target::of(tab.path(), row, size);
@@ -997,6 +1137,7 @@ impl Render for Shell {
                     .flex_1()
                     .min_h_0()
                     .flex()
+                    .child(self.places_column(cx))
                     .child(
                         div()
                             .w(px(COLUMN))
