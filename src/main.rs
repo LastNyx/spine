@@ -5,6 +5,9 @@ mod index;
 mod listing;
 mod mosaic;
 mod open;
+// Its callers come with the Trash, the plan and the shelf.
+#[allow(dead_code)]
+mod ops;
 mod places;
 mod preview;
 mod preview_cache;

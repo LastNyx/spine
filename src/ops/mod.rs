@@ -1,0 +1,223 @@
+//! Every call that changes a user's file lives in this folder.
+
+pub mod fs;
+#[cfg(test)]
+mod tests;
+
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+/// What the thread doing a step shares with the one watching it.
+#[derive(Debug, Default)]
+pub struct Control {
+    cancelled: AtomicBool,
+    paused: Mutex<bool>,
+    woken: Condvar,
+    bytes_done: AtomicU64,
+    bytes_total: AtomicU64,
+    items_done: AtomicU64,
+    items_total: AtomicU64,
+}
+
+/// Totals grow as the sources of a step are looked at.
+#[derive(Clone, Copy, Debug)]
+pub struct Progress {
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub items_done: u64,
+    pub items_total: u64,
+}
+
+impl Control {
+    pub fn pause(&self) {
+        *self.paused.lock().unwrap() = true;
+    }
+
+    pub fn resume(&self) {
+        *self.paused.lock().unwrap() = false;
+        self.woken.notify_all();
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, SeqCst);
+        self.woken.notify_all();
+    }
+
+    pub fn progress(&self) -> Progress {
+        Progress {
+            bytes_done: self.bytes_done.load(SeqCst),
+            bytes_total: self.bytes_total.load(SeqCst),
+            items_done: self.items_done.load(SeqCst),
+            items_total: self.items_total.load(SeqCst),
+        }
+    }
+
+    /// Waits while paused; an error once cancelled.
+    fn checkpoint(&self) -> Result<(), Error> {
+        let mut paused = self.paused.lock().unwrap();
+        loop {
+            if self.cancelled.load(SeqCst) {
+                return Err(Error::Cancelled);
+            }
+            if !*paused {
+                return Ok(());
+            }
+            // Timed, because `cancel` does not take the lock.
+            let wait = Duration::from_millis(100);
+            paused = self.woken.wait_timeout(paused, wait).unwrap().0;
+        }
+    }
+
+    fn expect(&self, items: u64, bytes: u64) {
+        self.items_total.fetch_add(items, SeqCst);
+        self.bytes_total.fetch_add(bytes, SeqCst);
+    }
+
+    fn add_bytes(&self, bytes: u64) {
+        self.bytes_done.fetch_add(bytes, SeqCst);
+    }
+
+    fn add_item(&self) {
+        self.items_done.fetch_add(1, SeqCst);
+    }
+}
+
+/// Which file a path held, to notice later that it holds another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub mtime: (i64, i64),
+}
+
+impl Identity {
+    fn of(meta: &std::fs::Metadata) -> Identity {
+        Identity {
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.size(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+        }
+    }
+
+    fn at(path: &Path) -> Identity {
+        std::fs::symlink_metadata(path)
+            .map(|meta| Identity::of(&meta))
+            .unwrap_or_default()
+    }
+}
+
+/// One change on disk, in the order made.
+#[derive(Debug)]
+pub enum Change {
+    CreatedDir {
+        path: PathBuf,
+        id: Identity,
+    },
+    /// A file or link put in place; `from` is what it is a copy of.
+    Created {
+        from: Option<PathBuf>,
+        path: PathBuf,
+        id: Identity,
+    },
+    Moved {
+        from: PathBuf,
+        path: PathBuf,
+        id: Identity,
+    },
+    /// The source of a move across filesystems, now only at `copy`.
+    RemovedSource {
+        path: PathBuf,
+        copy: PathBuf,
+        id: Identity,
+    },
+    /// An emptied source folder of such a move.
+    RemovedDir {
+        path: PathBuf,
+        copy: PathBuf,
+    },
+}
+
+impl Change {
+    /// Where the change was made.
+    pub fn path(&self) -> &Path {
+        match self {
+            Change::CreatedDir { path, .. }
+            | Change::Created { path, .. }
+            | Change::Moved { path, .. }
+            | Change::RemovedSource { path, .. }
+            | Change::RemovedDir { path, .. } => path,
+        }
+    }
+}
+
+/// Something that did not go as asked, without ending the step.
+#[derive(Debug)]
+pub struct Problem {
+    pub path: PathBuf,
+    pub kind: ProblemKind,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ProblemKind {
+    /// A pipe, socket or device.
+    Skipped,
+    /// It changed while it was read, so no copy was put in place.
+    SourceChanged,
+    /// Owner, mode, times or an attribute the copy does not have.
+    NotKept(String),
+    /// A move copied it but did not remove the source.
+    SourceKept(String),
+    /// A temporary file of ours that could not be removed.
+    Leftover,
+}
+
+/// Why a step ended early.
+#[derive(Debug)]
+pub enum Error {
+    Cancelled,
+    Exists(PathBuf),
+    IntoItself(PathBuf),
+    /// The filesystem can neither rename without replacing nor link.
+    NoAtomicPlace(PathBuf),
+    Io {
+        doing: &'static str,
+        path: PathBuf,
+        error: io::Error,
+    },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Cancelled => write!(f, "cancelled"),
+            Error::Exists(path) => write!(f, "{} already exists", path.display()),
+            Error::IntoItself(path) => {
+                write!(f, "{} cannot go into itself", path.display())
+            }
+            Error::NoAtomicPlace(path) => write!(
+                f,
+                "{}: this filesystem cannot add a file without risk of replacing one",
+                path.display()
+            ),
+            Error::Io { doing, path, error } => {
+                write!(f, "cannot {doing} {}: {error}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// What a call changed, also when it ended early.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub changes: Vec<Change>,
+    pub problems: Vec<Problem>,
+    pub error: Option<Error>,
+}
