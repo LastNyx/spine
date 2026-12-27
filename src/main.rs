@@ -2,6 +2,7 @@ mod bench;
 mod dnd;
 mod frame;
 mod listing;
+mod reader;
 mod stage;
 mod tabs;
 mod title;
@@ -16,8 +17,7 @@ use gpui_platform::application;
 
 use crate::ui::Shell;
 
-const USAGE: &str =
-    "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage (with --sample)]";
+const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage (with --sample)]\n       spine --bench-open PATH";
 
 #[derive(Debug, PartialEq)]
 pub struct Args {
@@ -26,6 +26,7 @@ pub struct Args {
     pub bench_scroll: bool,
     pub sample: bool,
     pub bench_stage: bool,
+    pub bench_open: bool,
 }
 
 fn parse_args(
@@ -35,6 +36,7 @@ fn parse_args(
     let mut args = args.into_iter();
     let (mut path, mut rows, mut bench_scroll) = (None, None, false);
     let (mut sample, mut bench_stage) = (false, false);
+    let mut bench_open = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--rows") => {
@@ -44,6 +46,7 @@ fn parse_args(
             Some("--bench-scroll") => bench_scroll = true,
             Some("--sample") => sample = true,
             Some("--bench-stage") => bench_stage = true,
+            Some("--bench-open") => bench_open = Some(args.next().ok_or(USAGE)?),
             Some(flag) if flag.starts_with("--") => return Err(USAGE.into()),
             _ if path.is_none() => path = Some(PathBuf::from(arg)),
             _ => return Err(USAGE.into()),
@@ -54,6 +57,12 @@ fn parse_args(
     {
         return Err(USAGE.into());
     }
+    // Measures one real folder and nothing else.
+    let opens = bench_open.is_some();
+    if opens && (path.is_some() || rows.is_some() || sample || bench_scroll || bench_stage) {
+        return Err(USAGE.into());
+    }
+    path = path.or_else(|| bench_open.map(PathBuf::from));
     Ok(Args {
         path: path
             .or_else(|| home.map(PathBuf::from))
@@ -62,6 +71,7 @@ fn parse_args(
         bench_scroll,
         sample,
         bench_stage,
+        bench_open: opens,
     })
 }
 
@@ -93,7 +103,7 @@ fn main() {
             .expect("bundled fonts load");
         let bounds = Bounds::centered(None, size(px(1440.), px(880.)), cx);
         let mut options = frame::window_options(bounds);
-        if args.bench_scroll || args.bench_stage {
+        if args.bench_scroll || args.bench_stage || args.bench_open {
             // GPUI draws an unfocused window at 30 fps, which would be measured.
             options.inactive_frame_interval = None;
         }
@@ -126,6 +136,7 @@ mod tests {
                 bench_scroll,
                 sample: false,
                 bench_stage: false,
+                bench_open: false,
             })
         };
         let sample = parse(&["--sample", "--bench-stage"]).unwrap();
@@ -135,6 +146,15 @@ mod tests {
             &["--sample", "--rows", "1"],
             &["--bench-stage"],
             &["--sample", "--bench-stage", "--bench-scroll"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let open = parse(&["--bench-open", "/srv"]).unwrap();
+        assert!(open.bench_open && open.path.as_os_str() == "/srv");
+        for bad in [
+            &["--bench-open"][..],
+            &["--bench-open", "/srv", "/tmp"],
+            &["--bench-open", "/srv", "--rows", "1"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

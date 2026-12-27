@@ -1,16 +1,21 @@
 //! The folder tabs: what each shows and its back and forward history. No GPUI types.
 //!
 //! Nothing here reads the disk. Every time a tab arrives somewhere it gets a new
-//! visit number and asks for a read (`take_reads`); only the answer carrying the
-//! tab's current number is kept (`finish_read`).
+//! visit number and asks for a read (`take_reads`); only batches carrying the
+//! tab's current number are kept (`apply`), and leaving a place or closing the
+//! tab stops its read.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
-use crate::listing::{self, Row};
+use crate::listing::{self, Key, Listing, Order, Row, Stat};
+use crate::reader::{Ticket, Update};
 
-pub type Rows = Result<Rc<Vec<Row>>, String>;
+/// Height of one row of the list.
+pub const ROW_HEIGHT: f32 = 32.0;
+
+pub type Rows = Result<Listing, String>;
 
 /// A folder as a tab showed it.
 #[derive(Clone, Debug)]
@@ -36,10 +41,19 @@ pub struct Tab {
     back: Vec<Place>,
     forward: Vec<Place>,
     visit: u64,
-    /// `None` until the read is done.
+    /// `None` until the first batch.
     rows: Option<Rows>,
     /// Where the selected name is in `rows`.
     selected: Option<usize>,
+    ticket: Arc<Ticket>,
+    /// A remembered scroll position waits until the whole list is back.
+    hold: bool,
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        self.ticket.stop();
+    }
 }
 
 impl Tab {
@@ -70,6 +84,76 @@ impl Tab {
         }
     }
 
+    /// The selected name, whether or not it has arrived.
+    pub fn selected_name(&self) -> Option<&OsStr> {
+        self.place.selected.as_deref()
+    }
+
+    pub fn index_of(&self, id: u32) -> Option<usize> {
+        self.list().iter().position(|row| row.id == id)
+    }
+
+    /// Whether names are still arriving.
+    pub fn reading(&self) -> bool {
+        match &self.rows {
+            None => true,
+            Some(Ok(rows)) => !rows.listed,
+            Some(Err(_)) => false,
+        }
+    }
+
+    /// Whether the list is not yet to be put anywhere but the top: the
+    /// remembered position, or the row to centre on, has not arrived.
+    pub fn holding(&self) -> bool {
+        self.hold
+            || (self.place.scroll.is_none()
+                && self.place.selected.is_some()
+                && self.selected.is_none()
+                && self.reading())
+    }
+
+    fn reselect(&mut self) {
+        let name = self.place.selected.as_deref();
+        self.selected =
+            name.and_then(|name| self.list().iter().position(|row| row.file_name() == name));
+    }
+
+    /// Changes the list under a scrolled view so that the first row on screen
+    /// stays where it is. A list at the top stays at the top.
+    fn keeping_place(&mut self, change: impl FnOnce(&mut Listing), shows_hidden: bool) {
+        let anchor = self.place.scroll.filter(|&at| at > 0.0 && !self.hold);
+        let anchor = anchor.and_then(|at| {
+            let first = (at / ROW_HEIGHT) as usize;
+            let row = self.list().get(first..)?;
+            // The first from there on that stays on show.
+            let row = row.iter().find(|row| shows_hidden || !row.is_hidden())?;
+            Some((row.id, at - first as f32 * ROW_HEIGHT))
+        });
+        if let Some(Ok(rows)) = &mut self.rows {
+            change(rows);
+        }
+        if let Some((id, below)) = anchor
+            && let Some(ix) = self.index_of(id)
+        {
+            self.place.scroll = Some(ix as f32 * ROW_HEIGHT + below);
+        }
+        self.reselect();
+    }
+
+    /// Brings the list to the window's order and hidden setting. A new order
+    /// leaves the scroll position alone.
+    fn view(&mut self, order: Order, show_hidden: bool) {
+        let Some(Ok(rows)) = &mut self.rows else {
+            return;
+        };
+        if rows.order() != order {
+            rows.set_view(order, show_hidden);
+            self.reselect();
+        } else if rows.show_hidden() != show_hidden {
+            self.keeping_place(|rows| rows.set_view(order, show_hidden), show_hidden);
+        }
+    }
+
     /// The path of row `ix`, if it is a folder.
     fn folder(&self, ix: usize) -> Option<PathBuf> {
         let row = self.list().get(ix).filter(|row| row.is_dir)?;
@@ -83,6 +167,9 @@ pub struct Tabs {
     active: usize,
     visits: u64,
     reads: Vec<(u64, PathBuf)>,
+    /// One sort and one hidden setting for the whole window.
+    order: Order,
+    show_hidden: bool,
 }
 
 impl Tabs {
@@ -92,6 +179,8 @@ impl Tabs {
             active: 0,
             visits: 0,
             reads: Vec::new(),
+            order: Order::default(),
+            show_hidden: false,
         };
         tabs.insert(0, Place::new(path, None));
         tabs
@@ -122,25 +211,91 @@ impl Tabs {
         std::mem::take(&mut self.reads)
     }
 
-    /// Puts the answer to a read in the tab that still waits for it. Returns
-    /// false, dropping it, if that tab has moved on or closed.
+    /// What the read of `visit` listens to.
+    pub fn ticket(&self, visit: u64) -> Option<Arc<Ticket>> {
+        let tab = self.tabs.iter().find(|tab| tab.visit == visit)?;
+        Some(tab.ticket.clone())
+    }
+
+    /// Puts a batch in the tab that still waits for it. Returns false,
+    /// dropping it, if that tab has moved on or closed.
+    pub fn apply(&mut self, visit: u64, update: Result<Update, String>) -> bool {
+        let (order, show_hidden) = (self.order, self.show_hidden);
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.visit == visit) else {
+            return false;
+        };
+        let update = match update {
+            Ok(update) => update,
+            Err(error) => {
+                tab.rows = Some(Err(error));
+                tab.selected = None;
+                tab.hold = false;
+                return true;
+            }
+        };
+        tab.rows
+            .get_or_insert_with(|| Ok(Listing::new(order, show_hidden)));
+        tab.view(order, show_hidden);
+        let change = |rows: &mut Listing| {
+            rows.add(update.rows);
+            rows.apply(update.stats);
+            rows.listed |= update.listed;
+            rows.done |= update.done;
+        };
+        tab.keeping_place(change, show_hidden);
+        // Sizes still to come would move rows sorted by size or date.
+        if let Some(Ok(rows)) = &tab.rows
+            && rows.listed
+            && (order.key == Key::Name || rows.done)
+        {
+            tab.hold = false;
+        }
+        true
+    }
+
+    /// A whole folder at once, with the rows exactly as given.
+    #[cfg(test)]
     pub fn finish_read(&mut self, visit: u64, rows: Result<Vec<Row>, String>) -> bool {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.visit == visit) else {
             return false;
         };
-        let rows = rows.map(Rc::new);
-        tab.selected = match (&rows, &tab.place.selected) {
-            (Ok(rows), Some(name)) => rows.iter().position(|row| row.file_name() == name),
-            _ => None,
-        };
-        tab.rows = Some(rows);
+        tab.rows = Some(rows.map(|mut rows| {
+            (0..).zip(&mut rows).for_each(|(id, row)| row.id = id);
+            Listing::as_given(rows)
+        }));
+        tab.hold = false;
+        tab.reselect();
         true
+    }
+
+    pub fn order(&self) -> Order {
+        self.order
+    }
+
+    /// A click on the column header of `key`.
+    pub fn sort_by(&mut self, key: Key) {
+        self.order = self.order.click(key);
+        self.view_active();
+    }
+
+    pub fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.view_active();
+    }
+
+    /// Other tabs catch up when they are shown.
+    fn view_active(&mut self) {
+        let (order, show_hidden) = (self.order, self.show_hidden);
+        self.active_mut().view(order, show_hidden);
     }
 
     fn arrive(&mut self, ix: usize) {
         self.visits += 1;
         let tab = &mut self.tabs[ix];
         tab.visit = self.visits;
+        tab.ticket.stop();
+        tab.ticket = Arc::default();
+        tab.hold = tab.place.scroll.is_some();
         tab.rows = None;
         tab.selected = None;
         self.reads.push((tab.visit, tab.place.path.clone()));
@@ -154,6 +309,8 @@ impl Tabs {
             visit: 0,
             rows: None,
             selected: None,
+            ticket: Arc::default(),
+            hold: false,
         };
         self.tabs.insert(at, tab);
         self.arrive(at);
@@ -224,9 +381,32 @@ impl Tabs {
         Some(ix)
     }
 
+    /// Asks the active tab's read for the sizes of the selected row and of the
+    /// rows on screen first.
+    pub fn want(&self, visible: std::ops::Range<usize>) {
+        let tab = self.active();
+        // By size or date a statted row moves away and an unstatted one takes
+        // its place, over and over: then only the selected row goes first.
+        let visible = if self.order.key == Key::Name {
+            visible
+        } else {
+            0..0
+        };
+        let ids: Vec<u32> = (tab.selected.into_iter().chain(visible))
+            .filter_map(|ix| tab.list().get(ix))
+            .filter(|row| row.stat == Stat::Pending)
+            .map(|row| row.id)
+            .collect();
+        if !ids.is_empty() {
+            tab.ticket.want(ids);
+        }
+    }
+
     /// Records how far down the active tab's list is.
     pub fn set_scroll(&mut self, offset: f32) {
-        self.active_mut().place.scroll = Some(offset);
+        let tab = self.active_mut();
+        tab.place.scroll = Some(offset);
+        tab.hold = false;
     }
 
     /// Enters the selected row, if it is a folder.
@@ -254,6 +434,7 @@ impl Tabs {
     pub fn switch(&mut self, ix: usize) {
         if ix < self.tabs.len() {
             self.active = ix;
+            self.view_active();
         }
     }
 
@@ -261,6 +442,7 @@ impl Tabs {
     pub fn cycle(&mut self, delta: isize) {
         let count = self.tabs.len() as isize;
         self.active = (self.active as isize + delta).rem_euclid(count) as usize;
+        self.view_active();
     }
 
     /// Closes tab `ix`. Returns true for the last tab, which stays: the window
@@ -275,6 +457,7 @@ impl Tabs {
             if ix < self.active || self.active == self.tabs.len() {
                 self.active -= 1;
             }
+            self.view_active();
         }
         false
     }
@@ -371,12 +554,7 @@ mod tests {
     }
 
     fn row(name: &str, is_dir: bool) -> Row {
-        Row {
-            name: name.into(),
-            raw: None,
-            size: 0,
-            is_dir,
-        }
+        Row::new(0, name.into(), is_dir)
     }
 
     /// Answers every outstanding read with the same rows. Superseded ones are
@@ -600,7 +778,7 @@ mod tests {
         tabs.take_reads();
         tabs.back();
         let (visit, asked) = tabs.take_reads().remove(0);
-        assert!(tabs.finish_read(visit, crate::listing::read_rows(&asked)));
+        assert!(tabs.finish_read(visit, crate::reader::read_all(&asked)));
         let error = tabs.active().rows().unwrap().as_ref().unwrap_err();
         assert!(error.contains("spine-vanished"), "{error}");
         assert_eq!(tabs.step(1), None);
@@ -608,5 +786,106 @@ mod tests {
         assert_eq!(path(&tabs), Path::new("/elsewhere"));
         assert!(tabs.back());
         assert_eq!(path(&tabs), dir);
+    }
+
+    /// A batch of folders, each with the next id from `first`.
+    fn batch(first: u32, names: &[&str]) -> Result<Update, String> {
+        Ok(Update {
+            rows: (first..)
+                .zip(names)
+                .map(|(id, name)| Row::new(id, name.into(), true))
+                .collect(),
+            ..Update::default()
+        })
+    }
+
+    fn listed(tabs: &Tabs) -> Vec<&str> {
+        let rows = tabs.active().rows().unwrap().as_ref().unwrap();
+        rows.iter().map(|row| row.name.as_str()).collect()
+    }
+
+    #[test]
+    fn selection_and_first_visible_row_survive_an_insert_above() {
+        let mut tabs = Tabs::new("/a".into());
+        let visit = tabs.active().visit();
+        tabs.apply(visit, batch(0, &["m", "n", "o", "p"]));
+        tabs.select(2);
+        // "n" is first on screen, 5 px of it scrolled off.
+        tabs.set_scroll(ROW_HEIGHT + 5.0);
+        tabs.apply(visit, batch(4, &["a", "b", "q"]));
+        assert_eq!(listed(&tabs), ["a", "b", "m", "n", "o", "p", "q"]);
+        assert_eq!(tabs.active().selected(), Some(4));
+        assert_eq!(tabs.active().scroll(), Some(3.0 * ROW_HEIGHT + 5.0));
+    }
+
+    #[test]
+    fn rows_on_screen_jump_the_queue_only_when_sorted_by_name() {
+        let mut tabs = Tabs::new("/a".into());
+        let visit = tabs.active().visit();
+        tabs.apply(visit, batch(0, &["a", "b", "c"]));
+        tabs.select(2);
+        let ticket = tabs.ticket(visit).unwrap();
+        tabs.want(0..2);
+        assert_eq!(ticket.take_wanted(), [2, 0, 1]);
+        // By size a statted row moves away and another unstatted one takes
+        // its place, over and over.
+        tabs.sort_by(Key::Size);
+        tabs.want(0..2);
+        assert_eq!(ticket.take_wanted(), [2]);
+    }
+
+    #[test]
+    fn a_list_at_the_top_stays_at_the_top() {
+        let mut tabs = Tabs::new("/a".into());
+        let visit = tabs.active().visit();
+        tabs.apply(visit, batch(0, &["m"]));
+        tabs.set_scroll(0.0);
+        tabs.apply(visit, batch(1, &["a"]));
+        assert_eq!(tabs.active().scroll(), Some(0.0));
+    }
+
+    #[test]
+    fn a_remembered_position_waits_for_the_whole_list() {
+        let mut tabs = Tabs::new("/a".into());
+        load(&mut tabs, &["m", "n"]);
+        tabs.set_scroll(ROW_HEIGHT);
+        tabs.navigate("/b".into());
+        tabs.back();
+        let visit = tabs.active().visit();
+        tabs.apply(visit, batch(0, &["n"]));
+        assert!(tabs.active().holding());
+        tabs.apply(visit, batch(1, &["m"]));
+        assert_eq!(tabs.active().scroll(), Some(ROW_HEIGHT));
+        let listed = Update {
+            listed: true,
+            ..Update::default()
+        };
+        tabs.apply(visit, Ok(listed));
+        assert!(!tabs.active().holding());
+        assert_eq!(tabs.active().scroll(), Some(ROW_HEIGHT));
+    }
+
+    #[test]
+    fn hidden_and_sort_settings_belong_to_the_window() {
+        let mut tabs = Tabs::new("/a".into());
+        let visit = tabs.active().visit();
+        tabs.apply(visit, batch(0, &[".dot", "a", "b"]));
+        assert_eq!(listed(&tabs), ["a", "b"]);
+        tabs.select(1);
+        tabs.set_scroll(ROW_HEIGHT);
+        tabs.toggle_hidden();
+        assert_eq!(listed(&tabs), [".dot", "a", "b"]);
+        assert_eq!(tabs.active().selected(), Some(2));
+        assert_eq!(tabs.active().scroll(), Some(2.0 * ROW_HEIGHT));
+
+        tabs.duplicate();
+        let visit = tabs.active().visit();
+        tabs.apply(visit, batch(0, &["x", ".y"]));
+        assert_eq!(listed(&tabs), [".y", "x"]);
+        tabs.sort_by(Key::Name);
+        assert_eq!(listed(&tabs), ["x", ".y"]);
+        tabs.switch(0);
+        assert_eq!(listed(&tabs), ["b", "a", ".dot"]);
+        assert_eq!(tabs.active().selected(), Some(0));
     }
 }

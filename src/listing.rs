@@ -1,58 +1,254 @@
 //! The rows of one folder: reading, ordering, naming and selection. No GPUI types.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::path::Path;
+use std::ops::Deref;
+use std::rc::Rc;
 
 /// Characters at the end of a name that are never cut.
 const TAIL: usize = 13;
 
+/// How far the second pass has got with a row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stat {
+    Pending,
+    Done,
+    /// A broken link or a vanished file: it stays listed with no size.
+    Failed,
+}
+
+/// What the second pass finds out about one entry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Meta {
+    pub size: u64,
+    /// Seconds since 1970.
+    pub modified: Option<i64>,
+    /// Links are followed, so a link to a folder lists as one.
+    pub is_dir: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
+    /// Stays with the row however it moves; unique within one read.
+    pub id: u32,
     /// The name as text to show.
     pub name: String,
     /// The name on disk, kept only when `name` could not hold it.
     pub raw: Option<OsString>,
     pub size: u64,
+    pub modified: Option<i64>,
+    pub stat: Stat,
     pub is_dir: bool,
 }
 
 impl Row {
+    pub fn new(id: u32, name: OsString, is_dir: bool) -> Self {
+        let (name, raw) = match name.into_string() {
+            Ok(name) => (name, None),
+            Err(raw) => (raw.to_string_lossy().into_owned(), Some(raw)),
+        };
+        Row {
+            id,
+            name,
+            raw,
+            size: 0,
+            modified: None,
+            stat: Stat::Pending,
+            is_dir,
+        }
+    }
+
     /// The name to open the entry with.
     pub fn file_name(&self) -> &OsStr {
         self.raw.as_deref().unwrap_or(self.name.as_ref())
     }
+
+    pub fn is_hidden(&self) -> bool {
+        self.name.starts_with('.')
+    }
+
+    pub fn set_meta(&mut self, meta: Option<Meta>) {
+        match meta {
+            Some(meta) => {
+                self.size = meta.size;
+                self.modified = meta.modified;
+                self.is_dir = meta.is_dir;
+                self.stat = Stat::Done;
+            }
+            None => self.stat = Stat::Failed,
+        }
+    }
 }
 
-/// Reads one directory, directories first, then in natural order. Blocks: call
-/// it off the UI thread. The error is text to show in place of the list.
-pub fn read_rows(path: &Path) -> Result<Vec<Row>, String> {
-    let error = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mut rows = Vec::new();
-    for entry in fs::read_dir(path).map_err(error)? {
-        let entry = entry.map_err(error)?;
-        // Follows links, so a link to a folder lists as one. A broken link or
-        // a vanished file stays in the list with no size.
-        let metadata = fs::metadata(entry.path()).ok();
-        let is_dir = metadata.as_ref().is_some_and(|m| m.is_dir());
-        let (name, raw) = match entry.file_name().into_string() {
-            Ok(name) => (name, None),
-            Err(raw) => (raw.to_string_lossy().into_owned(), Some(raw)),
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Key {
+    #[default]
+    Name,
+    Size,
+    Modified,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Order {
+    pub key: Key,
+    pub reverse: bool,
+}
+
+impl Order {
+    /// The order after a click on the header of `key`: the same column turns
+    /// round; a new one starts A to Z, largest first or newest first.
+    pub fn click(self, key: Key) -> Order {
+        let reverse = if self.key == key {
+            !self.reverse
+        } else {
+            key != Key::Name
         };
-        rows.push(Row {
-            name,
-            raw,
-            size: metadata.map_or(0, |m| m.len()),
-            is_dir,
-        });
+        Order { key, reverse }
     }
-    rows.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| natural(&a.name, &b.name))
-    });
-    Ok(rows)
+
+    /// By name, folders stay first in both directions.
+    pub fn compare(self, a: &Row, b: &Row) -> Ordering {
+        let names = || natural(&a.name, &b.name).then_with(|| a.file_name().cmp(b.file_name()));
+        let directed = |order: Ordering| {
+            if self.reverse { order.reverse() } else { order }
+        };
+        // A folder, or a file not looked at yet, has no size.
+        let size = |row: &Row| (!row.is_dir && row.stat == Stat::Done).then_some(row.size);
+        match self.key {
+            Key::Name => b.is_dir.cmp(&a.is_dir).then_with(|| directed(names())),
+            Key::Size => directed(size(a).cmp(&size(b)).then_with(names)),
+            Key::Modified => directed(a.modified.cmp(&b.modified).then_with(names)),
+        }
+    }
+}
+
+/// Puts `new` into the already sorted `rows`, sorting only `new`.
+fn merge(rows: &mut Vec<Row>, mut new: Vec<Row>, order: Order) {
+    if new.is_empty() {
+        return;
+    }
+    new.sort_by(|a, b| order.compare(a, b));
+    let old = std::mem::take(rows);
+    rows.reserve(old.len() + new.len());
+    let mut new = new.into_iter().peekable();
+    for row in old {
+        while let Some(first) = new.next_if(|first| order.compare(first, &row).is_lt()) {
+            rows.push(first);
+        }
+        rows.push(row);
+    }
+    rows.extend(new);
+}
+
+/// The rows of one folder as far as they are read: those on show, in order,
+/// and the hidden ones put aside.
+#[derive(Clone, Debug, Default)]
+pub struct Listing {
+    pub shown: Rc<Vec<Row>>,
+    hidden: Vec<Row>,
+    order: Order,
+    show_hidden: bool,
+    /// Every name has arrived.
+    pub listed: bool,
+    /// Every size and date has arrived too.
+    pub done: bool,
+}
+
+impl Deref for Listing {
+    type Target = [Row];
+
+    fn deref(&self) -> &[Row] {
+        &self.shown
+    }
+}
+
+impl Listing {
+    pub fn new(order: Order, show_hidden: bool) -> Self {
+        Listing {
+            order,
+            show_hidden,
+            ..Listing::default()
+        }
+    }
+
+    /// A whole listing with the rows exactly as given.
+    #[cfg(test)]
+    pub fn as_given(rows: Vec<Row>) -> Self {
+        Listing {
+            shown: Rc::new(rows),
+            listed: true,
+            done: true,
+            ..Listing::default()
+        }
+    }
+
+    pub fn order(&self) -> Order {
+        self.order
+    }
+
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden
+    }
+
+    /// Takes a batch of new rows.
+    pub fn add(&mut self, batch: Vec<Row>) {
+        if batch.is_empty() {
+            return;
+        }
+        let (hidden, shown): (Vec<_>, Vec<_>) = batch
+            .into_iter()
+            .partition(|row| !self.show_hidden && row.is_hidden());
+        merge(&mut self.hidden, hidden, self.order);
+        merge(Rc::make_mut(&mut self.shown), shown, self.order);
+    }
+
+    /// Takes sizes and dates, moving the rows whose place they change.
+    pub fn apply(&mut self, stats: Vec<(u32, Option<Meta>)>) {
+        if stats.is_empty() {
+            return;
+        }
+        let stats: HashMap<_, _> = stats.into_iter().collect();
+        let order = self.order;
+        for rows in [Rc::make_mut(&mut self.shown), &mut self.hidden] {
+            let mut moved = false;
+            for row in rows.iter_mut() {
+                if let Some(meta) = stats.get(&row.id) {
+                    let was_dir = row.is_dir;
+                    row.set_meta(*meta);
+                    moved |= order.key != Key::Name || was_dir != row.is_dir;
+                }
+            }
+            if moved {
+                let (changed, rest) = std::mem::take(rows)
+                    .into_iter()
+                    .partition(|row| stats.contains_key(&row.id));
+                *rows = rest;
+                merge(rows, changed, order);
+            }
+        }
+    }
+
+    /// Re-sorts and shows or hides dot files, without reading again.
+    pub fn set_view(&mut self, order: Order, show_hidden: bool) {
+        if (order, show_hidden) == (self.order, self.show_hidden) {
+            return;
+        }
+        let shown = Rc::make_mut(&mut self.shown);
+        if order != self.order {
+            shown.sort_by(|a, b| order.compare(a, b));
+            self.hidden.sort_by(|a, b| order.compare(a, b));
+            self.order = order;
+        }
+        if show_hidden != self.show_hidden {
+            self.show_hidden = show_hidden;
+            if show_hidden {
+                merge(shown, std::mem::take(&mut self.hidden), order);
+            } else {
+                (self.hidden, *shown) = std::mem::take(shown).into_iter().partition(Row::is_hidden);
+            }
+        }
+    }
 }
 
 /// Case-insensitive order in which runs of digits compare as numbers.
@@ -96,18 +292,100 @@ pub fn generate(count: usize) -> Vec<Row> {
             } else {
                 format!("IMG_{i:06}.jpg")
             };
-            Row {
-                name,
-                raw: None,
+            let mut row = Row::new(i as u32, name.into(), is_dir);
+            row.set_meta(Some(Meta {
                 size: if is_dir {
                     0
                 } else {
                     (i as u64 * 7_919) % 5_000_000
                 },
+                modified: Some(1_700_000_000 + i as i64),
                 is_dir,
-            }
+            }));
+            row
         })
         .collect()
+}
+
+/// A day and a time of day on the local clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Date {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+impl Date {
+    /// Days since 1 March of year 0, for telling yesterday.
+    fn number(self) -> i64 {
+        let year = i64::from(self.year) - i64::from(self.month <= 2);
+        let month = i64::from((self.month + 9) % 12);
+        year * 365 + year.div_euclid(4) - year.div_euclid(100)
+            + year.div_euclid(400)
+            + (153 * month + 2) / 5
+            + i64::from(self.day)
+    }
+
+    /// `seconds` since 1970 on the local clock.
+    pub fn local(seconds: i64) -> Option<Date> {
+        /// `struct tm` of glibc and musl.
+        #[repr(C)]
+        struct Tm {
+            sec: i32,
+            min: i32,
+            hour: i32,
+            mday: i32,
+            mon: i32,
+            year: i32,
+            wday: i32,
+            yday: i32,
+            isdst: i32,
+            gmtoff: std::ffi::c_long,
+            zone: *const std::ffi::c_char,
+        }
+        unsafe extern "C" {
+            fn localtime_r(time: *const std::ffi::c_long, out: *mut Tm) -> *mut Tm;
+        }
+        let time = std::ffi::c_long::try_from(seconds).ok()?;
+        let mut out = std::mem::MaybeUninit::<Tm>::zeroed();
+        // SAFETY: both pointers are valid for the call, and `Tm` is laid out
+        // as the C library's, which `localtime_r` fills.
+        let tm = unsafe {
+            if localtime_r(&time, out.as_mut_ptr()).is_null() {
+                return None;
+            }
+            out.assume_init()
+        };
+        Some(Date {
+            year: tm.year.checked_add(1900)?,
+            month: tm.mon as u32 + 1,
+            day: tm.mday as u32,
+            hour: tm.hour as u32,
+            minute: tm.min as u32,
+        })
+    }
+}
+
+/// The time for today, "Yesterday", else "24 Dec", with the year if it is
+/// not this one.
+pub fn format_date(then: Date, now: Date) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    match now.number() - then.number() {
+        0 => format!("{:02}:{:02}", then.hour, then.minute),
+        1 => "Yesterday".into(),
+        _ => {
+            let month = MONTHS[(then.month as usize + 11) % 12];
+            if then.year == now.year {
+                format!("{} {month}", then.day)
+            } else {
+                format!("{} {month} {:02}", then.day, then.year.rem_euclid(100))
+            }
+        }
+    }
 }
 
 /// Splits a name into a head that may be cut and the last `TAIL` characters,
@@ -201,6 +479,7 @@ pub fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::read_all;
     use std::fs;
     use std::path::PathBuf;
 
@@ -291,7 +570,7 @@ mod tests {
         let temp = Temp::new("bytes");
         let name = OsStr::from_bytes(b"bad\xff");
         fs::create_dir(temp.0.join(name)).unwrap();
-        let rows = read_rows(&temp.0).unwrap();
+        let rows = read_all(&temp.0).unwrap();
         assert_eq!(rows[0].file_name(), name);
         assert_eq!(rows[0].name, "bad\u{fffd}");
     }
@@ -313,7 +592,7 @@ mod tests {
         for dir in ["z10", "z9"] {
             fs::create_dir(temp.0.join(dir)).unwrap();
         }
-        let rows = read_rows(&temp.0).unwrap();
+        let rows = read_all(&temp.0).unwrap();
         assert_eq!(
             names(&rows),
             ["z9", "z10", "file1.txt", "File2.txt", "file10.txt"]
@@ -325,7 +604,7 @@ mod tests {
     #[test]
     fn unreadable_directory_returns_its_error_text() {
         let temp = Temp::new("missing");
-        let error = read_rows(&temp.0.join("not-there")).unwrap_err();
+        let error = read_all(&temp.0.join("not-there")).unwrap_err();
         assert!(error.contains("not-there"), "{error}");
     }
 
@@ -355,5 +634,159 @@ mod tests {
         assert_eq!(format_size(75_200), "75 KB");
         assert_eq!(format_size(999_999), "1.0 MB");
         assert_eq!(format_size(2_600_000_000), "2.6 GB");
+    }
+
+    fn file(id: u32, name: &str, size: u64, modified: i64) -> Row {
+        let mut row = Row::new(id, name.into(), false);
+        row.set_meta(Some(Meta {
+            size,
+            modified: Some(modified),
+            is_dir: false,
+        }));
+        row
+    }
+
+    /// Folders, dot files, equal sizes and dates, and names that differ by case.
+    fn mixed() -> Vec<Row> {
+        (0..60u32)
+            .map(|i| {
+                let name = match i % 4 {
+                    0 => format!("item{}", 61 - i),
+                    1 => format!("Item{i}"),
+                    2 => format!(".item{i}"),
+                    _ => format!("b{}", i * 7 % 60),
+                };
+                let mut row = file(i, &name, u64::from(i * 13 % 10), i64::from(i * 17 % 8));
+                row.is_dir = i % 9 == 0;
+                row
+            })
+            .collect()
+    }
+
+    fn orders() -> impl Iterator<Item = Order> {
+        [Key::Name, Key::Size, Key::Modified]
+            .into_iter()
+            .flat_map(|key| [false, true].map(|reverse| Order { key, reverse }))
+    }
+
+    fn sorted(order: Order) -> Vec<Row> {
+        let mut rows = mixed();
+        rows.sort_by(|a, b| order.compare(a, b));
+        rows
+    }
+
+    #[test]
+    fn batches_in_any_order_give_one_full_sort() {
+        for order in orders() {
+            // Scattered batches of uneven size, first to last and last to first.
+            for (stride, reversed) in [(1, false), (7, false), (7, true), (23, true)] {
+                let all = mixed();
+                let mut batches: Vec<Vec<Row>> = (0..stride)
+                    .map(|start| all.iter().skip(start).step_by(stride).cloned().collect())
+                    .collect();
+                if reversed {
+                    batches.reverse();
+                }
+                let mut listing = Listing::new(order, true);
+                batches.into_iter().for_each(|batch| listing.add(batch));
+                assert_eq!(listing.to_vec(), sorted(order), "{order:?} {stride}");
+            }
+        }
+    }
+
+    #[test]
+    fn sizes_arriving_later_move_rows_to_their_place() {
+        for order in orders() {
+            let mut listing = Listing::new(order, true);
+            listing.add(
+                mixed()
+                    .into_iter()
+                    .map(|row| Row::new(row.id, row.name.into(), false))
+                    .collect(),
+            );
+            let mut stats: Vec<_> = mixed()
+                .iter()
+                .map(|row| {
+                    let meta = Meta {
+                        size: row.size,
+                        modified: row.modified,
+                        is_dir: row.is_dir,
+                    };
+                    (row.id, Some(meta))
+                })
+                .collect();
+            let later = stats.split_off(25);
+            listing.apply(later);
+            listing.apply(stats);
+            assert_eq!(listing.to_vec(), sorted(order), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn folders_stay_first_by_name_in_both_directions() {
+        let mut listing = Listing::new(Order::default(), false);
+        let folder = Row::new(2, "z".into(), true);
+        listing.add(vec![file(0, "a", 1, 1), file(1, "b", 1, 1), folder]);
+        assert_eq!(names(&listing), ["z", "a", "b"]);
+        listing.set_view(Order::default().click(Key::Name), false);
+        assert_eq!(names(&listing), ["z", "b", "a"]);
+    }
+
+    #[test]
+    fn a_header_click_picks_the_direction() {
+        let size = Order::default().click(Key::Size);
+        assert_eq!((size.key, size.reverse), (Key::Size, true));
+        assert!(!size.click(Key::Size).reverse);
+        assert!(size.click(Key::Modified).reverse);
+        assert_eq!(size.click(Key::Name), Order::default());
+    }
+
+    #[test]
+    fn hidden_files_toggle_without_reading_again() {
+        for order in orders() {
+            let mut listing = Listing::new(order, false);
+            listing.add(mixed());
+            let visible: Vec<Row> = sorted(order)
+                .into_iter()
+                .filter(|row| !row.is_hidden())
+                .collect();
+            assert_eq!(listing.to_vec(), visible);
+            listing.set_view(order, true);
+            assert_eq!(listing.to_vec(), sorted(order));
+            listing.set_view(order, false);
+            assert_eq!(listing.to_vec(), visible);
+        }
+    }
+
+    #[test]
+    fn dates_are_short() {
+        let date = |year, month, day| Date {
+            year,
+            month,
+            day,
+            hour: 7,
+            minute: 5,
+        };
+        let now = date(2026, 3, 1);
+        assert_eq!(format_date(now, now), "07:05");
+        assert_eq!(format_date(date(2026, 2, 28), now), "Yesterday");
+        assert_eq!(format_date(date(2026, 2, 27), now), "27 Feb");
+        assert_eq!(format_date(date(2025, 12, 24), now), "24 Dec 25");
+        assert_eq!(
+            format_date(date(2025, 12, 31), date(2026, 1, 1)),
+            "Yesterday"
+        );
+        assert_eq!(
+            format_date(date(2028, 2, 29), date(2028, 3, 1)),
+            "Yesterday"
+        );
+        assert_eq!(format_date(date(2026, 3, 2), now), "2 Mar");
+    }
+
+    #[test]
+    fn the_local_clock_is_read() {
+        // Mid June 2001 is the same year and month in every time zone.
+        let date = Date::local(992_600_000).unwrap();
+        assert_eq!((date.year, date.month), (2001, 6));
     }
 }

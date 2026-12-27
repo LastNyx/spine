@@ -329,11 +329,10 @@ mod tests {
 
     #[test]
     fn only_pictures_are_decoded() {
-        let row = |name: &str, is_dir| Row {
-            name: name.into(),
-            raw: None,
-            size: 7,
-            is_dir,
+        let row = |name: &str, is_dir| {
+            let mut row = Row::new(0, name.into(), is_dir);
+            row.size = 7;
+            row
         };
         let of = |row: &Row| Target::of(Path::new("/d"), Some(row), (10, 20));
         for name in ["a.png", "a.JPG", "a.jpeg", "a.WebP"] {

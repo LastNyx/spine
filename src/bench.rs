@@ -1,4 +1,4 @@
-//! `--bench-scroll` and `--bench-stage`.
+//! `--bench-scroll`, `--bench-stage` and `--bench-open`.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -14,6 +14,74 @@ const STAGE_ROUNDS: usize = 5;
 /// Frames `--bench-stage` lets the window settle before it starts.
 const STAGE_WARMUP: u32 = 30;
 const STAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What a frame of `--bench-open` showed.
+#[derive(Clone, Copy, Debug)]
+pub struct Painted {
+    pub rows: usize,
+    pub listed: bool,
+    pub done: bool,
+}
+
+pub struct OpenBench {
+    start: Instant,
+    first_ms: Option<f64>,
+    all_ms: Option<f64>,
+}
+
+impl OpenBench {
+    pub fn starting_now() -> Self {
+        OpenBench {
+            start: Instant::now(),
+            first_ms: None,
+            all_ms: None,
+        }
+    }
+
+    /// Takes what the last frame showed, `ms` after the start. Returns the
+    /// line to print once a frame has shown everything.
+    fn see(&mut self, painted: Painted, ms: f64) -> Option<String> {
+        if painted.rows > 0 || painted.listed {
+            self.first_ms.get_or_insert(ms);
+        }
+        if painted.listed {
+            self.all_ms.get_or_insert(ms);
+        }
+        let (true, Some(first), Some(all)) = (painted.done, self.first_ms, self.all_ms) else {
+            return None;
+        };
+        Some(format!(
+            "open first_rows_ms={first:.2} all_rows_ms={all:.2} sizes_ms={ms:.2} rows={}",
+            painted.rows
+        ))
+    }
+}
+
+/// Times the frames that first show rows, all rows and all sizes, then prints
+/// the times and quits.
+pub fn open_bench_frame(shell: Entity<Shell>, mut bench: OpenBench, window: &mut Window) {
+    window.on_next_frame(move |window, cx| {
+        window.refresh();
+        let elapsed = bench.start.elapsed();
+        if let Some(error) = shell.read(cx).read_error() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        let painted = shell.read(cx).painted;
+        if let Some(line) =
+            painted.and_then(|painted| bench.see(painted, elapsed.as_secs_f64() * 1000.0))
+        {
+            println!("{line}");
+            cx.quit();
+        } else if elapsed > OPEN_TIMEOUT {
+            eprintln!("the folder was never read");
+            std::process::exit(1);
+        } else {
+            open_bench_frame(shell, bench, window);
+        }
+    });
+}
 
 /// The line `--bench-stage` prints: median times from selection to picture, the
 /// first time each is seen and after, and the longest frame.
@@ -169,6 +237,19 @@ pub fn stage_bench_frame(shell: Entity<Shell>, mut bench: StageBench, window: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_bench_line() {
+        let mut bench = OpenBench::starting_now();
+        let painted = |rows, listed, done| Painted { rows, listed, done };
+        assert_eq!(bench.see(painted(0, false, false), 1.0), None);
+        assert_eq!(bench.see(painted(512, false, false), 2.0), None);
+        assert_eq!(bench.see(painted(900, true, false), 3.0), None);
+        assert_eq!(
+            bench.see(painted(900, true, true), 4.5).as_deref(),
+            Some("open first_rows_ms=2.00 all_rows_ms=3.00 sizes_ms=4.50 rows=900")
+        );
+    }
 
     #[test]
     fn stage_bench_line() {

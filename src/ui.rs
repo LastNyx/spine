@@ -1,9 +1,11 @@
 //! The window's views.
 
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     Context, Decorations, ExternalPaths, FocusHandle, Font, FontWeight, KeyDownEvent, MouseButton,
@@ -13,10 +15,13 @@ use gpui::{
 };
 use image::Frame;
 
-use crate::bench::{Bench, StageBench, bench_frame, stage_bench_frame};
-use crate::listing::Row;
+use crate::bench::{
+    Bench, OpenBench, Painted, StageBench, bench_frame, open_bench_frame, stage_bench_frame,
+};
+use crate::listing::{Date, Key, Row, Stat};
+use crate::reader::{Reader, Update};
 use crate::stage::{Picture, Stage, Target, View};
-use crate::tabs::{Strip, Tabs};
+use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::{Args, dnd, frame, listing, stage, title};
 
 const BACKGROUND: u32 = 0x0a0a0b;
@@ -37,6 +42,7 @@ const ROW_LEFT: f32 = 14.0;
 const ROW_RIGHT: f32 = 18.0;
 const ROW_GAP: f32 = 10.0;
 const SIZE_COLUMN: f32 = 68.0;
+const DATE_COLUMN: f32 = 82.0;
 
 /// The width of `text` on one line. It must hold no line break.
 fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
@@ -49,6 +55,24 @@ fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
         .text_system()
         .layout_line(text, px(size), &[run], None);
     f32::from(line.width)
+}
+
+/// A right-aligned size or date of a row.
+fn cell(width: f32, selected: bool) -> gpui::Div {
+    div()
+        .w(px(width))
+        .flex_shrink_0()
+        .flex()
+        .justify_end()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_size(px(13.))
+        .when(!selected, |d| d.text_color(rgb(DIM)))
+}
+
+/// How many entries the list holds, as far as it is read.
+fn item_count(count: usize) -> String {
+    format!("{count} item{}", if count == 1 { "" } else { "s" })
 }
 
 /// The file a row drags.
@@ -104,11 +128,13 @@ enum Command {
     CloseTab,
     NextTab,
     PreviousTab,
+    ToggleHidden,
 }
 
 /// What a key press asks for.
 fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> {
     Some(match (control, alt, key) {
+        (true, false, "h") if !shift => Command::ToggleHidden,
         (true, false, "t") if !shift => Command::NewTab,
         (true, false, "w") if !shift => Command::CloseTab,
         (true, false, "tab") if shift => Command::PreviousTab,
@@ -132,6 +158,8 @@ pub struct Shell {
     title_cache: Rc<RefCell<title::Cache>>,
     /// The handle of the list on screen.
     scroll: UniformListScrollHandle,
+    /// The visit `scroll` was made for.
+    handle_of: Option<u64>,
     /// The visit whose scroll position `scroll` holds.
     shown: Option<u64>,
     focus: FocusHandle,
@@ -143,7 +171,9 @@ pub struct Shell {
     pub(crate) drawn: Option<PathBuf>,
     /// Paths dropped on the window, with the visit and selection they arrived
     /// at; they are shown until either changes.
-    dropped: Option<(u64, Option<usize>, Vec<PathBuf>)>,
+    dropped: Option<(u64, Option<OsString>, Vec<PathBuf>)>,
+    /// What the last frame's list showed, for `--bench-open`.
+    pub(crate) painted: Option<Painted>,
     /// Set until the first read starts the bench.
     bench_stage: bool,
     strip: Strip,
@@ -163,6 +193,7 @@ impl Shell {
             bench_scroll: args.bench_scroll,
             title_cache: Rc::default(),
             scroll: UniformListScrollHandle::new(),
+            handle_of: None,
             shown: None,
             focus,
             sample: None,
@@ -170,12 +201,16 @@ impl Shell {
             number_cache: Rc::default(),
             drawn: None,
             dropped: None,
+            painted: None,
             bench_stage: args.bench_stage,
             strip: Strip::default(),
             moving: false,
         };
         if args.sample {
             shell.sample = Some(shell.tabs.active().path().to_path_buf());
+        }
+        if args.bench_open {
+            open_bench_frame(cx.entity(), OpenBench::starting_now(), window);
         }
         shell.start_reads(window, cx);
         shell
@@ -184,33 +219,76 @@ impl Shell {
     /// Reads, off the UI thread, every folder the tabs have asked for.
     fn start_reads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (visit, path) in self.tabs.take_reads() {
-            let generated = self.generated;
-            let load = cx.background_spawn(async move {
-                match generated {
-                    Some(count) => Ok(listing::generate(count)),
-                    None => listing::read_rows(&path),
-                }
-            });
+            let Some(ticket) = self.tabs.ticket(visit) else {
+                continue;
+            };
+            let order = self.tabs.order();
+            let mut reader = match self.generated {
+                Some(count) => Reader::generated(count, order, ticket),
+                None => Reader::new(path, order, ticket),
+            };
             cx.spawn_in(window, async move |this, cx| {
-                let rows = load.await;
-                this.update_in(cx, |this, window, cx| {
-                    if std::mem::take(&mut this.bench_scroll) {
-                        if let Err(error) = &rows {
-                            eprintln!("{error}");
-                            std::process::exit(1);
-                        }
-                        bench_frame(cx.entity(), Bench::default(), window);
+                loop {
+                    let load = cx.background_spawn(async move {
+                        let update = reader.next();
+                        (reader, update)
+                    });
+                    let (back, update) = load.await;
+                    reader = back;
+                    let Some(update) = update else {
+                        break;
+                    };
+                    let applied = this.update_in(cx, |this, window, cx| {
+                        this.apply_read(visit, update, window, cx)
+                    });
+                    if !matches!(applied, Ok(true)) {
+                        break;
                     }
-                    if std::mem::take(&mut this.bench_stage) {
-                        stage_bench_frame(cx.entity(), StageBench::default(), window);
-                    }
-                    if this.tabs.finish_read(visit, rows) {
-                        cx.notify();
-                    }
-                })
+                }
             })
             .detach();
         }
+    }
+
+    /// Takes one batch of a read. Returns false if no tab wants more.
+    fn apply_read(
+        &mut self,
+        visit: u64,
+        update: Result<Update, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let over = update.as_ref().map_or(true, |update| update.done);
+        if (self.bench_scroll || self.bench_stage)
+            && let Err(error) = &update
+        {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        self.save_scroll();
+        if !self.tabs.apply(visit, update) {
+            return false;
+        }
+        self.put_scroll();
+        // These benches measure a whole list.
+        if over && std::mem::take(&mut self.bench_scroll) {
+            bench_frame(cx.entity(), Bench::default(), window);
+        }
+        if over && std::mem::take(&mut self.bench_stage) {
+            stage_bench_frame(cx.entity(), StageBench::default(), window);
+        }
+        cx.notify();
+        true
+    }
+
+    /// The error shown in place of the active tab's list.
+    pub(crate) fn read_error(&self) -> Option<&str> {
+        self.tabs
+            .active()
+            .rows()?
+            .as_ref()
+            .err()
+            .map(String::as_str)
     }
 
     /// Points the stage at the selection, at the size it has now.
@@ -223,6 +301,11 @@ impl Shell {
         let row = tab
             .selected()
             .and_then(|ix| rows.as_ref().ok().and_then(|rows| rows.get(ix)));
+        // Nor while the selected file, or its size, is still to come.
+        let coming = tab.selected_name().is_some() && row.is_none() && tab.reading();
+        if coming || row.is_some_and(|row| row.stat == Stat::Pending) {
+            return;
+        }
         let viewport = window.viewport_size();
         let scale = window.scale_factor();
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
@@ -289,9 +372,10 @@ impl Shell {
                 ))
             }
         };
-        let here = (self.tabs.active().visit(), self.tabs.active().selected());
+        let tab = self.tabs.active();
         if let Some((visit, selected, paths)) = &self.dropped
-            && (*visit, *selected) == here
+            && *visit == tab.visit()
+            && selected.as_deref() == tab.selected_name()
         {
             let more = paths.len().saturating_sub(DROPPED_SHOWN);
             area = area.child(
@@ -328,21 +412,42 @@ impl Shell {
 
     /// Keeps the active tab's scroll position, if its list is the one on screen.
     fn save_scroll(&mut self) {
+        let tab = self.tabs.active();
         let state = self.scroll.0.borrow();
-        if self.shown == Some(self.tabs.active().visit()) && state.last_item_size.is_some() {
-            self.tabs
-                .set_scroll(-f32::from(state.base_handle.offset().y));
+        if self.handle_of != Some(tab.visit()) || state.last_item_size.is_none() {
+            return;
+        }
+        let offset = -f32::from(state.base_handle.offset().y);
+        // A list still waiting for its position counts once it is scrolled.
+        if self.shown == Some(tab.visit()) || offset > 0.0 {
+            self.shown = Some(tab.visit());
+            self.tabs.set_scroll(offset);
         }
     }
 
-    /// Once the active tab has rows, puts its list where the tab left it.
+    /// Moves the list to where the tab says it is, after the rows changed.
+    fn put_scroll(&mut self) {
+        let tab = self.tabs.active();
+        if self.shown == Some(tab.visit())
+            && let Some(offset) = tab.scroll()
+        {
+            let state = self.scroll.0.borrow();
+            state.base_handle.set_offset(point(px(0.), px(-offset)));
+        }
+    }
+
+    /// Once the active tab's rows allow it, puts its list where the tab left it.
     fn restore_scroll(&mut self) {
         let tab = self.tabs.active();
-        if self.shown == Some(tab.visit()) || !matches!(tab.rows(), Some(Ok(_))) {
+        if self.handle_of != Some(tab.visit()) {
+            // A fresh handle carries nothing over from the last list.
+            self.scroll = UniformListScrollHandle::new();
+            self.handle_of = Some(tab.visit());
+        }
+        let has_rows = matches!(tab.rows(), Some(Ok(rows)) if !rows.is_empty());
+        if self.shown == Some(tab.visit()) || !has_rows || tab.holding() {
             return;
         }
-        // A fresh handle carries nothing over from the last list.
-        self.scroll = UniformListScrollHandle::new();
         match (tab.scroll(), tab.selected()) {
             (Some(offset), _) => {
                 let state = self.scroll.0.borrow();
@@ -363,6 +468,7 @@ impl Shell {
     ) {
         self.save_scroll();
         change(&mut self.tabs);
+        self.put_scroll();
         self.start_reads(window, cx);
         cx.notify();
     }
@@ -377,6 +483,7 @@ impl Shell {
 
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(ix) = self.tabs.step(delta) {
+            self.shown = self.handle_of;
             self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
             cx.notify();
         }
@@ -398,6 +505,7 @@ impl Shell {
             Command::CloseTab => self.close_tab(self.tabs.active_index(), window, cx),
             Command::NextTab => self.change(window, cx, |tabs| tabs.cycle(1)),
             Command::PreviousTab => self.change(window, cx, |tabs| tabs.cycle(-1)),
+            Command::ToggleHidden => self.change(window, cx, Tabs::toggle_hidden),
         }
     }
 
@@ -430,14 +538,24 @@ impl Shell {
         ix: usize,
         row: &Row,
         visit: u64,
+        now: Option<Date>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let selected = self.tabs.active().selected() == Some(ix);
         // A folder has no size, so its name gets that column too.
-        let size = (!row.is_dir).then(|| listing::format_size(row.size));
-        let taken = size.as_ref().map_or(0.0, |_| ROW_GAP + SIZE_COLUMN);
+        let size = (!row.is_dir).then(|| match row.stat {
+            Stat::Done => listing::format_size(row.size),
+            Stat::Pending | Stat::Failed => String::new(),
+        });
+        let date = row
+            .modified
+            .and_then(Date::local)
+            .zip(now)
+            .map_or_else(String::new, |(then, now)| listing::format_date(then, now));
+        let taken = size.as_ref().map_or(0.0, |_| ROW_GAP + SIZE_COLUMN) + ROW_GAP + DATE_COLUMN;
         let room = COLUMN - ROW_LEFT - ROW_RIGHT - taken;
+        let id = row.id;
         let face = if row.is_dir {
             font("Spine Text").bold()
         } else {
@@ -461,7 +579,7 @@ impl Shell {
                 (sample, drag)
             });
         div()
-            .id(ix)
+            .id(id as usize)
             .when_some(drag, |d, (sample, drag)| {
                 d.on_drag(drag, |drag, _, _, cx| {
                     cx.new(|_| DragName(drag.name.clone()))
@@ -471,7 +589,7 @@ impl Shell {
                 })
             })
             .w_full()
-            .h(px(32.))
+            .h(px(ROW_HEIGHT))
             .pl(px(ROW_LEFT))
             .pr(px(ROW_RIGHT))
             .flex()
@@ -483,10 +601,13 @@ impl Shell {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     // The list may have changed since this row was drawn.
-                    if this.tabs.active().visit() != visit {
+                    let tab = this.tabs.active();
+                    let Some(ix) = tab.index_of(id).filter(|_| tab.visit() == visit) else {
                         return;
-                    }
+                    };
                     this.tabs.select(ix);
+                    // Used where it is: do not move it later.
+                    this.shown = Some(visit);
                     if event.click_count == 2 {
                         this.change(window, cx, Tabs::open_selected);
                     } else {
@@ -497,7 +618,8 @@ impl Shell {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| {
-                    if this.tabs.active().visit() == visit {
+                    let tab = this.tabs.active();
+                    if let Some(ix) = tab.index_of(id).filter(|_| tab.visit() == visit) {
                         this.change(window, cx, |tabs| tabs.open_in_background(ix));
                     }
                 }),
@@ -511,16 +633,57 @@ impl Shell {
                     .when(row.is_dir, |d| d.font_weight(FontWeight::BOLD))
                     .child(shown),
             )
-            .children(size.map(|size| {
+            .children(size.map(|size| cell(SIZE_COLUMN, selected).child(size)))
+            .child(cell(DATE_COLUMN, selected).child(date))
+    }
+
+    /// The column names; a click sorts by one, a second click turns it round.
+    fn columns(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let order = self.tabs.order();
+        let column = |key: Key, name: &'static str| {
+            let sorted = order.key == key;
+            let mark = match (sorted, order.reverse) {
+                (false, _) => "",
+                (true, false) => " ↑",
+                (true, true) => " ↓",
+            };
+            div()
+                .id(name)
+                .when(sorted, |d| d.text_color(rgb(TEXT)))
+                .hover(|d| d.text_color(rgb(TEXT)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.change(window, cx, |tabs| tabs.sort_by(key));
+                    }),
+                )
+                .child(format!("{name}{mark}"))
+        };
+        div()
+            .h(px(30.))
+            .flex_shrink_0()
+            .pl(px(ROW_LEFT))
+            .pr(px(ROW_RIGHT))
+            .flex()
+            .items_center()
+            .gap(px(ROW_GAP))
+            .text_size(px(13.))
+            .text_color(rgb(DIM))
+            .child(div().flex_1().flex().child(column(Key::Name, "Name")))
+            .child(
                 div()
                     .w(px(SIZE_COLUMN))
-                    .flex_shrink_0()
                     .flex()
                     .justify_end()
-                    .text_size(px(13.))
-                    .when(!selected, |d| d.text_color(rgb(DIM)))
-                    .child(size)
-            }))
+                    .child(column(Key::Size, "Size")),
+            )
+            .child(
+                div()
+                    .w(px(DATE_COLUMN))
+                    .flex()
+                    .justify_end()
+                    .child(column(Key::Modified, "Changed")),
+            )
     }
 
     fn list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -532,19 +695,25 @@ impl Shell {
                 .into_any_element()
         };
         let visit = self.tabs.active().visit();
+        let reading = self.tabs.active().reading();
         match self.tabs.active().rows() {
             None => note("Reading…".into()),
             Some(Err(error)) => note(error.clone().into()),
+            Some(Ok(rows)) if rows.is_empty() && reading => note("Reading…".into()),
             Some(Ok(rows)) if rows.is_empty() => note("Empty".into()),
             Some(Ok(rows)) => {
-                let rows = rows.clone();
+                let rows = rows.shown.clone();
                 uniform_list(
                     "rows",
                     rows.len(),
                     cx.processor(
                         move |this: &mut Self, range: std::ops::Range<usize>, window, cx| {
+                            // Their sizes are read before the others'.
+                            this.tabs.want(range.clone());
+                            let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+                            let now = now.and_then(|now| Date::local(now.as_secs() as i64));
                             range
-                                .map(|ix| this.row(ix, &rows[ix], visit, window, cx))
+                                .map(|ix| this.row(ix, &rows[ix], visit, now, window, cx))
                                 .collect::<Vec<_>>()
                         },
                     ),
@@ -679,7 +848,8 @@ impl Shell {
     /// Every parent folder, wrapping so that each stays clickable.
     fn breadcrumbs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut line = div()
-            .min_h(px(20.))
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_wrap()
             .gap_x(px(4.))
@@ -705,7 +875,17 @@ impl Shell {
                     .child(name.replace(char::is_control, " ")),
             );
         }
-        line
+        let rows = self.tabs.active().rows();
+        let count = rows.and_then(|rows| rows.as_ref().ok().map(|rows| item_count(rows.len())));
+        div()
+            .min_h(px(20.))
+            .flex()
+            .items_start()
+            .gap(px(ROW_GAP))
+            .text_size(px(13.))
+            .text_color(rgb(DIM))
+            .child(line)
+            .children(count.map(|count| div().flex_shrink_0().child(count)))
     }
 }
 
@@ -713,11 +893,21 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.restore_scroll();
         self.sync_stage(window, cx);
+        let rows = self.tabs.active().rows();
+        self.painted = rows.and_then(|rows| {
+            let rows = rows.as_ref().ok()?;
+            Some(Painted {
+                rows: rows.len(),
+                listed: rows.listed,
+                done: rows.done,
+            })
+        });
         self.drawn = self.stage.showing().map(|picture| picture.path.clone());
         let dropped = cx.listener(|this, paths: &ExternalPaths, _, cx| {
             // Listed only: nothing is copied, moved or opened.
             let tab = this.tabs.active();
-            this.dropped = Some((tab.visit(), tab.selected(), paths.paths().to_vec()));
+            let selected = tab.selected_name().map(OsString::from);
+            this.dropped = Some((tab.visit(), selected, paths.paths().to_vec()));
             cx.notify();
         });
         let top_row = self.top_row(window, cx);
@@ -768,6 +958,7 @@ impl Render for Shell {
                                     .child(self.breadcrumbs(cx))
                                     .child(title::title(title, self.title_cache.clone(), TEXT)),
                             )
+                            .child(self.columns(cx))
                             .child(div().flex_1().min_h_0().child(self.list(cx))),
                     )
                     .child(self.stage_area()),
@@ -791,10 +982,18 @@ mod tests {
     }
 
     #[test]
+    fn items_are_counted() {
+        assert_eq!(item_count(0), "0 items");
+        assert_eq!(item_count(1), "1 item");
+        assert_eq!(item_count(100_000), "100000 items");
+    }
+
+    #[test]
     fn keys() {
         let ctrl = |key, shift| command(key, true, false, shift);
         let alt = |key| command(key, false, true, false);
         let plain = |key| command(key, false, false, false);
+        assert_eq!(ctrl("h", false), Some(Command::ToggleHidden));
         assert_eq!(ctrl("t", false), Some(Command::NewTab));
         assert_eq!(ctrl("w", false), Some(Command::CloseTab));
         assert_eq!(ctrl("tab", false), Some(Command::NextTab));
