@@ -422,7 +422,7 @@ fn sized(
 
 /// Attributes (ACLs are two of them), group, mode and times, in the order in
 /// which none undoes another.
-fn copy_meta(
+pub(super) fn copy_meta(
     source: &Path,
     meta: &Metadata,
     target: &Path,
@@ -853,7 +853,29 @@ pub(super) fn rename_entry(source: &Path, target: &Path, out: &mut Outcome) -> R
     }
 }
 
-fn move_into(
+/// Makes an empty folder at the free name `path`.
+pub(super) fn new_folder_into(
+    path: &Path,
+    control: &Control,
+    out: &mut Outcome,
+) -> Result<(), Error> {
+    control.checkpoint()?;
+    let change = |id| Change::CreatedDir {
+        path: path.into(),
+        id,
+    };
+    out.intend(&change(Identity::default()))?;
+    gate(Op::Mkdir, path)
+        .and_then(|()| fs::create_dir(path))
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => Error::Exists(path.into()),
+            _ => failed("create", path)(error),
+        })?;
+    out.done(change(Identity::at(path)))?;
+    sync_dir(parent(path))
+}
+
+pub(super) fn move_into(
     source: &Path,
     target: &Path,
     control: &Control,
@@ -913,6 +935,8 @@ pub(super) fn remove_sources(
         let change = Change::RemovedDir {
             path: copied.source.clone(),
             copy: copied.target.clone(),
+            id: Identity::of(&copied.meta),
+            mode: copied.meta.mode() & 0o7777,
         };
         out.intend(&change)?;
         // Only an empty folder goes: what was skipped or added keeps it.

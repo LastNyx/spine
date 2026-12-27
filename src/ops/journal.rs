@@ -100,6 +100,10 @@ impl Journal {
 /// Tab-separated, with paths encoded so that they hold neither tab nor newline.
 fn line(done: bool, change: &Change) -> String {
     let none = Path::new("");
+    let mode = match change {
+        Change::RemovedDir { mode, .. } => *mode,
+        _ => 0,
+    };
     let (kind, path, other, info, id) = match change {
         Change::CreatedDir { path, id } => ("mkdir", path, none, none, *id),
         Change::Created { from, path, id } => {
@@ -107,9 +111,7 @@ fn line(done: bool, change: &Change) -> String {
         }
         Change::Moved { from, path, id } => ("moved", path, from.as_path(), none, *id),
         Change::RemovedSource { path, copy, id } => ("unlinked", path, copy.as_path(), none, *id),
-        Change::RemovedDir { path, copy } => {
-            ("rmdir", path, copy.as_path(), none, Identity::default())
-        }
+        Change::RemovedDir { path, copy, id, .. } => ("rmdir", path, copy.as_path(), none, *id),
         Change::Trashed {
             from,
             path,
@@ -118,7 +120,7 @@ fn line(done: bool, change: &Change) -> String {
         } => ("trashed", path, from.as_path(), info.as_path(), *id),
     };
     format!(
-        "{}\t{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        "{}\t{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{mode:o}\n",
         if done { "after" } else { "before" },
         encode(path),
         encode(other),
@@ -144,6 +146,7 @@ fn parse(line: &[u8]) -> Option<Record> {
         size,
         secs,
         nanos,
+        mode,
     ] = fields[..]
     else {
         return None;
@@ -177,7 +180,12 @@ fn parse(line: &[u8]) -> Option<Record> {
             copy: other,
             id,
         },
-        b"rmdir" => Change::RemovedDir { path, copy: other },
+        b"rmdir" => Change::RemovedDir {
+            path,
+            copy: other,
+            id,
+            mode: u32::from_str_radix(text(mode)?, 8).ok()?,
+        },
         b"trashed" => Change::Trashed {
             from: other,
             path,

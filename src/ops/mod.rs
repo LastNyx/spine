@@ -11,6 +11,9 @@ mod tests;
 pub mod trash;
 #[cfg(test)]
 mod trash_tests;
+pub mod undo;
+#[cfg(test)]
+mod undo_tests;
 
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -95,7 +98,7 @@ impl Control {
 }
 
 /// Which file a path held, to notice later that it holds another.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Identity {
     pub device: u64,
     pub inode: u64,
@@ -144,10 +147,13 @@ pub enum Change {
         copy: PathBuf,
         id: Identity,
     },
-    /// An emptied source folder of such a move.
+    /// An emptied source folder of such a move; `id` and `mode` are what it
+    /// had before anything left it.
     RemovedDir {
         path: PathBuf,
         copy: PathBuf,
+        id: Identity,
+        mode: u32,
     },
     /// Now at `path` in a Trash folder, described by `info`.
     Trashed {

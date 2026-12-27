@@ -17,7 +17,7 @@ use super::fs::{
 use super::journal::Journal;
 use super::plan::{Choice, Clash, Kind, Meets, Mode, Node, Plan, Side, same_mount, space};
 use super::trash::{NAME_MAX, Trash, numbered};
-use super::{Change, Control, Error, Outcome, Problem, ProblemKind};
+use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
 
 #[derive(Debug, Default)]
 pub struct Report {
@@ -34,9 +34,18 @@ struct Run<'a> {
     clashes: Vec<Clash>,
     /// The planned names, which "keep both" must not take.
     claimed: HashSet<PathBuf>,
-    /// Merged source folders of a move, each after those inside it, with its
-    /// target and whether something was left in it on purpose.
-    emptied: Vec<(PathBuf, PathBuf, bool)>,
+    /// Merged source folders of a move, each after those inside it.
+    emptied: Vec<Emptied>,
+}
+
+struct Emptied {
+    source: PathBuf,
+    target: PathBuf,
+    /// Whether something was left in it on purpose.
+    left: bool,
+    /// The folder as it was before anything left it.
+    id: Identity,
+    mode: u32,
 }
 
 fn side_at(path: &Path) -> Result<Option<Side>, Error> {
@@ -102,13 +111,19 @@ impl<'a> Run<'a> {
         let now = side_at(&node.target)?;
         match (&node.meets, now) {
             (Meets::Merge(old, children), Some(now)) if old.still(&now) => {
+                let before = lstat(&node.source)?;
                 let mut left = false;
                 for child in children {
                     left |= self.node(child)?;
                 }
                 if self.mode == Mode::Move {
-                    let pair = (node.source.clone(), node.target.clone(), left);
-                    self.emptied.push(pair);
+                    self.emptied.push(Emptied {
+                        source: node.source.clone(),
+                        target: node.target.clone(),
+                        left,
+                        id: Identity::of(&before),
+                        mode: before.mode() & 0o7777,
+                    });
                 }
                 self.control().add_item();
                 Ok(left)
@@ -220,11 +235,14 @@ impl<'a> Run<'a> {
             .chain(&walk.folders)
             .map(|copied| parent(&copied.source).to_path_buf())
             .collect();
-        for (source, target, left) in std::mem::take(&mut self.emptied) {
+        for emptied in std::mem::take(&mut self.emptied) {
+            let Emptied { source, left, .. } = emptied;
             control.checkpoint()?;
             let change = Change::RemovedDir {
                 path: source.clone(),
-                copy: target,
+                copy: emptied.target,
+                id: emptied.id,
+                mode: emptied.mode,
             };
             self.walk.out.intend(&change)?;
             match gate(Op::Rmdir, &source).and_then(|()| fs::remove_dir(&source)) {

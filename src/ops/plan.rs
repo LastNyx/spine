@@ -136,6 +136,12 @@ pub struct Plan {
     pub(super) nodes: Vec<Node>,
 }
 
+impl Plan {
+    pub(super) fn sources(&self) -> Vec<PathBuf> {
+        self.nodes.iter().map(|node| node.source.clone()).collect()
+    }
+}
+
 /// Whether a rename from `source` into `folder` stays on one mount.
 pub(super) fn same_mount(source: &Path, folder: &Path) -> bool {
     let mount = |path: &Path| {

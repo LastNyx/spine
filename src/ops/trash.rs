@@ -241,6 +241,31 @@ fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
     )?)
 }
 
+/// Moves what `info` describes from `file` back to exactly `to`, which must be
+/// free.
+pub(super) fn take_out(
+    file: &Path,
+    to: &Path,
+    info: &Path,
+    out: &mut Outcome,
+) -> Result<(), Error> {
+    let change = Change::Moved {
+        from: file.into(),
+        path: to.into(),
+        id: Identity::at(file),
+    };
+    out.intend(&change)?;
+    rename_to_free(file, to).map_err(|error| match errno(&error) {
+        Some(Errno::EXIST) => Error::Exists(to.into()),
+        _ => failed("restore", to)(error),
+    })?;
+    out.done(change)?;
+    sync_dir(parent(to))?;
+    sync_dir(parent(file))?;
+    discard(info, &mut out.problems);
+    sync_dir(parent(info))
+}
+
 impl Trash {
     /// `data_home` is `$XDG_DATA_HOME`; `mounts` are all local mount points.
     pub fn new(data_home: PathBuf, mounts: Vec<PathBuf>, uid: u32) -> Trash {
