@@ -3,7 +3,8 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::ops::Deref;
+use std::iter;
+use std::ops::{Deref, Range};
 use std::sync::Arc;
 
 /// Characters at the end of a name that are never cut.
@@ -484,6 +485,123 @@ pub fn cut_middle(name: &str, room: f32, width: impl Fn(&str) -> f32) -> String 
     shown
 }
 
+/// A name as drawn in a result, and where in it the matched parts are. The
+/// name is cut as [`cut_tail`] does it, unless that loses the first match:
+/// then the cut moves so that it stays.
+pub fn cut_name(
+    name: &str,
+    matched: &[Range<usize>],
+    room: f32,
+    width: impl Fn(&str) -> f32,
+) -> (String, Vec<Range<usize>>) {
+    let cut = cut_tail(name, room, &width);
+    if cut == name {
+        return (cut, matched.to_vec());
+    }
+    // The start and end of the name that are left of it.
+    let kept = cut.match_indices('…').find_map(|(at, mark)| {
+        let (head, tail) = (&cut[..at], &cut[at + mark.len()..]);
+        (name.starts_with(head) && name.ends_with(tail)).then(|| (at, name.len() - tail.len()))
+    });
+    let (head, tail) = kept.unwrap_or((0, name.len()));
+    let mut kept = vec![0..head, tail..name.len()];
+    if let Some(first) = matched.first()
+        && !(first.end <= head || first.start >= tail)
+    {
+        kept = keeping(name, first.clone(), room, &width);
+    }
+    let shown = draw(name, &kept);
+    let mut marks = Vec::new();
+    let (mut at, mut end) = (0, 0);
+    for part in &kept {
+        if part.start > end {
+            at += '…'.len_utf8();
+        }
+        for mark in matched {
+            let (from, to) = (mark.start.max(part.start), mark.end.min(part.end));
+            if from < to {
+                marks.push(at + from - part.start..at + to - part.start);
+            }
+        }
+        at += part.len();
+        end = part.end;
+    }
+    (shown, marks)
+}
+
+/// The parts `kept` of `name`, with an ellipsis for what is between them.
+fn draw(name: &str, kept: &[Range<usize>]) -> String {
+    let mut shown = String::new();
+    let mut end = 0;
+    for part in kept {
+        if part.start > end {
+            shown.push('…');
+        }
+        shown.push_str(&name[part.clone()]);
+        end = part.end;
+    }
+    if end < name.len() {
+        shown.push('…');
+    }
+    shown
+}
+
+/// The parts of a name too long for `room` that keep `matched` in sight.
+fn keeping(
+    name: &str,
+    matched: Range<usize>,
+    room: f32,
+    width: impl Fn(&str) -> f32,
+) -> Vec<Range<usize>> {
+    let fits = |kept: &[Range<usize>]| width(&draw(name, kept)) <= room;
+    // Where characters start and end.
+    let edges: Vec<usize> = name
+        .char_indices()
+        .map(|(at, _)| at)
+        .chain([name.len()])
+        .collect();
+    let within = |from: usize, to: usize| {
+        let edges = edges.iter().copied();
+        edges.filter(move |&at| at >= from && at <= to)
+    };
+    // The longest of these, given shortest first, that fits. Each width is a
+    // layout on the UI thread, so few are asked for.
+    let longest = |mut parts: Vec<Vec<Range<usize>>>| {
+        // The longest of all may have one ellipsis less, so it is tried first.
+        if parts.last().is_some_and(|kept| fits(kept)) {
+            return parts.pop();
+        }
+        let count = parts.partition_point(|kept| fits(kept));
+        parts.truncate(count);
+        parts.pop()
+    };
+    // All from the match on, and as much of the start as goes with it.
+    let tail = matched.start..name.len();
+    let with_tail = within(0, matched.start).map(|head| vec![0..head, tail.clone()]);
+    if let Some(kept) = longest(with_tail.collect()) {
+        return kept;
+    }
+    let dot = name.rfind('.').filter(|&at| at > matched.end);
+    let ending = dot.unwrap_or(name.len())..name.len();
+    // The start up to the match or past it, and the extension.
+    let with_head = within(matched.end, ending.start).map(|to| vec![0..to, ending.clone()]);
+    if let Some(kept) = longest(with_head.collect()) {
+        return kept;
+    }
+    // The match in the middle, with the extension if that goes too.
+    for ending in [ending, name.len()..name.len()] {
+        let around =
+            within(0, matched.start).map(|head| vec![0..head, matched.clone(), ending.clone()]);
+        if let Some(kept) = longest(around.collect()) {
+            return kept;
+        }
+    }
+    // Not even the match: as much of its start as fits.
+    let start =
+        within(matched.start, matched.end).map(|to| iter::once(matched.start..to).collect());
+    longest(start.collect()).unwrap_or_default()
+}
+
 /// The row selected after moving `delta` rows, out of `count`.
 pub fn step(selected: Option<usize>, delta: isize, count: usize) -> Option<usize> {
     let last = count.checked_sub(1)?;
@@ -611,6 +729,55 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// The drawn name and the underlined parts, with every letter 1 wide.
+    fn underlined(name: &str, word: &str, room: f32) -> (String, Vec<String>) {
+        let at = name.find(word).unwrap();
+        let width = |text: &str| text.chars().count() as f32;
+        let (shown, marks) = cut_name(
+            name,
+            std::slice::from_ref(&(at..at + word.len())),
+            room,
+            width,
+        );
+        assert!(width(&shown) <= room, "{shown}");
+        let marks = marks.into_iter().map(|mark| shown[mark].to_string());
+        let marks = marks.collect();
+        (shown, marks)
+    }
+
+    #[test]
+    fn the_underline_of_a_cut_name_follows_the_match() {
+        const NAME: &str = "signal_strength_dark_orange.9.png";
+        let shown = |word, room| underlined(NAME, word, room);
+        let is = |text: &str, mark: &str| (text.to_string(), vec![mark.to_string()]);
+        // Before the cut.
+        assert_eq!(shown("sig", 20.0), is("signal…_orange.9.png", "sig"));
+        // After it.
+        assert_eq!(shown("orange", 20.0), is("signal…_orange.9.png", "orange"));
+        // Inside it: the cut moves.
+        assert_eq!(shown("dark", 24.0), is("signal…dark_orange.9.png", "dark"));
+        assert_eq!(shown("strength", 16.0), is("si…strength….png", "strength"));
+        // Across its edge.
+        assert_eq!(shown("l_str", 20.0), is("signal_strength….png", "l_str"));
+        // More than fits: as much of its start as does.
+        assert_eq!(shown("strength_dark", 8.0), is("…streng…", "streng"));
+        // Accents and the like keep their bytes.
+        assert_eq!(
+            underlined("ünïcödé-ünïcödé-report-of-the-year.pdf", "report", 20.0),
+            is("ünïcödé-…report….pdf", "report")
+        );
+    }
+
+    #[test]
+    fn a_name_that_fits_keeps_every_underline() {
+        let width = |text: &str| text.chars().count() as f32;
+        let marks = [0..1, 3..4];
+        assert_eq!(
+            cut_name("abcd", &marks, 10.0, width),
+            ("abcd".into(), marks.to_vec())
+        );
+    }
+
     #[test]
     fn a_name_that_is_not_utf8_keeps_its_bytes() {
         use std::ffi::OsStr;

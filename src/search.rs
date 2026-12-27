@@ -4,11 +4,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
+use std::future;
 use std::io;
 use std::ops::Range;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::task::{Poll, Waker};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::index::Index;
@@ -255,6 +260,16 @@ pub struct Found {
     pub hits: Vec<(PathBuf, bool)>,
     pub total: usize,
     pub guess: Option<String>,
+    /// The places of the hits, once [`Found::place`] has made them.
+    places: Vec<Place>,
+}
+
+impl Found {
+    /// Tells the hits apart here, so that the UI thread need not.
+    pub fn place(&mut self) {
+        let paths: Vec<&Path> = self.hits.iter().map(|(path, _)| path.as_path()).collect();
+        self.places = places(&paths);
+    }
 }
 
 /// What one root's index answered, each hit with its rank, lower is better.
@@ -284,6 +299,7 @@ pub fn merge(mut parts: Vec<Part>) -> Found {
         hits: hits.into_iter().map(|(_, path, dir)| (path, dir)).collect(),
         total,
         guess,
+        places: Vec::new(),
     }
 }
 
@@ -342,12 +358,163 @@ pub struct Hit {
     pub row: Row,
     pub path: PathBuf,
     /// The end of the folder's path that tells it from the others of its name.
-    pub place: String,
+    pub place: Place,
 }
 
-/// For each of `paths`, the shortest end of its folder's path that no other of
-/// the same name has: the folder's own name if the name is alone.
-pub fn places(paths: &[&Path]) -> Vec<String> {
+/// Where a result is, as told apart from the others of its name.
+#[derive(Clone, Default)]
+pub struct Place {
+    /// Every folder that tells it from one of the others, and the last.
+    full: String,
+    /// What to say when that is too long, the most wanted first.
+    shorter: Vec<String>,
+    /// The differing name alone, for when not even the last folder fits.
+    bare: Option<String>,
+}
+
+impl Place {
+    /// The label with all it has to say.
+    #[cfg(test)]
+    pub fn text(&self) -> &str {
+        &self.full
+    }
+
+    /// What of it goes into `room`.
+    pub fn fit(&self, room: f32, width: impl Fn(&str) -> f32) -> String {
+        let fits = |label: &&String| width(label) <= room;
+        let mut labels = [&self.full].into_iter().chain(&self.shorter);
+        if let Some(label) = labels.find(fits).or(self.bare.as_ref().filter(fits)) {
+            return label.clone();
+        }
+        cut_middle(self.shorter.last().unwrap_or(&self.full), room, width)
+    }
+}
+
+/// What parts the words of a folder's name.
+const SEPARATORS: [char; 4] = ['-', '_', ' ', '.'];
+
+/// The bytes at the start of `a` that `b` starts with too, in whole characters.
+fn shared_start(a: &str, b: &str) -> usize {
+    let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b);
+    same.map(|(c, _)| c.len_utf8()).sum()
+}
+
+/// The same for the end.
+fn shared_end(a: &str, b: &str) -> usize {
+    let same = a.chars().rev().zip(b.chars().rev());
+    let same = same.take_while(|(a, b)| a == b);
+    same.map(|(c, _)| c.len_utf8()).sum()
+}
+
+/// For each word that `word` takes of the names, how much of them all those
+/// with it share, if there is more than one.
+fn kin<'a>(
+    names: &[&'a str],
+    word: fn(&'a str) -> &'a str,
+    shared: fn(&str, &str) -> usize,
+) -> HashMap<&'a str, usize> {
+    // The first name with the word, what is shared so far, and how many.
+    let mut kin: HashMap<&str, (&str, usize, usize)> = HashMap::new();
+    for &name in names {
+        let (first, length, count) = kin.entry(word(name)).or_insert((name, name.len(), 0));
+        *length = (*length).min(shared(first, name));
+        *count += 1;
+    }
+    kin.into_iter()
+        .filter(|(_, (_, _, count))| *count > 1)
+        .map(|(word, (_, length, _))| (word, length))
+        .collect()
+}
+
+/// A name cut short, if no other of those beside it then reads the same.
+#[derive(Default)]
+struct Cut {
+    /// Without the words it starts with like its relatives.
+    led: Option<String>,
+    /// And without those it ends with like them.
+    both: Option<String>,
+}
+
+/// The cuts of the folder names that stand beside each other. Relatives share
+/// the first, or last, word.
+fn cut_shared<'a>(names: &[&'a str]) -> HashMap<&'a str, Cut> {
+    let first = |name: &'a str| name.split(SEPARATORS).next().unwrap_or(name);
+    let last = |name: &'a str| name.rsplit(SEPARATORS).next().unwrap_or(name);
+    let starts = kin(names, first, shared_start);
+    let ends = kin(names, last, shared_end);
+    let cuts: Vec<(&str, String, String)> = names
+        .iter()
+        .map(|&name| {
+            let from = starts.get(first(name)).map_or(0, |&shared| {
+                if name[shared..].starts_with(SEPARATORS) {
+                    shared + 1
+                } else {
+                    name[..shared].rfind(SEPARATORS).map_or(0, |at| at + 1)
+                }
+            });
+            let to = ends.get(last(name)).map_or(name.len(), |&shared| {
+                let shared = name.len() - shared;
+                if name[..shared].ends_with(SEPARATORS) {
+                    shared - 1
+                } else {
+                    let after = name[shared..].find(SEPARATORS);
+                    after.map_or(name.len(), |at| shared + at)
+                }
+            });
+            let from = if from < name.len() { from } else { 0 };
+            let start = if from > 0 { "…" } else { "" };
+            let led = format!("{start}{}", &name[from..]);
+            let both = if to > from && to < name.len() {
+                format!("{start}{}…", &name[from..to])
+            } else {
+                led.clone()
+            };
+            (name, led, both)
+        })
+        .collect();
+    let (mut led, mut both): (HashMap<&str, usize>, HashMap<&str, usize>) = Default::default();
+    for (_, one, other) in &cuts {
+        *led.entry(one).or_default() += 1;
+        *both.entry(other).or_default() += 1;
+    }
+    cuts.iter()
+        .map(|(name, one, other)| {
+            let cut = Cut {
+                led: (led[one.as_str()] == 1).then(|| one.clone()),
+                both: (both[other.as_str()] == 1).then(|| other.clone()),
+            };
+            (*name, cut)
+        })
+        .collect()
+}
+
+/// The folders at these depths above the file, 0 the nearest, from the top
+/// down, with a mark where some are left out.
+fn label(parent: &[&OsStr], depths: &[usize], top: Option<&str>) -> String {
+    let mut shown = Vec::new();
+    let mut above = None;
+    for &depth in depths.iter().rev() {
+        if above.is_some_and(|above| above > depth + 1) {
+            shown.push("…".into());
+        }
+        let name = parent[parent.len() - 1 - depth].to_string_lossy();
+        shown.push(match top.filter(|_| above.is_none()) {
+            Some(top) => top.into(),
+            // The join gives the root its slash.
+            None if name == "/" => String::new(),
+            None => name.into_owned(),
+        });
+        above = Some(depth);
+    }
+    match shown.join("/") {
+        root if root.is_empty() => "/".into(),
+        label => label,
+    }
+}
+
+/// For each of `paths`, what tells its folder from those of the others of the
+/// same name: the folder's own name if the name is alone.
+pub fn places(paths: &[&Path]) -> Vec<Place> {
     let parents: Vec<Vec<&OsStr>> = paths
         .iter()
         .map(|path| {
@@ -359,31 +526,118 @@ pub fn places(paths: &[&Path]) -> Vec<String> {
     for (at, path) in paths.iter().enumerate() {
         named.entry(path.file_name()).or_default().push(at);
     }
-    let mut places = vec![String::new(); paths.len()];
+    let mut places = vec![Place::default(); paths.len()];
     for group in named.into_values() {
-        let mut untold = group.clone();
-        let deepest = group.iter().map(|&at| parents[at].len()).max();
-        for length in 1..=deepest.unwrap_or(0) {
-            let end = |at: usize| &parents[at][parents[at].len().saturating_sub(length)..];
-            let mut seen: HashMap<&[&OsStr], usize> = HashMap::new();
-            for &at in &group {
-                *seen.entry(end(at)).or_default() += 1;
-            }
-            untold.retain(|&at| {
-                // The same path twice is never told apart.
-                let told = seen[end(at)] == 1 || Some(length) == deepest;
-                if told {
-                    let shown: PathBuf = end(at).iter().collect();
-                    places[at] = shown.to_string_lossy().into_owned();
-                }
-                !told
-            });
-            if untold.is_empty() {
-                break;
-            }
-        }
+        place_group(&parents, &group, &mut places);
     }
     places
+}
+
+/// [`places`] for the paths of one name, given the folders each is in.
+fn place_group(parents: &[Vec<&OsStr>], group: &[usize], places: &mut [Place]) {
+    let end = |at: usize, length: usize| &parents[at][parents[at].len().saturating_sub(length)..];
+    let folder = |at: usize, depth: usize| {
+        let above = parents[at].len().checked_sub(depth + 1);
+        above.map(|above| parents[at][above])
+    };
+    // The depths at which each differs from one that was the same below.
+    let mut telling: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut untold = group.to_vec();
+    let deepest = group.iter().map(|&at| parents[at].len()).max().unwrap_or(0);
+    // Each told apart, with how far up that was and the cuts of the names there.
+    let mut told = Vec::new();
+    for length in 1..=deepest {
+        let depth = length - 1;
+        let mut beside: HashMap<&[&OsStr], HashSet<Option<&OsStr>>> = HashMap::new();
+        for &at in group {
+            let names = beside.entry(end(at, depth)).or_default();
+            names.insert(folder(at, depth));
+        }
+        let mut seen: HashMap<&[&OsStr], usize> = HashMap::new();
+        for &at in group {
+            *seen.entry(end(at, length)).or_default() += 1;
+        }
+        let mut cuts: HashMap<&[&OsStr], Rc<HashMap<&str, Cut>>> = HashMap::new();
+        untold.retain(|&at| {
+            let names = &beside[end(at, depth)];
+            if names.len() > 1 && depth < parents[at].len() {
+                telling.entry(at).or_default().push(depth);
+            }
+            // The same path twice is never told apart.
+            let done = seen[end(at, length)] == 1 || length == deepest;
+            if done {
+                let top = depth.min(parents[at].len().saturating_sub(1));
+                let cuts = cuts.entry(end(at, depth)).or_insert_with(|| {
+                    let names = names.iter().flatten().filter_map(|name| name.to_str());
+                    Rc::new(cut_shared(&names.collect::<Vec<_>>()))
+                });
+                told.push((at, top, cuts.clone()));
+            }
+            !done
+        });
+        if untold.is_empty() {
+            break;
+        }
+    }
+    let mut labels = Vec::with_capacity(told.len());
+    for (at, top, cuts) in told {
+        let parent = &parents[at];
+        if parent.is_empty() {
+            continue;
+        }
+        let mut depths = telling.remove(&at).unwrap_or_default();
+        // The nearest and the highest are always said.
+        depths.extend([0, top]);
+        depths.sort_unstable();
+        depths.dedup();
+        let context = telling_context(top);
+        labels.push((at, top, cuts, label(parent, &depths, None), context));
+    }
+    let mut full: HashMap<&str, usize> = HashMap::new();
+    let mut brief: HashMap<String, usize> = HashMap::new();
+    for (at, _, _, long, context) in &labels {
+        *full.entry(long).or_default() += 1;
+        *brief
+            .entry(label(&parents[*at], context, None))
+            .or_default() += 1;
+    }
+    for (at, top, cuts, long, context) in &labels {
+        let parent = &parents[*at];
+        let mut place = Place {
+            full: long.clone(),
+            ..Place::default()
+        };
+        // Two that would read the same say every folder.
+        if full[long.as_str()] > 1 {
+            let every: Vec<usize> = (0..=*top).collect();
+            place.full = label(parent, &every, None);
+        } else if brief[&label(parent, context, None)] == 1 {
+            place.shorter.push(label(parent, context, None));
+            if let Some(name) = parent[parent.len() - 1 - top].to_str()
+                && name != "/"
+            {
+                let cut = cuts.get(name);
+                let mut shown = name;
+                if let Some(led) = cut.and_then(|cut| cut.led.as_deref()) {
+                    place.shorter.push(label(parent, context, Some(led)));
+                    shown = led;
+                }
+                if let Some(both) = cut.and_then(|cut| cut.both.as_deref()) {
+                    place.shorter.push(label(parent, context, Some(both)));
+                    shown = both;
+                }
+                if context.len() > 1 {
+                    place.bare = Some(format!("{shown}/…"));
+                }
+            }
+        }
+        places[*at] = place;
+    }
+}
+
+/// The depths of the short label: the highest and the nearest folder.
+fn telling_context(top: usize) -> Vec<usize> {
+    if top == 0 { vec![0] } else { vec![0, top] }
 }
 
 /// `text`, or as much of its start and end as fits in `room` around an
@@ -412,6 +666,87 @@ pub fn cut_middle(text: &str, room: f32, width: impl Fn(&str) -> f32) -> String 
         }
     }
     cut(fits)
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// A thread of its own for queries, at the priority of the one that made it,
+/// so that none waits behind a picture decode. They run one after the other.
+pub struct Queries {
+    /// `None` if the thread could not be made.
+    jobs: Option<mpsc::Sender<Job>>,
+}
+
+impl Default for Queries {
+    fn default() -> Self {
+        let (jobs, asked) = mpsc::channel::<Job>();
+        let thread = thread::Builder::new().name("spine-query".into());
+        let started = thread.spawn(move || {
+            for job in asked {
+                // A query that fails must not take the later ones with it.
+                let _ = panic::catch_unwind(AssertUnwindSafe(job));
+            }
+        });
+        if let Err(error) = &started {
+            eprintln!("no thread for queries: {error}");
+        }
+        Queries {
+            jobs: started.is_ok().then_some(jobs),
+        }
+    }
+}
+
+impl Queries {
+    /// Hands `work` to the thread and does not wait. The answer is `None` if
+    /// it was never done.
+    pub fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> impl Future<Output = Option<T>> + 'static {
+        let slot = Arc::new(Mutex::new(Slot {
+            answer: None,
+            over: false,
+            waker: None,
+        }));
+        // Dropped with the job, done or not, it wakes whoever waits.
+        let done = Done(slot.clone());
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Box::new(move || done.answer(work())));
+        }
+        future::poll_fn(move |context| {
+            let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.over {
+                return Poll::Ready(slot.answer.take());
+            }
+            slot.waker = Some(context.waker().clone());
+            Poll::Pending
+        })
+    }
+}
+
+struct Slot<T> {
+    answer: Option<T>,
+    over: bool,
+    waker: Option<Waker>,
+}
+
+/// The query thread's end of an answer.
+struct Done<T>(Arc<Mutex<Slot<T>>>);
+
+impl<T> Done<T> {
+    fn answer(self, answer: T) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).answer = Some(answer);
+    }
+}
+
+impl<T> Drop for Done<T> {
+    fn drop(&mut self) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.over = true;
+        if let Some(waker) = slot.waker.take() {
+            waker.wake();
+        }
+    }
 }
 
 /// The search that is open: what is typed and what is shown for it.
@@ -462,7 +797,7 @@ impl Search {
         Hit {
             row,
             path,
-            place: String::new(),
+            place: Place::default(),
         }
     }
 
@@ -497,7 +832,11 @@ impl Search {
             .and_then(|at| hits.iter().position(|hit| hit.path == at))
             .unwrap_or(0);
         self.hits = Arc::new(hits);
-        self.place_hits();
+        if found.places.len() == self.hits.len() {
+            self.put_places(found.places);
+        } else {
+            self.place_hits();
+        }
         (self.total, self.guess) = (found.total, found.guess);
         self.answered = Some(asked);
         true
@@ -508,7 +847,11 @@ impl Search {
         let hits = Arc::make_mut(&mut self.hits);
         let paths: Vec<&Path> = hits.iter().map(|hit| hit.path.as_path()).collect();
         let places = places(&paths);
-        for (hit, place) in hits.iter_mut().zip(places) {
+        self.put_places(places);
+    }
+
+    fn put_places(&mut self, places: Vec<Place>) {
+        for (hit, place) in Arc::make_mut(&mut self.hits).iter_mut().zip(places) {
             hit.place = place;
         }
     }
@@ -555,8 +898,9 @@ impl Search {
     }
 
     /// The rows whose size and date are still to be read.
-    pub fn unread(&self) -> Vec<(u32, PathBuf)> {
+    pub fn unread(&self, most: usize) -> Vec<(u32, PathBuf)> {
         let pending = self.hits.iter().filter(|hit| hit.row.stat == Stat::Pending);
+        let pending = pending.take(most);
         pending.map(|hit| (hit.row.id, hit.path.clone())).collect()
     }
 
@@ -644,6 +988,7 @@ pub fn folders_for(text: &str, home: &Path) -> Found {
             .map(|(_, path)| (path, true))
             .collect(),
         guess: None,
+        places: Vec::new(),
     }
 }
 
@@ -857,6 +1202,7 @@ mod tests {
             hits: names.iter().map(|&name| (name.into(), false)).collect(),
             total: names.len(),
             guess: None,
+            places: Vec::new(),
         }
     }
 
@@ -1082,7 +1428,13 @@ mod tests {
 
     #[test]
     fn places_tell_results_of_one_name_apart() {
-        let told = |paths: &[&str]| places(&paths.iter().map(Path::new).collect::<Vec<_>>());
+        let told = |paths: &[&str]| -> Vec<String> {
+            let paths: Vec<&Path> = paths.iter().map(Path::new).collect();
+            places(&paths)
+                .iter()
+                .map(|place| place.text().into())
+                .collect()
+        };
         assert_eq!(
             told(&[
                 "/h/spine/src/main.rs",
@@ -1092,14 +1444,14 @@ mod tests {
             ]),
             [
                 "spine/src",
-                "h/sill/src-tauri/src",
-                "old/sill/src-tauri/src",
+                "h/…/src-tauri/src",
+                "old/…/src-tauri/src",
                 "docs"
             ]
         );
         assert_eq!(
             told(&["/h/a/projects/x/src/lib.rs", "/h/b/projects/x/src/lib.rs"]),
-            ["a/projects/x/src", "b/projects/x/src"]
+            ["a/…/src", "b/…/src"]
         );
         // One parent is the end of the other; a file in the root.
         assert_eq!(told(&["/a/f", "/x/a/f", "/f"]), ["/a", "x/a", "/"]);
@@ -1108,13 +1460,137 @@ mod tests {
         let asked = search.ask();
         search.answer(asked, found(&["/p/one/src/m", "/p/two/src/m"]));
         let of = |search: &Search| -> Vec<String> {
-            search.hits().iter().map(|hit| hit.place.clone()).collect()
+            search
+                .hits()
+                .iter()
+                .map(|hit| hit.place.text().into())
+                .collect()
         };
         assert_eq!(of(&search), ["one/src", "two/src"]);
         search.stream(asked, vec![("/q/one/src/m".into(), false)]);
         assert_eq!(of(&search), ["p/one/src", "two/src", "q/one/src"]);
         search.drop_result(Path::new("/q/one/src/m"));
         assert_eq!(of(&search), ["one/src", "two/src"]);
+    }
+
+    /// The place column, with every letter 7 px wide.
+    fn column(paths: &[&str]) -> Vec<String> {
+        let width = |text: &str| 7.0 * text.chars().count() as f32;
+        let paths: Vec<&Path> = paths.iter().map(Path::new).collect();
+        let places = places(&paths);
+        places.iter().map(|place| place.fit(170.0, width)).collect()
+    }
+
+    #[test]
+    fn places_differ_in_the_first_folder() {
+        assert_eq!(
+            column(&[
+                "/h/p/hermes-mobile/src-tauri/src/main.rs",
+                "/h/p/hermes-mobile-wt-taskbar/src-tauri/src/main.rs",
+                "/h/p/hermes-mobile-wt-share/src-tauri/src/main.rs",
+                "/h/p/spine/src/main.rs",
+            ]),
+            [
+                "hermes-mobile/…/src",
+                "…wt-taskbar/…/src",
+                "…wt-share/…/src",
+                "spine/src",
+            ]
+        );
+        // The shared end of a name goes too, when its start is not enough.
+        assert_eq!(
+            column(&[
+                "/h/alpha-service-of-the-company/app/src/m",
+                "/h/gamma-service-of-the-company/app/src/m",
+            ]),
+            ["alpha…/…/src", "gamma…/…/src"]
+        );
+    }
+
+    #[test]
+    fn places_differ_in_a_middle_folder() {
+        assert_eq!(
+            column(&[
+                "/home/someone/projects/alpha-frontend/packages/app/src/m",
+                "/home/someone/projects/beta-frontend/packages/app/src/m",
+            ]),
+            ["alpha-frontend/…/src", "beta-frontend/…/src"]
+        );
+    }
+
+    #[test]
+    fn places_differ_in_the_last_folder() {
+        assert_eq!(
+            column(&[
+                "/h/projects/application/source/components-buttons-primary/m",
+                "/h/projects/application/source/components-buttons-secondary/m",
+            ]),
+            ["…primary", "…secondary"]
+        );
+    }
+
+    #[test]
+    fn places_differ_by_a_name_too_long_to_fit() {
+        let shown = column(&[
+            "/h/a-name-that-no-column-could-ever-hold-one/src/m",
+            "/h/b/src/m",
+        ]);
+        assert!(
+            shown[0].starts_with("a-name") && shown[0].contains('…'),
+            "{shown:?}"
+        );
+        assert!(shown[0].chars().count() <= 24, "{shown:?}");
+        assert_eq!(shown[1], "b/src");
+    }
+
+    /// Waits for a future on this thread.
+    fn wait<T>(future: impl Future<Output = T>) -> T {
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Arc::new(Unpark(std::thread::current())).into();
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return output;
+            }
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    fn queries_run_in_order_on_a_thread_of_their_own() {
+        let queries = Queries::default();
+        let name = || std::thread::current().name().map(String::from);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        // Asking never waits for the answer.
+        let first = queries.run(move || {
+            let _ = held.recv_timeout(Duration::from_secs(5));
+            name()
+        });
+        let second = queries.run(name);
+        release.send(()).expect("the first is still waiting");
+        let own = Some("spine-query".to_string());
+        assert_eq!(wait(first), Some(own.clone()));
+        assert_eq!(wait(second), Some(own));
+        // A query that fails says so, and the next still runs.
+        assert_eq!(wait(queries.run(|| -> u8 { panic!("boom") })), None);
+        assert_eq!(wait(queries.run(|| 7)), Some(7));
+    }
+
+    #[test]
+    fn places_made_off_the_ui_thread_are_the_ones_shown() {
+        let mut answered = found(&["/p/one/src/m", "/p/two/src/m"]);
+        answered.place();
+        let mut search = Search::default();
+        let asked = search.ask();
+        search.answer(asked, answered);
+        let places: Vec<&str> = search.hits().iter().map(|hit| hit.place.text()).collect();
+        assert_eq!(places, ["one/src", "two/src"]);
     }
 
     #[test]

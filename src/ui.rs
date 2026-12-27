@@ -20,8 +20,8 @@ use gpui::{
 use image::Frame;
 
 use crate::bench::{
-    Bench, OpenBench, Painted, SearchBench, SelectBench, StageBench, bench_frame, open_bench_frame,
-    search_bench_frame, select_bench_frame, stage_bench_frame,
+    Answered, Bench, OpenBench, Painted, SearchBench, SelectBench, StageBench, bench_frame,
+    open_bench_frame, search_bench_frame, select_bench_frame, stage_bench_frame,
 };
 use crate::index::library::Service;
 use crate::listing::{Date, Key, Row, Stat};
@@ -29,7 +29,7 @@ use crate::mosaic::{self, Choosing, Content, Face, Folder, Made, Previews, Scan,
 use crate::places::{self, Asking, Place};
 use crate::preview_cache::{self, Store, Warm};
 use crate::reader::{Reader, Update};
-use crate::search::{self, Engine, Search};
+use crate::search::{self, Engine, Queries, Search};
 use crate::stage::{Job, Quality, Stage, Steps, Target, Text, Travel, View};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
@@ -417,6 +417,9 @@ pub struct Shell {
     row_previews: Previews<Shown>,
     /// The number of the query whose results the last frame showed.
     pub(crate) answered_drawn: Option<u64>,
+    /// When the query last answered ran, for `--bench-search`.
+    pub(crate) answered: Option<Answered>,
+    queries: Queries,
     /// The title is being typed in.
     searching: bool,
     search: Search,
@@ -494,6 +497,8 @@ impl Shell {
             bench_select: args.bench_select,
             row_previews: Previews::default(),
             answered_drawn: None,
+            answered: None,
+            queries: Queries::default(),
             searching: false,
             search: Search::default(),
             engine: Arc::default(),
