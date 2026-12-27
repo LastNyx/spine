@@ -1,21 +1,33 @@
 //! The names of every file below one root, packed for fast search. No GPUI
 //! types. Sizes and dates are not kept: they are read for the results on show.
 
+pub mod library;
 pub mod query;
 mod scan;
+pub mod store;
 pub mod walk;
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FOLDER: u8 = 1;
 const SKIPPED: u8 = 2;
 /// The bytes after the name are its lower-case copy.
 const LOWER: u8 = 4;
+/// No longer there; the next refresh leaves it out.
+const DEAD: u8 = 8;
 /// The parent of the entries directly in the root.
 const ROOT: u32 = u32::MAX;
+
+/// Tells whether a folder is still the one that was read, and unchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stamp {
+    pub ino: u64,
+    /// Nanoseconds since 1970.
+    pub mtime: i64,
+}
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -29,7 +41,13 @@ struct Entry {
     depth: u8,
 }
 
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Entries are numbered from 0 and a folder always comes before what is in it.
+#[derive(Clone)]
 pub struct Index {
     root: PathBuf,
     /// Every name, each followed by its lower-case copy where that differs.
@@ -37,20 +55,27 @@ pub struct Index {
     entries: Vec<Entry>,
     folders: usize,
     skipped: usize,
+    /// Entries taken out since the walk.
+    dead: usize,
+    root_stamp: Option<Stamp>,
+    /// Of the folders that have one, by number.
+    stamps: Vec<(u32, Stamp)>,
     /// With `entries.len()`, tells a searcher that its last answer is stale.
     id: u64,
 }
 
 impl Index {
     pub fn new(root: PathBuf) -> Index {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         Index {
             root,
             names: Vec::new(),
             entries: Vec::new(),
             folders: 0,
             skipped: 0,
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            dead: 0,
+            root_stamp: None,
+            stamps: Vec::new(),
+            id: next_id(),
         }
     }
 
@@ -87,10 +112,105 @@ impl Index {
         }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The stamp of a folder, `None` for the root, if it has one.
+    pub fn stamp(&self, id: Option<u32>) -> Option<Stamp> {
+        let Some(id) = id else {
+            return self.root_stamp;
+        };
+        let at = self.stamps.binary_search_by_key(&id, |stamp| stamp.0);
+        at.ok().map(|at| self.stamps[at].1)
+    }
+
+    pub fn set_stamp(&mut self, id: Option<u32>, stamp: Stamp) {
+        let Some(id) = id else {
+            self.root_stamp = Some(stamp);
+            return;
+        };
+        match self.stamps.binary_search_by_key(&id, |stamp| stamp.0) {
+            Ok(at) => self.stamps[at].1 = stamp,
+            Err(at) => self.stamps.insert(at, (id, stamp)),
+        }
+    }
+
+    /// Takes out an entry and, if it is a folder, all that is in it.
+    pub fn kill(&mut self, id: u32) {
+        // Nothing is in a file, so there is no need to look further.
+        let end = if self.is_dir(id) {
+            self.entries.len()
+        } else {
+            id as usize + 1
+        };
+        for at in id as usize..end {
+            let entry = self.entries[at];
+            // A folder comes before what is in it, so one pass is enough.
+            let below =
+                entry.parent != ROOT && self.entries[entry.parent as usize].kind & DEAD != 0;
+            if entry.kind & DEAD != 0 || !(at == id as usize || below) {
+                continue;
+            }
+            self.entries[at].kind |= DEAD;
+            self.dead += 1;
+            self.folders -= usize::from(entry.kind & FOLDER != 0);
+            self.skipped -= usize::from(entry.kind & SKIPPED != 0);
+        }
+        self.id = next_id();
+    }
+
+    pub fn is_dead(&self, id: u32) -> bool {
+        self.entries[id as usize].kind & DEAD != 0
+    }
+
+    /// What is in the folder `parent`, `None` for the root.
+    pub fn children(&self, parent: Option<u32>) -> impl Iterator<Item = u32> {
+        let from = parent.map_or(0, |at| at + 1);
+        let parent = parent.unwrap_or(ROOT);
+        (from..self.entries.len() as u32).filter(move |&id| {
+            let entry = self.entries[id as usize];
+            entry.parent == parent && entry.kind & DEAD == 0
+        })
+    }
+
+    /// The folder at `path` below the root, `Some(None)` for the root itself.
+    pub fn folder(&self, path: &Path) -> Option<Option<u32>> {
+        let mut at = None;
+        // Each name of the path comes after the one before it, so this is one
+        // pass over the entries.
+        for name in path.iter() {
+            at = Some(
+                self.children(at)
+                    .find(|&id| self.is_dir(id) && self.name(id) == name)?,
+            );
+        }
+        Some(at)
+    }
+
+    /// Puts the entries of `below`, an index of the folder `at`, into it.
+    pub fn graft(&mut self, at: u32, below: &Index) {
+        let first = self.entries.len() as u32;
+        if let Some(stamp) = below.root_stamp {
+            self.set_stamp(Some(at), stamp);
+        }
+        for id in 0..below.len() as u32 {
+            let parent = below.parent(id).map_or(at, |parent| first + parent);
+            let new = self.push(Some(parent), below.name(id).as_bytes(), below.is_dir(id));
+            if below.entries[id as usize].kind & SKIPPED != 0 {
+                self.skip(new);
+            }
+        }
+        for &(id, stamp) in &below.stamps {
+            self.set_stamp(Some(first + id), stamp);
+        }
+    }
+
     /// Gives back the room kept for more entries.
     pub fn shrink(&mut self) {
         self.names.shrink_to_fit();
         self.entries.shrink_to_fit();
+        self.stamps.shrink_to_fit();
     }
 
     pub fn len(&self) -> usize {
@@ -107,7 +227,9 @@ impl Index {
 
     /// The memory the entries and their names take.
     pub fn bytes(&self) -> usize {
-        self.names.capacity() + self.entries.capacity() * size_of::<Entry>()
+        self.names.capacity()
+            + self.entries.capacity() * size_of::<Entry>()
+            + self.stamps.capacity() * size_of::<(u32, Stamp)>()
     }
 
     pub fn name(&self, id: u32) -> &OsStr {
@@ -157,7 +279,6 @@ impl Index {
         self.entries[id as usize].kind & FOLDER != 0
     }
 
-    #[cfg(test)]
     pub fn is_skipped(&self, id: u32) -> bool {
         self.entries[id as usize].kind & SKIPPED != 0
     }
@@ -195,7 +316,6 @@ fn lower(name: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn paths_are_rebuilt_through_parents() {

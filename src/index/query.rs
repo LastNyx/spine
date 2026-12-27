@@ -293,7 +293,7 @@ struct Scan<'a> {
 impl Scan<'_> {
     fn test(&self, id: u32, found: &mut Found) {
         let (index, query) = (self.index, self.query);
-        if query.folder.is_some_and(|dir| dir != index.is_dir(id)) {
+        if index.is_dead(id) || query.folder.is_some_and(|dir| dir != index.is_dir(id)) {
             return;
         }
         let name = index.folded(id);

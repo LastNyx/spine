@@ -20,6 +20,7 @@ use crate::bench::{
     Bench, OpenBench, Painted, SelectBench, StageBench, bench_frame, open_bench_frame,
     select_bench_frame, stage_bench_frame,
 };
+use crate::index::library::Service;
 use crate::listing::{Date, Key, Row, Stat};
 use crate::mosaic::{self, Choosing, Content, Face, Folder, Made, Previews, Scan, Tile, Wanted};
 use crate::places::{self, Asking, Place};
@@ -306,6 +307,8 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
 pub struct Shell {
     pub(crate) tabs: Tabs,
     watches: Arc<Watches>,
+    /// The name index of home and the local drives.
+    index: Option<Service>,
     /// `--rows`: every folder read makes up this many rows instead.
     generated: Option<usize>,
     /// Set until the first read starts the bench.
@@ -393,6 +396,7 @@ impl Shell {
         let mut shell = Shell {
             tabs: Tabs::new(path),
             watches: Arc::new(Watches::new()),
+            index: None,
             generated: args.rows,
             bench_scroll: args.bench_scroll,
             title_cache: Rc::default(),
@@ -447,6 +451,12 @@ impl Shell {
             shell.cache_home = shell.tabs.active().path().join(".cache");
         }
         shell.trim_previews(cx);
+        // Not while measuring, and not for made-up files.
+        let measuring =
+            args.bench_scroll || args.bench_stage || args.bench_open || args.bench_select;
+        if !measuring && !args.sample && args.rows.is_none() {
+            shell.start_index();
+        }
         if args.bench_open {
             open_bench_frame(cx.entity(), OpenBench::starting_now(), window);
         }
@@ -454,6 +464,22 @@ impl Shell {
         shell.follow_places(cx);
         shell.find_monospace(cx);
         shell
+    }
+
+    /// Loads the name index, keeps it fresh and has it hear the folder watches.
+    fn start_index(&mut self) {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let dir = preview::cache_home().join("spine");
+        let started = Service::start(dir, home.into()).and_then(|index| {
+            self.watches.listen(index.listener()?);
+            Ok(index)
+        });
+        match started {
+            Ok(index) => self.index = Some(index),
+            Err(error) => eprintln!("index: {error}"),
+        }
     }
 
     /// Brings the preview store back under its limit, off the UI thread.
@@ -533,6 +559,10 @@ impl Shell {
                 let updated = this.update(cx, |this, cx| {
                     this.free
                         .retain(|path, _| places.iter().any(|place| place.path == *path));
+                    if let Some(index) = &this.index {
+                        let drives = places.iter().filter(|place| place.drive);
+                        index.set_drives(drives.map(|place| place.path.clone()).collect());
+                    }
                     this.places = places;
                     this.measure(cx);
                     cx.notify();
