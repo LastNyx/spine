@@ -22,9 +22,10 @@ use crate::bench::{
 use crate::listing::{Date, Key, Row, Stat};
 use crate::mosaic::{self, Content, Face, Folder, Previews, Scan, Tile, Wanted};
 use crate::places::{self, Asking, Place};
+use crate::preview_cache::{self, Store, Warm};
 use crate::reader::{Reader, Update};
 use crate::selection::Typed;
-use crate::stage::{Job, Quality, Stage, Target, Text, Travel, View};
+use crate::stage::{Job, Quality, Stage, Steps, Target, Text, Travel, View};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
 use crate::{Args, dnd, frame, listing, open, preview, stage, title, watch};
@@ -69,7 +70,8 @@ const ROW_RIGHT: f32 = 18.0;
 const ROW_GAP: f32 = 10.0;
 const SIZE_COLUMN: f32 = 68.0;
 const DATE_COLUMN: f32 = 82.0;
-/// How long after the last keyboard step the sharp picture is decoded.
+/// How long after the last of repeated keyboard steps the sharp picture is
+/// decoded.
 const SETTLE: Duration = Duration::from_millis(80);
 
 /// The width of `text` on one line. It must hold no line break.
@@ -109,7 +111,8 @@ fn cell(width: f32, selected: bool) -> gpui::Div {
 
 /// How many entries the list holds, as far as it is read.
 fn item_count(count: usize) -> String {
-    format!("{count} item{}", if count == 1 { "" } else { "s" })
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{} item{plural}", listing::group(count))
 }
 
 /// What the miniature of a row shows.
@@ -297,11 +300,16 @@ pub struct Shell {
     sample: Option<PathBuf>,
     pub(crate) stage: Stage<Arc<RenderImage>>,
     travel: Travel,
-    /// Keyboard steps taken, and whether the last is still fresh.
+    /// Keyboard steps taken, and whether they come in a run still going on.
     steps: u64,
     stepping: bool,
-    /// Where the shared thumbnail cache is.
-    cache_home: PathBuf,
+    pace: Steps,
+    /// Where the shared thumbnail cache and our preview store are.
+    pub(crate) cache_home: PathBuf,
+    /// The small versions still to make for the open folder.
+    pub(crate) warm: Warm,
+    /// Off while `--bench-stage` measures an empty preview store.
+    pub(crate) warming: bool,
     /// The system's monospace family.
     mono: SharedString,
     number_cache: Rc<RefCell<title::Cache>>,
@@ -367,7 +375,10 @@ impl Shell {
             travel: Travel::default(),
             steps: 0,
             stepping: false,
+            pace: Steps::default(),
             cache_home: preview::cache_home(),
+            warm: Warm::default(),
+            warming: !args.cold,
             mono: "DejaVu Sans Mono".into(),
             number_cache: Rc::default(),
             drawn: None,
@@ -397,6 +408,11 @@ impl Shell {
         if args.sample {
             shell.sample = Some(shell.tabs.active().path().to_path_buf());
         }
+        // An empty preview store of its own, hidden in the sample folder.
+        if args.cold {
+            shell.cache_home = shell.tabs.active().path().join(".cache");
+        }
+        shell.trim_previews(cx);
         if args.bench_open {
             open_bench_frame(cx.entity(), OpenBench::starting_now(), window);
         }
@@ -404,6 +420,53 @@ impl Shell {
         shell.follow_places(cx);
         shell.find_monospace(cx);
         shell
+    }
+
+    /// Brings the preview store back under its limit, off the UI thread.
+    fn trim_previews(&self, cx: &mut Context<Self>) {
+        let store = Store::under(&self.cache_home);
+        cx.background_spawn(async move { store.trim(preview_cache::LIMIT) })
+            .detach();
+    }
+
+    /// Follows which folder is open, and makes its missing small versions.
+    fn warm_up(&mut self, cx: &mut Context<Self>) {
+        let tab = self.tabs.active();
+        self.warm.open(tab.visit());
+        // Made-up rows have no files behind them.
+        if self.generated.is_some() || !self.warming {
+            return;
+        }
+        if self.warm.wants_first()
+            && let Some(Ok(rows)) = tab.rows()
+            && rows.listed
+        {
+            let first = rows
+                .shown
+                .iter()
+                .filter(|row| Mini::of(row) == Mini::Picture)
+                .take(preview_cache::FIRST)
+                .map(|row| row.file_name().to_os_string())
+                .collect();
+            self.warm.set_first(first);
+        }
+        let folder = tab.path().to_path_buf();
+        for name in self.warm.next() {
+            let (path, cache) = (folder.join(name), self.cache_home.clone());
+            let make = cx.background_spawn(async move { preview::make_small(&path, &cache) });
+            cx.spawn(async move |this, cx| {
+                make.await;
+                this.update(cx, |this, cx| {
+                    this.warm.finished();
+                    this.warm_up(cx);
+                    if this.warm.is_idle() {
+                        this.trim_previews(cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     /// Asks for the system's monospace family, off the UI thread.
@@ -693,6 +756,9 @@ impl Shell {
         // Nor while the selected file, or its size, is still to come.
         let coming = tab.selected_name().is_some() && row.is_none() && tab.reading();
         if coming || row.is_some_and(|row| row.stat == Stat::Pending) {
+            if let Some(name) = tab.selected_name() {
+                self.stage.leave(&tab.path().join(name));
+            }
             return;
         }
         let scale = window.scale_factor();
@@ -781,32 +847,48 @@ impl Shell {
         let scale = window.scale_factor();
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
         let base = self.mosaic.as_ref().map(|(base, _)| base.as_path());
-        let wanted = self
-            .tiles
-            .iter()
-            .filter_map(|tile| {
-                let name = tile.name.as_ref()?;
-                if tile.face != Face::File {
-                    return None;
-                }
-                let path = base?.join(&tile.within).join(name);
-                let picture = stage::is_picture(&path);
-                let (w, h) = (tile.rect.w, tile.rect.h);
-                if !picture && !(w > 110.0 && h > 80.0) {
-                    return None;
-                }
+        let files = self.tiles.iter().filter_map(|tile| {
+            let name = tile.name.as_ref()?;
+            if tile.face != Face::File {
+                return None;
+            }
+            let path = base?.join(&tile.within).join(name);
+            let picture = stage::is_picture(&path);
+            if !picture && !mosaic::reads_text(tile.rect) {
+                return None;
+            }
+            Some(Wanted {
+                path,
+                len: tile.size?.bytes,
+                size: if picture {
+                    (device(tile.rect.w), device(tile.rect.h))
+                } else {
+                    (0, 0)
+                },
+                picture,
+            })
+        });
+        // The pictures a folder tile shows, two beside each other at most.
+        let in_folders = self.tiles.iter().flat_map(|tile| {
+            let folder = base
+                .zip(tile.name.as_ref())
+                .map(|(base, name)| base.join(&tile.within).join(name));
+            let count = tile.pictures.len();
+            let columns = count.clamp(1, 2);
+            let size = (
+                device(tile.rect.w / columns as f32),
+                device(tile.rect.h / count.div_ceil(columns).max(1) as f32),
+            );
+            tile.pictures.iter().filter_map(move |(name, len)| {
                 Some(Wanted {
-                    path,
-                    len: tile.size?.bytes,
-                    size: if picture {
-                        (device(w), device(h))
-                    } else {
-                        (0, 0)
-                    },
-                    picture,
+                    path: folder.as_ref()?.join(name),
+                    len: *len,
+                    size,
+                    picture: true,
                 })
             })
-            .collect();
+        });
+        let wanted = files.chain(in_folders).collect();
         let (jobs, free) = self.previews.want(wanted);
         for image in free {
             cx.drop_image(image, Some(window));
@@ -822,6 +904,14 @@ impl Shell {
         if self.generated.is_some() {
             return;
         }
+        self.warm.open(self.tabs.active().visit());
+        self.warm.see(
+            rows.iter()
+                .filter(|row| Mini::of(row) == Mini::Picture)
+                .map(|row| row.file_name().to_os_string())
+                .collect(),
+        );
+        self.warm_up(cx);
         let folder = self.tabs.active().path();
         let scale = window.scale_factor();
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
@@ -1002,6 +1092,61 @@ impl Shell {
         )
     }
 
+    /// What a folder tile without a frame shows: its pictures, or else how
+    /// many it holds.
+    fn folder_inside(&self, tile: &Tile, folder: &Path) -> gpui::Div {
+        let path = tile.name.as_ref().map(|name| folder.join(name));
+        let loaded: Vec<&Arc<RenderImage>> = tile
+            .pictures
+            .iter()
+            .filter_map(
+                |(name, _)| match self.previews.get(&path.as_ref()?.join(name)) {
+                    Some(Content::Picture(picture)) => Some(picture),
+                    _ => None,
+                },
+            )
+            .collect();
+        if !loaded.is_empty() {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .children(loaded.chunks(2).map(|row| {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .children(row.iter().map(|&picture| {
+                            div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                                img(picture.clone())
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                        }))
+                }));
+        }
+        let narrow = tile.rect.w < 80.0;
+        let text = match tile.holds {
+            Some(0) => "Empty".into(),
+            Some(count) if narrow => listing::group(count),
+            Some(count) => item_count(count),
+            // Not looked into: its size, if that much is known.
+            None => tile
+                .size
+                .map_or_else(|| "Folder".into(), mosaic::Size::text),
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(if narrow { 11.0 } else { TAB_TEXT }))
+            .child(text)
+    }
+
     /// One tile and, over a frame, its lid.
     fn tile(
         &self,
@@ -1051,20 +1196,23 @@ impl Shell {
             }))
             .border_2()
             .border_color(rgb(if tile.inner { FRAME } else { BACKGROUND }));
+        let chip = mosaic::chip(rect);
+        let narrow = rect.w < 110.0;
         body = match (tile.face, content) {
-            (Face::More(rest), _) => body.child(number(format!("+{rest}"))),
+            (Face::More(rest), _) => body.child(number(format!("+{}", listing::group(rest)))),
             (Face::File, Some(Content::Picture(picture))) => body.child(
                 img(picture.clone())
                     .size_full()
                     .object_fit(ObjectFit::Cover),
             ),
             (Face::File, Some(Content::Text(lines))) => {
-                let room = ((rect.h - TILE_TOP) / TILE_LINE).max(0.0) as usize;
+                let top = if chip { TILE_TOP } else { 6.0 };
+                let room = ((rect.h - top) / TILE_LINE).max(0.0) as usize;
                 body.child(
                     div()
                         .size_full()
-                        .pt(px(TILE_TOP))
-                        .px(px(14.))
+                        .pt(px(top))
+                        .px(px(if narrow { 5.0 } else { 14.0 }))
                         .flex()
                         .flex_col()
                         .overflow_hidden()
@@ -1084,33 +1232,35 @@ impl Shell {
             // Too small to be worth reading: a picture or text comes later, or
             // never.
             (Face::File, None)
-                if big
-                    && !(rect.w > 110.0 && rect.h > 80.0)
-                    && !stage::is_picture(Path::new(&shown)) =>
+                if big && !mosaic::reads_text(rect) && !stage::is_picture(Path::new(&shown)) =>
             {
                 body.child(number(size.clone()))
             }
-            (Face::Folder, _) if tile.empty && rect.w >= 80.0 => body.child(number("Empty".into())),
+            (Face::Folder, _) => body.child(self.folder_inside(tile, &folder)),
             _ => body,
         };
         if !frame {
             body = body.hover(|d| d.border_color(rgb(ACCENT)));
             let face = font("Spine Text");
             let width = |text: &str| line_width(window, &face, TAB_TEXT, text);
-            let room = rect.w - 24.0;
-            if name.is_some() && rect.h > 40.0 && room >= 60.0 {
+            let padding = if narrow { 5.0 } else { 10.0 };
+            if name.is_some() && chip {
                 body = body.child(
                     div()
                         .absolute()
                         .left_0()
                         .top_0()
-                        .px(px(10.))
+                        .px(px(padding))
                         .py(px(5.))
                         .bg(rgb(BACKGROUND))
                         .text_size(px(TAB_TEXT))
                         .whitespace_nowrap()
-                        .child(mosaic::label(&shown, room, width)),
+                        .child(mosaic::label(&shown, rect.w - 4.0 - 2.0 * padding, width)),
                 );
+            } else if name.is_some() {
+                // Too low for a label: the name comes with the pointer.
+                let name = SharedString::from(shown.clone());
+                body = body.tooltip(move |_, cx| cx.new(|_| DragName(name.clone())).into());
             }
         }
         // A frame is clicked on its lid; a tile anywhere.
@@ -1142,11 +1292,11 @@ impl Shell {
                         .font_weight(FontWeight::BOLD)
                         .child(shown),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .child(if tile.empty { "Empty".into() } else { size }),
-                );
+                .child(div().flex_shrink_0().child(if tile.holds == Some(0) {
+                    "Empty".into()
+                } else {
+                    size
+                }));
             Some(lid)
         } else {
             body = body.on_mouse_down(MouseButton::Left, click);
@@ -1212,10 +1362,14 @@ impl Shell {
         self.drawn = None;
     }
 
-    /// Puts the sharp decode off until the keyboard has been still a moment.
+    /// In a run of keyboard steps, puts the sharp decode off until the keyboard
+    /// has been still a moment.
     fn stepped(&mut self, cx: &mut Context<Self>) {
         self.steps += 1;
-        self.stepping = true;
+        self.stepping = self.pace.repeats(Instant::now());
+        if !self.stepping {
+            return;
+        }
         let step = self.steps;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
@@ -1227,6 +1381,28 @@ impl Shell {
             })
         })
         .detach();
+    }
+
+    /// A file's size across the stage, under its name if given.
+    fn big_size(&self, name: Option<&str>, bytes: u64) -> gpui::Div {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .px(px(32.))
+            .children(name.map(|name| {
+                div()
+                    .w_full()
+                    .truncate()
+                    .font_weight(FontWeight::BOLD)
+                    .child(name.to_string())
+            }))
+            .child(div().w_full().child(title::title(
+                listing::format_size(bytes).into(),
+                self.number_cache.clone(),
+                TEXT,
+            )))
     }
 
     /// The right-hand side: the picture or size, the drop list and, while files
@@ -1265,15 +1441,8 @@ impl Shell {
                             .child(line.clone())
                     })),
             ),
-            View::Number(bytes) => {
-                area.child(div().size_full().flex().items_center().px(px(32.)).child(
-                    div().w_full().child(title::title(
-                        listing::format_size(*bytes).into(),
-                        self.number_cache.clone(),
-                        TEXT,
-                    )),
-                ))
-            }
+            View::Number(bytes) => area.child(self.big_size(None, *bytes)),
+            View::Coming(name, bytes) => area.child(self.big_size(Some(name), *bytes)),
         };
         let tab = self.tabs.active();
         if let Some((visit, selected, paths)) = &self.dropped
@@ -1296,7 +1465,9 @@ impl Shell {
                         let shown = path.to_string_lossy().replace(char::is_control, " ");
                         div().w_full().flex_shrink_0().truncate().child(shown)
                     }))
-                    .when(more > 0, |d| d.child(format!("and {more} more"))),
+                    .when(more > 0, |d| {
+                        d.child(format!("and {} more", listing::group(more)))
+                    }),
             );
         }
         area.child(
@@ -1792,7 +1963,19 @@ impl Shell {
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| this.close_tab(ix, window, cx)),
                     )
-                    .child(shown),
+                    .child(shown)
+                    // A thin line between inactive tabs.
+                    .when(!active, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .top(px(10.))
+                                .bottom(px(10.))
+                                .w(px(1.))
+                                .bg(rgb(FRAME)),
+                        )
+                    }),
             );
         }
         strip
@@ -1895,6 +2078,8 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.restore_scroll();
+        // A folder that was left gets no more small versions made.
+        self.warm.open(self.tabs.active().visit());
         self.sync_stage(window, cx);
         self.sync_mosaic(window, cx);
         let rows = self.tabs.active().rows();
@@ -2014,7 +2199,10 @@ mod tests {
     fn items_are_counted() {
         assert_eq!(item_count(0), "0 items");
         assert_eq!(item_count(1), "1 item");
-        assert_eq!(item_count(100_000), "100000 items");
+        assert_eq!(item_count(999), "999 items");
+        assert_eq!(item_count(1000), "1,000 items");
+        assert_eq!(item_count(100_000), "100,000 items");
+        assert_eq!(item_count(1_234_567), "1,234,567 items");
     }
 
     #[test]

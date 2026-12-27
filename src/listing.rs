@@ -488,6 +488,19 @@ pub fn step(selected: Option<usize>, delta: isize, count: usize) -> Option<usize
     Some(selected.map_or(0, |i| i.saturating_add_signed(delta).min(last)))
 }
 
+/// `count` with a comma between thousands.
+pub fn group(count: usize) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::new();
+    for (ix, digit) in digits.chars().enumerate() {
+        if ix > 0 && (digits.len() - ix) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
 /// A size in decimal units, two or three figures.
 pub fn format_size(bytes: u64) -> String {
     if bytes < 1000 {

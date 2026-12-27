@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage, metadata::Orientation};
+use jpeg_decoder::PixelFormat;
 use md5::{Digest, Md5};
 
+use crate::preview_cache::{self, Store};
 use crate::stage::Quality;
 
 const MAX_PIXELS: u64 = 200_000_000;
@@ -31,8 +33,9 @@ const LINE_CHARS: usize = 500;
 
 /// Reads a picture, cropped to the shape of a `width` by `height` stage and no
 /// bigger than it, in the BGRA order GPUI draws. A small version comes from the
-/// shared thumbnail cache under `cache` or from the file's EXIF thumbnail; with
-/// neither, the sharp one is read at once. A broken file is an error.
+/// shared thumbnail cache or our own store under `cache`, from the file's EXIF
+/// thumbnail or from a scaled JPEG decode; with none of these, the sharp one is
+/// read at once. A broken file is an error.
 pub fn load(
     path: &Path,
     size: (u32, u32),
@@ -41,14 +44,84 @@ pub fn load(
 ) -> Result<(Quality, RgbaImage), String> {
     // A decoder that panics on a strange file must not take the window along.
     catch_unwind(AssertUnwindSafe(|| {
-        if quality == Quality::Small
-            && let Some(picture) = cached_thumbnail(cache, path).or_else(|| exif_thumbnail(path))
+        if quality == Quality::Sharp {
+            return decode(path, size).map(|pixels| (Quality::Sharp, pixels));
+        }
+        let store = Store::under(cache);
+        let entry = store.entry(path);
+        let kept = || entry.as_ref().and_then(|entry| store.load(entry));
+        if let Some(picture) = cached_thumbnail(cache, path)
+            .or_else(kept)
+            .or_else(|| exif_thumbnail(path))
         {
             return Ok((Quality::Small, fit(picture, size)));
         }
-        decode(path, size).map(|pixels| (Quality::Sharp, pixels))
+        // A failed write only means it is made again next time.
+        let save = |picture: &DynamicImage| {
+            if let Some(entry) = &entry {
+                let _ = store.save(entry, picture);
+            }
+        };
+        if let Some(picture) = scaled_jpeg(path) {
+            save(&picture);
+            return Ok((Quality::Small, fit(picture, size)));
+        }
+        let picture = whole(path)?;
+        save(&picture);
+        Ok((Quality::Sharp, fit(picture, size)))
     }))
     .unwrap_or_else(|_| Err(format!("{}: the decoder gave up", path.display())))
+}
+
+/// Puts a small version of `path` into our store, unless there is one there or
+/// in the shared cache.
+pub fn make_small(path: &Path, cache: &Path) {
+    // Whatever goes wrong shows when the picture is looked at.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let store = Store::under(cache);
+        let Some(entry) = store.entry(path) else {
+            return;
+        };
+        if store.holds(&entry) || cached_thumbnail(cache, path).is_some() {
+            return;
+        }
+        if let Some(picture) = scaled_jpeg(path).or_else(|| whole(path).ok()) {
+            let _ = store.save(&entry, &picture);
+        }
+    }));
+}
+
+/// A JPEG decoded at an eighth, a quarter or half of its size, whichever is
+/// still no smaller than a small version, and turned upright. `None` for
+/// anything that does not work out this way.
+fn scaled_jpeg(path: &Path) -> Option<DynamicImage> {
+    if !is_file(path) {
+        return None;
+    }
+    let mut decoder = jpeg_decoder::Decoder::new(BufReader::new(fs::File::open(path).ok()?));
+    decoder.set_max_decoding_buffer_size(MAX_ALLOC as usize);
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    if u64::from(info.width) * u64::from(info.height) > MAX_PIXELS {
+        return None;
+    }
+    let side = preview_cache::SIDE as u16;
+    let (width, height) = decoder.scale(side, side).ok()?;
+    let pixels = decoder.decode().ok()?;
+    let (width, height) = (u32::from(width), u32::from(height));
+    let mut picture = match info.pixel_format {
+        PixelFormat::L8 => {
+            DynamicImage::ImageLuma8(image::GrayImage::from_raw(width, height, pixels)?)
+        }
+        PixelFormat::RGB24 => {
+            DynamicImage::ImageRgb8(image::RgbImage::from_raw(width, height, pixels)?)
+        }
+        PixelFormat::L16 | PixelFormat::CMYK32 => return None,
+    };
+    if let Some(orientation) = decoder.exif_data().and_then(Orientation::from_exif_chunk) {
+        picture.apply_orientation(orientation);
+    }
+    Some(picture)
 }
 
 /// Opening a pipe would wait for ever.
@@ -77,13 +150,18 @@ fn open(path: &Path) -> Result<(impl ImageDecoder, Orientation), String> {
     Ok((decoder, orientation))
 }
 
-/// The whole picture at full size, then fitted to the stage.
-fn decode(path: &Path, size: (u32, u32)) -> Result<RgbaImage, String> {
+/// The whole picture at full size, upright.
+fn whole(path: &Path) -> Result<DynamicImage, String> {
     let (decoder, orientation) = open(path)?;
     let mut picture =
         DynamicImage::from_decoder(decoder).map_err(|e| format!("{}: {e}", path.display()))?;
     picture.apply_orientation(orientation);
-    Ok(fit(picture, size))
+    Ok(picture)
+}
+
+/// The whole picture, then fitted to the stage.
+fn decode(path: &Path, size: (u32, u32)) -> Result<RgbaImage, String> {
+    Ok(fit(whole(path)?, size))
 }
 
 /// The largest centred part of `picture` with the shape `wide` by `high`.
@@ -439,6 +517,52 @@ mod tests {
             let [blue, _, red, _] = pixels.get_pixel(4, y).0;
             assert!(red > 150 && blue < 100, "row {y}: {red} {blue}");
         }
+    }
+
+    #[test]
+    fn a_jpeg_has_a_scaled_upright_small_version_which_is_kept() {
+        let temp = Sample::create().unwrap();
+        let cache = temp.dir().join("cache");
+        let path = temp.dir().join("big.jpg");
+        let mut file = encoded(4096, 2048, [0, 0, 255], image::ImageFormat::Jpeg);
+        // EXIF orientation 6: a quarter turn.
+        let mut tiff = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        tiff.extend([0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+        tiff.extend(0u32.to_le_bytes());
+        let mut segment = vec![0xff, 0xe1];
+        segment.extend((tiff.len() as u16 + 8).to_be_bytes());
+        segment.extend(b"Exif\0\0");
+        segment.extend(tiff);
+        file.splice(2..2, segment);
+        fs::write(&path, file).unwrap();
+
+        let scaled = scaled_jpeg(&path).unwrap();
+        assert_eq!((scaled.width(), scaled.height()), (256, 512));
+        let store = Store::under(&cache);
+        let entry = store.entry(&path).unwrap();
+        let (quality, _) = load(&path, (100, 200), Quality::Small, &cache).unwrap();
+        assert_eq!(quality, Quality::Small);
+        assert!(store.holds(&entry));
+        let kept = store.load(&entry).unwrap();
+        assert_eq!((kept.width(), kept.height()), (256, 512));
+    }
+
+    #[test]
+    fn small_versions_are_made_ahead_and_only_in_the_store() {
+        let temp = Sample::create().unwrap();
+        let cache = temp.dir().join("cache");
+        let store = Store::under(&cache);
+        let path = temp.dir().join("moon.webp");
+        make_small(&path, &cache);
+        let entry = store.entry(&path).unwrap();
+        assert!(store.holds(&entry));
+        let (quality, _) = load(&path, (64, 64), Quality::Small, &cache).unwrap();
+        assert_eq!(quality, Quality::Small);
+        // What cannot be read leaves nothing behind.
+        let broken = temp.dir().join("broken.jpg");
+        fs::write(&broken, b"not a picture").unwrap();
+        make_small(&broken, &cache);
+        assert!(!store.holds(&store.entry(&broken).unwrap()));
     }
 
     #[test]

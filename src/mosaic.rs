@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::listing::{self, Row, Stat, cut_middle};
 use crate::places;
-use crate::stage::Text;
+use crate::stage::{self, Text};
 
 /// Tiles of the folder on the stage, and of a folder framed inside it.
 const TILES: usize = 16;
@@ -135,12 +135,15 @@ struct System {
     /// Mount points, and whether each is a network or FUSE mount.
     mounts: Vec<(PathBuf, bool)>,
     device: Device,
+    /// Whether hidden files are among what a folder is said to hold.
+    hidden: bool,
 }
 
 impl System {
-    fn current() -> System {
+    fn current(hidden: bool) -> System {
         let table = fs::read("/proc/self/mountinfo").unwrap_or_default();
         System {
+            hidden,
             mounts: places::mounts(&table),
             device: Box::new(|_, metadata| metadata.dev()),
         }
@@ -170,10 +173,13 @@ fn count(system: &System, folder: &Path, limits: Limits) -> (Size, Vec<Item>) {
     };
     let device = (system.device)(folder, &metadata);
     let mut entries = 0;
-    // Folders still to read, each with the child it counts towards.
-    let mut queue: Vec<(PathBuf, Option<usize>)> = vec![(folder.to_path_buf(), None)];
+    // Folders still to read, each with the child it counts towards and whether
+    // it is that child itself.
+    let mut queue: Vec<(PathBuf, Option<usize>, bool)> = vec![(folder.to_path_buf(), None, false)];
     // The direct children come first, then one child after the other.
-    while let Some((path, of)) = queue.pop() {
+    while let Some((path, of, child_itself)) = queue.pop() {
+        // What that child holds, and the pictures among it.
+        let (mut holds, mut pictures) = (0, Vec::new());
         let Ok(read) = fs::read_dir(&path) else {
             total.over = true;
             mark_over(&mut children, of);
@@ -183,7 +189,7 @@ fn count(system: &System, folder: &Path, limits: Limits) -> (Size, Vec<Item>) {
             if entries >= limits.entries || start.elapsed() >= limits.time {
                 total.over = true;
                 mark_over(&mut children, of);
-                for (_, of) in queue {
+                for (_, of, _) in queue {
                     mark_over(&mut children, of);
                 }
                 return (total, children);
@@ -211,6 +217,18 @@ fn count(system: &System, folder: &Path, limits: Limits) -> (Size, Vec<Item>) {
                 _ => 0,
             };
             total.bytes += bytes;
+            if child_itself && (system.hidden || !is_hidden(&entry.file_name())) {
+                holds += 1;
+                let name = entry.file_name();
+                if kind == Kind::File && here && stage::is_picture(Path::new(&name)) {
+                    pictures.push(Item {
+                        name,
+                        kind,
+                        size: Some(Size { bytes, over: false }),
+                        inside: None,
+                    });
+                }
+            }
             let child = of.unwrap_or(children.len());
             if of.is_none() {
                 children.push(Item {
@@ -225,8 +243,18 @@ fn count(system: &System, folder: &Path, limits: Limits) -> (Size, Vec<Item>) {
             if kind == Kind::Folder && here {
                 // The folder itself is popped first and alone, so its listing
                 // is done before any of these.
-                queue.push((path, Some(child)));
+                queue.push((path, Some(child), of.is_none()));
             }
+        }
+        // Only a listing that was read to the end says how many there are.
+        if child_itself && let Some(child) = of {
+            pictures.sort_by(|a, b| a.name.cmp(&b.name));
+            pictures.truncate(FOLDER_PICTURES);
+            children[child].inside = Some(Folder {
+                items: pictures,
+                count: holds,
+                bytes: 0,
+            });
         }
     }
     (total, children)
@@ -299,7 +327,7 @@ impl Scan {
         }
         let start = Instant::now();
         if self.system.is_none() {
-            let system = System::current();
+            let system = System::current(self.key.hidden);
             let listed = self.list(&system);
             self.system = Some(system);
             if !listed {
@@ -505,10 +533,37 @@ pub struct Tile {
     pub name: Option<OsString>,
     pub face: Face,
     pub size: Option<Size>,
-    /// A folder known to hold nothing.
-    pub empty: bool,
+    /// How many a folder holds, if it was looked into.
+    pub holds: Option<usize>,
+    /// Pictures of a folder that has no frame, to show in its tile: name and
+    /// size.
+    pub pictures: Vec<(OsString, u64)>,
     /// Inside a frame.
     pub inner: bool,
+}
+
+/// Pictures one folder tile shows.
+const FOLDER_PICTURES: usize = 4;
+
+/// Whether a tile has its name on it; a lower one shows it on hover.
+pub fn chip(rect: Rect) -> bool {
+    rect.w >= 40.0 && rect.h >= 90.0
+}
+
+/// Whether a text file's tile has room for its first lines.
+pub fn reads_text(rect: Rect) -> bool {
+    rect.w >= 40.0 && rect.h >= 40.0
+}
+
+/// The pictures directly in `folder`, among those it kept.
+fn pictures(folder: &Folder) -> Vec<(OsString, u64)> {
+    folder
+        .items
+        .iter()
+        .filter(|item| item.kind == Kind::File && stage::is_picture(Path::new(&item.name)))
+        .filter_map(|item| Some((item.name.clone(), item.size?.bytes)))
+        .take(FOLDER_PICTURES)
+        .collect()
 }
 
 /// The tiles of `folder` on a stage of `width` by `height`, each frame before
@@ -548,13 +603,14 @@ fn place(folder: &Folder, area: Rect, within: Option<&Path>, tiles: &mut Vec<Til
         y: area.y + rect.y,
         ..*rect
     };
-    let tile = |rect, name, face, size, empty| Tile {
+    let tile = |rect, name, face, size| Tile {
         rect,
         within: within.map(Path::to_path_buf).unwrap_or_default(),
         name,
         face,
         size,
-        empty,
+        holds: None,
+        pictures: Vec::new(),
         inner: within.is_some(),
     };
     for (item, rect) in items.iter().zip(&rects) {
@@ -567,8 +623,12 @@ fn place(folder: &Folder, area: Rect, within: Option<&Path>, tiles: &mut Vec<Til
             Kind::Folder if framed && inside.is_some() => Face::Frame,
             Kind::Folder => Face::Folder,
         };
-        let empty = inside.is_some_and(|inside| inside.count == 0);
-        tiles.push(tile(rect, Some(item.name.clone()), face, item.size, empty));
+        let mut shown = tile(rect, Some(item.name.clone()), face, item.size);
+        shown.holds = inside.map(|inside| inside.count);
+        if face == Face::Folder {
+            shown.pictures = inside.map(pictures).unwrap_or_default();
+        }
+        tiles.push(shown);
         if face == Face::Frame
             && let Some(inside) = inside
         {
@@ -588,7 +648,7 @@ fn place(folder: &Folder, area: Rect, within: Option<&Path>, tiles: &mut Vec<Til
             bytes: rest_bytes,
             over: false,
         });
-        tiles.push(tile(at(rect), None, Face::More(rest), size, false));
+        tiles.push(tile(at(rect), None, Face::More(rest), size));
     }
 }
 
@@ -716,6 +776,7 @@ mod tests {
         System {
             mounts: Vec::new(),
             device: Box::new(|_, metadata| metadata.dev()),
+            hidden: false,
         }
     }
 
@@ -807,6 +868,57 @@ mod tests {
                 .iter()
                 .all(|tile| !tile.inner && tile.face != Face::Frame)
         );
+    }
+
+    #[test]
+    fn a_folder_inside_a_frame_knows_its_pictures_and_count() {
+        let temp = Sample::create().unwrap();
+        let root = temp.dir().join("root");
+        file(root.join("outer/shots/b.png"), 20);
+        file(root.join("outer/shots/a.jpg"), 10);
+        file(root.join("outer/shots/.hidden.png"), 10);
+        file(root.join("outer/shots/deep/c.png"), 10);
+        file(root.join("outer/papers/x.txt"), 10);
+        fs::create_dir_all(root.join("outer/none")).unwrap();
+        let mut scan = Scan::new(Key {
+            open: root,
+            selected: None,
+            hidden: false,
+            revision: 0,
+        });
+        let mut folder = None;
+        while let Some(next) = scan.next() {
+            folder = next;
+        }
+        let shown = tiles(&folder.unwrap(), 1200.0, 900.0);
+        let inner = |name: &str| {
+            let found = shown.iter().find(|tile| {
+                tile.inner && tile.name.as_deref() == Some(std::ffi::OsStr::new(name))
+            });
+            found.unwrap()
+        };
+        assert_eq!(inner("shots").holds, Some(3));
+        assert_eq!(
+            inner("shots").pictures,
+            [("a.jpg".into(), 10), ("b.png".into(), 20)]
+        );
+        assert_eq!(inner("papers").holds, Some(1));
+        assert!(inner("papers").pictures.is_empty());
+        assert_eq!(inner("none").holds, Some(0));
+    }
+
+    #[test]
+    fn narrow_tiles_keep_their_text_and_low_ones_lose_the_name() {
+        let rect = |w, h| Rect {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+        };
+        assert!(reads_text(rect(72.0, 120.0)) && chip(rect(72.0, 120.0)));
+        assert!(!chip(rect(300.0, 89.0)) && chip(rect(300.0, 90.0)));
+        assert!(reads_text(rect(72.0, 60.0)));
+        assert!(!reads_text(rect(30.0, 120.0)));
     }
 
     #[test]

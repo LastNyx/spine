@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{Entity, Window};
 
+use crate::preview;
+use crate::preview_cache::Store;
 use crate::stage::{Quality, Target};
 use crate::ui::Shell;
 
@@ -85,8 +87,9 @@ pub fn open_bench_frame(shell: Entity<Shell>, mut bench: OpenBench, window: &mut
 
 /// The line `--bench-stage` prints: median times from selection to the first and
 /// the sharp version of a picture not in memory, and to the sharp next one, and
-/// the longest frame.
+/// the longest frame. With `--cold` there are two, told apart by `case`.
 fn stage_summary(
+    case: &str,
     mut small_ms: Vec<f64>,
     mut sharp_ms: Vec<f64>,
     mut next_ms: Vec<f64>,
@@ -99,7 +102,7 @@ fn stage_summary(
         times.get(rank - 1).copied().unwrap_or(0.0)
     };
     format!(
-        "stage small_ms={:.2} sharp_ms={:.2} next_ms={:.2} worst_frame_ms={worst_ms:.2}",
+        "stage{case} small_ms={:.2} sharp_ms={:.2} next_ms={:.2} worst_frame_ms={worst_ms:.2}",
         median(&mut small_ms),
         median(&mut sharp_ms),
         median(&mut next_ms),
@@ -169,6 +172,8 @@ pub struct StageBench {
     small_ms: Vec<f64>,
     sharp_ms: Vec<f64>,
     next_ms: Vec<f64>,
+    /// The pass with an empty preview store is done.
+    was_cold: bool,
 }
 
 /// What `--bench-stage` is waiting for, since when.
@@ -227,24 +232,53 @@ pub fn stage_bench_frame(shell: Entity<Shell>, mut bench: StageBench, window: &m
                 .map(|(_, quality)| *quality)
         };
         let mut select = None;
+        // The first pass of `--cold`: the preview store is emptied each time.
+        let cold = !shell.read(cx).warming;
         match bench.waiting {
             None if bench.step == pairs * STAGE_ROUNDS => {
+                let case = match (cold, bench.was_cold) {
+                    (true, _) => " cache=cold",
+                    (false, true) => " cache=warm",
+                    (false, false) => "",
+                };
                 println!(
                     "{}",
                     stage_summary(
-                        bench.small_ms,
-                        bench.sharp_ms,
-                        bench.next_ms,
+                        case,
+                        std::mem::take(&mut bench.small_ms),
+                        std::mem::take(&mut bench.sharp_ms),
+                        std::mem::take(&mut bench.next_ms),
                         bench.worst_ms
                     )
                 );
-                cx.quit();
-                return;
+                if !cold {
+                    cx.quit();
+                    return;
+                }
+                // Again, with every small version there.
+                let cache = shell.read(cx).cache_home.clone();
+                for (_, path) in &pictures {
+                    preview::make_small(path, &cache);
+                }
+                shell.update(cx, |shell, _| shell.warming = true);
+                bench.was_cold = true;
+                bench.step = 0;
+                bench.worst_ms = 0.0;
+                bench.last = None;
             }
+            // Nothing may still be writing to the store that is emptied.
+            None if cold && !shell.read(cx).stage.is_idle() => {}
             None => {
+                let mut start = now;
+                if cold {
+                    Store::under(&shell.read(cx).cache_home).trim(0);
+                    // Emptying it is not part of the time measured.
+                    start = Instant::now();
+                    bench.last = Some(start);
+                }
                 shell.update(cx, |shell, cx| shell.clear_stage(window, cx));
                 select = Some(from);
-                bench.waiting = Some(Wait::Cold(now, None));
+                bench.waiting = Some(Wait::Cold(start, None));
             }
             Some(Wait::Cold(start, mut small)) => {
                 let quality = drawn(from);
@@ -310,6 +344,7 @@ mod tests {
     fn stage_bench_line() {
         assert_eq!(
             stage_summary(
+                "",
                 vec![30.0, 10.0, 20.0, 40.0],
                 vec![17.0, 16.0, 18.0],
                 vec![1.5],

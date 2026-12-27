@@ -6,6 +6,7 @@ mod mosaic;
 mod open;
 mod places;
 mod preview;
+mod preview_cache;
 mod reader;
 mod selection;
 mod stage;
@@ -23,7 +24,7 @@ use gpui_platform::application;
 
 use crate::ui::Shell;
 
-const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage (with --sample)]\n       spine --bench-open PATH";
+const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage [--cold] (with --sample)]\n       spine --bench-open PATH";
 
 #[derive(Debug, PartialEq)]
 pub struct Args {
@@ -32,6 +33,8 @@ pub struct Args {
     pub bench_scroll: bool,
     pub sample: bool,
     pub bench_stage: bool,
+    /// `--bench-stage` with an empty preview store, then a filled one.
+    pub cold: bool,
     pub bench_open: bool,
 }
 
@@ -41,7 +44,7 @@ fn parse_args(
 ) -> Result<Args, String> {
     let mut args = args.into_iter();
     let (mut path, mut rows, mut bench_scroll) = (None, None, false);
-    let (mut sample, mut bench_stage) = (false, false);
+    let (mut sample, mut bench_stage, mut cold) = (false, false, false);
     let mut bench_open = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -52,6 +55,7 @@ fn parse_args(
             Some("--bench-scroll") => bench_scroll = true,
             Some("--sample") => sample = true,
             Some("--bench-stage") => bench_stage = true,
+            Some("--cold") => cold = true,
             Some("--bench-open") => bench_open = Some(args.next().ok_or(USAGE)?),
             Some(flag) if flag.starts_with("--") => return Err(USAGE.into()),
             _ if path.is_none() => path = Some(PathBuf::from(arg)),
@@ -59,7 +63,9 @@ fn parse_args(
         }
     }
     // The sample folder is the path; the stage bench needs its pictures.
-    if (sample && (path.is_some() || rows.is_some())) || (bench_stage && (!sample || bench_scroll))
+    if (sample && (path.is_some() || rows.is_some()))
+        || (bench_stage && (!sample || bench_scroll))
+        || (cold && !bench_stage)
     {
         return Err(USAGE.into());
     }
@@ -77,6 +83,7 @@ fn parse_args(
         bench_scroll,
         sample,
         bench_stage,
+        cold,
         bench_open: opens,
     })
 }
@@ -142,11 +149,15 @@ mod tests {
                 bench_scroll,
                 sample: false,
                 bench_stage: false,
+                cold: false,
                 bench_open: false,
             })
         };
         let sample = parse(&["--sample", "--bench-stage"]).unwrap();
-        assert!(sample.sample && sample.bench_stage);
+        assert!(sample.sample && sample.bench_stage && !sample.cold);
+        let cold = parse(&["--sample", "--bench-stage", "--cold"]).unwrap();
+        assert!(cold.bench_stage && cold.cold);
+        assert!(parse(&["--sample", "--cold"]).is_err());
         for bad in [
             &["--sample", "/srv"][..],
             &["--sample", "--rows", "1"],

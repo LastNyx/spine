@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::listing::Row;
 
@@ -94,6 +95,8 @@ pub enum View<T> {
     #[default]
     Nothing,
     Number(u64),
+    /// A picture that is not decoded yet: its name and size.
+    Coming(String, u64),
     Text(Text),
     Picture(T),
 }
@@ -250,6 +253,15 @@ impl<T: Clone> Stage<T> {
         self.jobs()
     }
 
+    /// Takes a selected file that cannot be loaded yet: the picture of another
+    /// one does not stay under it.
+    pub fn leave(&mut self, selected: &Path) {
+        if matches!(&self.target, Target::Picture(picture) if picture.path != selected) {
+            self.target = Target::Nothing;
+            self.show_target();
+        }
+    }
+
     fn show_target(&mut self) {
         self.quality = None;
         self.read = false;
@@ -281,9 +293,11 @@ impl<T: Clone> Stage<T> {
                     self.view = View::Picture(kept.value.clone());
                     self.shown = Some(picture.path.clone());
                     self.quality = Some(quality);
-                } else if !matches!(self.view, View::Picture(_)) {
-                    // Only an old picture stays while the new one is decoded.
-                    self.view = View::Nothing;
+                } else {
+                    // Never the last picture under the new selection.
+                    let name = picture.path.file_name().unwrap_or_default();
+                    let name = name.to_string_lossy().replace(char::is_control, " ");
+                    self.view = View::Coming(name, picture.len);
                     self.shown = None;
                 }
             }
@@ -414,6 +428,25 @@ impl<T: Clone> Stage<T> {
             }
         }
         None
+    }
+}
+
+/// Keyboard steps closer together than this are a run.
+const RUN: Duration = Duration::from_millis(150);
+
+/// Tells a single keyboard step from repeated ones.
+#[derive(Default)]
+pub struct Steps {
+    last: Option<Instant>,
+}
+
+impl Steps {
+    /// Takes a step made at `now`. True if the sharp picture is to wait until
+    /// the keyboard is still again; a single step has it decoded at once.
+    pub fn repeats(&mut self, now: Instant) -> bool {
+        self.last
+            .replace(now)
+            .is_some_and(|last| now.saturating_duration_since(last) < RUN)
     }
 }
 
@@ -600,6 +633,18 @@ mod tests {
     }
 
     #[test]
+    fn a_single_step_does_not_wait_and_repeated_ones_do() {
+        let mut steps = Steps::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!steps.repeats(at(0)));
+        assert!(!steps.repeats(at(150)));
+        assert!(steps.repeats(at(299)));
+        assert!(steps.repeats(at(330)));
+        assert!(!steps.repeats(at(900)));
+    }
+
+    #[test]
     fn a_new_stage_size_replaces_and_frees_the_old_one() {
         let mut stage = Stage::default();
         show(&mut stage, "a", 1);
@@ -621,15 +666,22 @@ mod tests {
         let mut stage = Stage::default();
         show(&mut stage, "a", 1);
         want(&mut stage, "b");
-        // The old picture stays until the new one is ready.
-        assert_eq!(shown(&stage), Some(1));
+        // The old picture is gone at once: the name and size stand in.
+        let coming = |stage: &Stage<u32>, expected: &str| matches!(stage.view(), View::Coming(name, 1) if name == expected);
+        assert!(coming(&stage, "b"));
         want(&mut stage, "c");
         assert_eq!(done(&mut stage, "b", Small, 2), (vec![], vec![]));
-        assert_eq!(shown(&stage), Some(1));
+        assert!(coming(&stage, "c"));
         assert_eq!(stage.showing(), None);
         done(&mut stage, "c", Small, 3);
         assert_eq!(shown(&stage), Some(3));
         assert_eq!(stage.showing(), Some((&picture("c"), Small)));
+        // A selection whose size is still to come takes the old one away too.
+        stage.leave(Path::new("c"));
+        assert_eq!(shown(&stage), Some(3));
+        stage.leave(Path::new("x"));
+        assert_eq!(shown(&stage), None);
+        want(&mut stage, "c");
         // The dropped one was not kept.
         assert_eq!(want(&mut stage, "b"), [job("b", Small)]);
     }
