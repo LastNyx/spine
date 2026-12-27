@@ -2,16 +2,19 @@
 //! sizes, laying out the tiles and keeping their previews. It only reads. No
 //! GPUI types; `Scan::next` blocks, so call it off the UI thread.
 
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::listing::{self, Row, Stat, cut_middle};
 use crate::places;
 use crate::stage::{self, Text};
+use crate::tabs::Tally;
 
 /// Tiles of the folder on the stage, and of a folder framed inside it.
 const TILES: usize = 16;
@@ -88,6 +91,134 @@ pub struct Item {
 impl Item {
     fn bytes(&self) -> u64 {
         self.size.map_or(0, |size| size.bytes)
+    }
+}
+
+/// The size of a selection: the files of `tally` and, of its folders, those
+/// `shown` has counted. It is over while anything selected is not counted.
+pub fn selected_size(
+    tally: Tally,
+    shown: Option<&Folder>,
+    selected: impl Fn(&OsStr) -> bool,
+) -> Size {
+    let mut total = Size {
+        bytes: tally.bytes,
+        over: tally.pending > 0,
+    };
+    let mut counted = 0;
+    for item in shown.into_iter().flat_map(|folder| &folder.items) {
+        if item.kind == Kind::Folder
+            && item.inside.is_some()
+            && selected(&item.name)
+            && let Some(size) = item.size
+        {
+            counted += 1;
+            total.bytes += size.bytes;
+            total.over |= size.over;
+        }
+    }
+    total.over |= counted < tally.folders;
+    total
+}
+
+/// The tiles of the selected rows on a stage of `size`, chosen and laid out:
+/// it goes through every row, so it is not for the UI thread. `before` is the
+/// mosaic on show, whose counted folders are kept. `None` once `stop` is set.
+pub fn choose(
+    rows: &[Row],
+    picked: &HashSet<OsString>,
+    before: Option<&Folder>,
+    (width, height): (f32, f32),
+    stop: &AtomicBool,
+) -> Option<(Folder, Vec<Tile>)> {
+    let going = || !stop.load(Ordering::Relaxed);
+    let selected = rows
+        .iter()
+        .take_while(|_| going())
+        .filter(|row| picked.contains(row.file_name()));
+    let mut folder = Folder::of_rows(selected);
+    if !going() {
+        return None;
+    }
+    if let Some(before) = before {
+        folder.keep(before);
+    }
+    let tiles = tiles(&folder, width, height);
+    Some((folder, tiles))
+}
+
+/// What a mosaic of selected rows is made of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Made {
+    /// The tab's visit and revision.
+    pub visit: u64,
+    pub revision: u64,
+    /// Counts the times folders among the rows were looked into.
+    pub fills: u64,
+    /// The stage it is laid out for.
+    pub size: (f32, f32),
+}
+
+/// Which mosaic of selected rows is on show, and which is being chosen.
+#[derive(Default)]
+pub struct Choosing {
+    shown: Option<Made>,
+    running: Option<(Made, Arc<HashSet<OsString>>, Arc<AtomicBool>)>,
+}
+
+impl Choosing {
+    /// Asks for the mosaic `wanted` of the `picked` names. Returns the flag
+    /// that stops the work, if work is to be started. Work for the same
+    /// selection is left to finish; a new selection stops it.
+    pub fn want(
+        &mut self,
+        wanted: Made,
+        picked: &Arc<HashSet<OsString>>,
+    ) -> Option<Arc<AtomicBool>> {
+        if let Some((made, names, stop)) = &self.running {
+            if made.visit == wanted.visit && Arc::ptr_eq(names, picked) {
+                return None;
+            }
+            stop.store(true, Ordering::Relaxed);
+            self.running = None;
+        }
+        if self.shown == Some(wanted) {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.running = Some((wanted, picked.clone(), stop.clone()));
+        Some(stop)
+    }
+
+    /// Takes the end of the work that `stop` stops. `None` if its result is to
+    /// be dropped; else whether the rows differ from those shown before.
+    pub fn finish(&mut self, stop: &Arc<AtomicBool>) -> Option<bool> {
+        let (made, ..) = self
+            .running
+            .take_if(|(_, _, running)| Arc::ptr_eq(running, stop))?;
+        let rows = |made: Made| (made.visit, made.revision);
+        let fresh = self.shown.map(rows) != Some(rows(made));
+        self.shown = Some(made);
+        Some(fresh)
+    }
+
+    /// Stops the work and forgets what is on show. True if something was.
+    pub fn clear(&mut self) -> bool {
+        if let Some((_, _, stop)) = self.running.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.shown.take().is_some()
+    }
+
+    pub fn shown(&self) -> Option<Made> {
+        self.shown
+    }
+
+    /// Whether the rows of this visit and revision are on show, and no other
+    /// work is going on.
+    pub fn settled(&self, visit: u64, revision: u64) -> bool {
+        let shown = self.shown.map(|made| (made.visit, made.revision));
+        self.running.is_none() && shown == Some((visit, revision))
     }
 }
 
@@ -180,7 +311,7 @@ type Device = Box<dyn Fn(&Path, &Metadata) -> u64 + Send>;
 
 /// What a scan asks about the system.
 struct System {
-    /// Mount points, and whether each is a network or FUSE mount.
+    /// Mount points, and whether each is remote: see `places::mounts`.
     mounts: Vec<(PathBuf, bool)>,
     device: Device,
     /// Whether hidden files are among what a folder is said to hold.
@@ -197,7 +328,7 @@ impl System {
         }
     }
 
-    /// Whether `path` is in a network or FUSE mount. Looks at the text of the
+    /// Whether `path` is in a remote mount. Looks at the text of the
     /// path only, so a dead server cannot hold it up.
     fn remote(&self, path: &Path) -> bool {
         self.mounts
@@ -934,6 +1065,12 @@ impl<T> Previews<T> {
         self.kept.get(path)?.content.as_ref()
     }
 
+    /// Whether every preview wanted has been loaded.
+    pub fn is_idle(&self) -> bool {
+        let loaded = |preview: &Preview<T>| preview.content.is_some() && !preview.loading;
+        self.kept.values().all(loaded)
+    }
+
     /// Takes the previews the tiles need. Returns those to load now and the
     /// pictures to free.
     pub fn want(&mut self, wanted: Vec<Wanted>) -> (Vec<Wanted>, Vec<T>) {
@@ -1325,6 +1462,95 @@ mod tests {
         again.keep(&picked);
         assert_eq!(folder(&again, "folder"), folder(&picked, "folder"));
         assert_eq!(again.bytes, 115);
+    }
+
+    #[test]
+    fn a_selection_is_over_only_while_a_folder_is_not_counted() {
+        let temp = Sample::create().unwrap();
+        let root = temp.dir().join("root");
+        fs::create_dir_all(root.join("empty")).unwrap();
+        file(root.join("folder/a"), 30);
+        let rows = [
+            row("empty", true, 0),
+            row("folder", true, 0),
+            row("film", false, 10),
+        ];
+        let tally = Tally {
+            bytes: 10,
+            pending: 0,
+            folders: 2,
+        };
+        let size = |bytes, over| Size { bytes, over };
+        let mut shown = Folder::of_rows(rows.iter());
+        assert_eq!(selected_size(tally, None, |_| true), size(10, true));
+        assert_eq!(selected_size(tally, Some(&shown), |_| true), size(10, true));
+        shown.fill(look_into(&root, vec!["empty".into()], false));
+        assert_eq!(selected_size(tally, Some(&shown), |_| true), size(10, true));
+        shown.fill(look_into(&root, vec!["folder".into()], false));
+        assert_eq!(
+            selected_size(tally, Some(&shown), |_| true),
+            size(40, false)
+        );
+        // Only the empty one stays selected: its size is exact too.
+        let one = Tally {
+            bytes: 0,
+            pending: 0,
+            folders: 1,
+        };
+        let only = |name: &OsStr| name == "empty";
+        assert_eq!(selected_size(one, Some(&shown), only), size(0, false));
+        let pending = Tally {
+            pending: 1,
+            ..tally
+        };
+        assert!(selected_size(pending, Some(&shown), |_| true).over);
+    }
+
+    #[test]
+    fn the_selected_rows_are_chosen_and_laid_out_until_told_to_stop() {
+        let rows = [
+            row("a", false, 10),
+            row("b", false, 20),
+            row("c", false, 30),
+        ];
+        let picked = HashSet::from(["a".into(), "c".into()]);
+        let stop = AtomicBool::new(false);
+        let (folder, tiles) = choose(&rows, &picked, None, (600.0, 400.0), &stop).unwrap();
+        assert_eq!((folder.picked, folder.count, folder.bytes), (true, 2, 40));
+        assert_eq!(tiles, super::tiles(&folder, 600.0, 400.0));
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(choose(&rows, &picked, None, (600.0, 400.0), &stop), None);
+    }
+
+    #[test]
+    fn a_new_selection_drops_the_older_work() {
+        let made = |visit, revision, width| Made {
+            visit,
+            revision,
+            fills: 0,
+            size: (width, 400.0),
+        };
+        let first: Arc<HashSet<OsString>> = Arc::new(HashSet::from(["a".into()]));
+        let second = Arc::new(HashSet::from(["b".into()]));
+        let mut choosing = Choosing::default();
+        let old = choosing.want(made(1, 1, 600.0), &first).unwrap();
+        // The same selection, read further: the work goes on.
+        assert!(choosing.want(made(1, 2, 600.0), &first).is_none());
+        assert!(!old.load(Ordering::Relaxed));
+        let new = choosing.want(made(1, 3, 600.0), &second).unwrap();
+        assert!(old.load(Ordering::Relaxed));
+        assert_eq!(choosing.finish(&old), None);
+        assert!(!choosing.settled(1, 3));
+        assert_eq!(choosing.finish(&new), Some(true));
+        assert!(choosing.settled(1, 3));
+        assert!(choosing.want(made(1, 3, 600.0), &second).is_none());
+        // Another size of the stage is laid out again, of the same rows.
+        let resized = choosing.want(made(1, 3, 700.0), &second).unwrap();
+        assert_eq!(choosing.finish(&resized), Some(false));
+        let last = choosing.want(made(2, 3, 700.0), &second).unwrap();
+        assert!(choosing.clear());
+        assert!(last.load(Ordering::Relaxed));
+        assert_eq!((choosing.finish(&last), choosing.shown()), (None, None));
     }
 
     #[test]

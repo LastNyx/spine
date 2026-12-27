@@ -24,7 +24,7 @@ use gpui_platform::application;
 
 use crate::ui::Shell;
 
-const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage [--cold] (with --sample)]\n       spine --bench-open PATH";
+const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage [--cold] (with --sample)]\n       spine --bench-open PATH\n       spine --bench-select PATH";
 
 #[derive(Debug, PartialEq)]
 pub struct Args {
@@ -36,6 +36,7 @@ pub struct Args {
     /// `--bench-stage` with an empty preview store, then a filled one.
     pub cold: bool,
     pub bench_open: bool,
+    pub bench_select: bool,
 }
 
 fn parse_args(
@@ -45,7 +46,7 @@ fn parse_args(
     let mut args = args.into_iter();
     let (mut path, mut rows, mut bench_scroll) = (None, None, false);
     let (mut sample, mut bench_stage, mut cold) = (false, false, false);
-    let mut bench_open = None;
+    let (mut bench_open, mut bench_select) = (None, None);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--rows") => {
@@ -57,6 +58,7 @@ fn parse_args(
             Some("--bench-stage") => bench_stage = true,
             Some("--cold") => cold = true,
             Some("--bench-open") => bench_open = Some(args.next().ok_or(USAGE)?),
+            Some("--bench-select") => bench_select = Some(args.next().ok_or(USAGE)?),
             Some(flag) if flag.starts_with("--") => return Err(USAGE.into()),
             _ if path.is_none() => path = Some(PathBuf::from(arg)),
             _ => return Err(USAGE.into()),
@@ -69,12 +71,15 @@ fn parse_args(
     {
         return Err(USAGE.into());
     }
-    // Measures one real folder and nothing else.
-    let opens = bench_open.is_some();
-    if opens && (path.is_some() || rows.is_some() || sample || bench_scroll || bench_stage) {
+    // Each measures one real folder and nothing else.
+    let (opens, selects) = (bench_open.is_some(), bench_select.is_some());
+    if (opens && selects)
+        || ((opens || selects)
+            && (path.is_some() || rows.is_some() || sample || bench_scroll || bench_stage))
+    {
         return Err(USAGE.into());
     }
-    path = path.or_else(|| bench_open.map(PathBuf::from));
+    path = path.or_else(|| bench_open.or(bench_select).map(PathBuf::from));
     Ok(Args {
         path: path
             .or_else(|| home.map(PathBuf::from))
@@ -85,6 +90,7 @@ fn parse_args(
         bench_stage,
         cold,
         bench_open: opens,
+        bench_select: selects,
     })
 }
 
@@ -116,7 +122,7 @@ fn main() {
             .expect("bundled fonts load");
         let bounds = Bounds::centered(None, size(px(1440.), px(880.)), cx);
         let mut options = frame::window_options(bounds);
-        if args.bench_scroll || args.bench_stage || args.bench_open {
+        if args.bench_scroll || args.bench_stage || args.bench_open || args.bench_select {
             // GPUI draws an unfocused window at 30 fps, which would be measured.
             options.inactive_frame_interval = None;
         }
@@ -151,8 +157,18 @@ mod tests {
                 bench_stage: false,
                 cold: false,
                 bench_open: false,
+                bench_select: false,
             })
         };
+        let select = parse(&["--bench-select", "/srv"]).unwrap();
+        assert!(select.bench_select && select.path.as_os_str() == "/srv");
+        for bad in [
+            &["--bench-select"][..],
+            &["--bench-select", "/srv", "/tmp"],
+            &["--bench-select", "/srv", "--bench-open", "/srv"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
         let sample = parse(&["--sample", "--bench-stage"]).unwrap();
         assert!(sample.sample && sample.bench_stage && !sample.cold);
         let cold = parse(&["--sample", "--bench-stage", "--cold"]).unwrap();

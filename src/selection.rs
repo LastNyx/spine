@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::listing::Row;
@@ -13,7 +14,9 @@ const TYPING: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Default)]
 pub struct Selection {
-    picked: HashSet<OsString>,
+    /// Shared with whoever looks through the selection on another thread; it
+    /// is never changed under them, so a new set tells of a new selection.
+    picked: Arc<HashSet<OsString>>,
     /// Where the keyboard is; it need not be picked.
     cursor: Option<OsString>,
     /// Where a range starts.
@@ -23,15 +26,15 @@ pub struct Selection {
 impl Selection {
     /// Selects `name` and nothing else.
     pub fn only(&mut self, name: OsString) {
-        self.picked.clear();
-        self.picked.insert(name.clone());
+        self.picked = Arc::new(HashSet::from([name.clone()]));
         self.cursor = Some(name.clone());
         self.anchor = Some(name);
     }
 
     pub fn toggle(&mut self, name: OsString) {
-        if !self.picked.remove(&name) {
-            self.picked.insert(name.clone());
+        let picked = Arc::make_mut(&mut self.picked);
+        if !picked.remove(&name) {
+            picked.insert(name.clone());
         }
         self.cursor = Some(name.clone());
         self.anchor = Some(name);
@@ -48,23 +51,24 @@ impl Selection {
         self.anchor = Some(rows[start].file_name().to_os_string());
         self.cursor = Some(end.file_name().to_os_string());
         let range = &rows[start.min(to)..=start.max(to)];
-        self.picked = range
-            .iter()
-            .map(|row| row.file_name().to_os_string())
-            .collect();
+        let range = range.iter().map(|row| row.file_name().to_os_string());
+        self.picked = Arc::new(range.collect());
     }
 
     pub fn all(&mut self, rows: &[Row]) {
-        self.picked = rows
-            .iter()
-            .map(|row| row.file_name().to_os_string())
-            .collect();
+        let all = rows.iter().map(|row| row.file_name().to_os_string());
+        self.picked = Arc::new(all.collect());
     }
 
     /// Selects nothing; the cursor stays.
     pub fn none(&mut self) {
-        self.picked.clear();
+        self.picked = Arc::default();
         self.anchor = None;
+    }
+
+    /// The selected names.
+    pub fn names(&self) -> &Arc<HashSet<OsString>> {
+        &self.picked
     }
 
     pub fn contains(&self, name: &OsStr) -> bool {
@@ -94,7 +98,8 @@ impl Selection {
     pub fn vanish(&mut self, gone: &[OsString], neighbour: Option<OsString>) {
         let mut lost = false;
         for name in gone {
-            let picked = self.picked.remove(name);
+            // Only a set that holds it is made new.
+            let picked = self.picked.contains(name) && Arc::make_mut(&mut self.picked).remove(name);
             if self.anchor.as_ref() == Some(name) {
                 self.anchor = None;
             }

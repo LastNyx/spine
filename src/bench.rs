@@ -1,4 +1,4 @@
-//! `--bench-scroll`, `--bench-stage` and `--bench-open`.
+//! `--bench-scroll`, `--bench-stage`, `--bench-open` and `--bench-select`.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -82,6 +82,72 @@ pub fn open_bench_frame(shell: Entity<Shell>, mut bench: OpenBench, window: &mut
         } else {
             open_bench_frame(shell, bench, window);
         }
+    });
+}
+
+/// The line `--bench-select` prints.
+fn select_summary(rows: usize, worst_ms: f64, settled_ms: f64) -> String {
+    format!("select rows={rows} worst_frame_ms={worst_ms:.2} settled_ms={settled_ms:.2}")
+}
+
+#[derive(Default)]
+pub struct SelectBench {
+    warmup: u32,
+    /// The first frame.
+    opened: Option<Instant>,
+    /// When all was selected.
+    start: Option<Instant>,
+    last: Option<Instant>,
+    worst_ms: f64,
+    /// The frame before found the selection settled, and has drawn it since.
+    settled: bool,
+}
+
+/// Lets the folder settle, selects all of it and times the frames until the
+/// stage shows the selection. Then prints the times and quits.
+pub fn select_bench_frame(shell: Entity<Shell>, mut bench: SelectBench, window: &mut Window) {
+    window.on_next_frame(move |window, cx| {
+        // Every frame is drawn, so that their times mean something.
+        window.refresh();
+        let now = Instant::now();
+        let last = bench.last.replace(now);
+        let settled = shell.read(cx).selection_settled();
+        match bench.start {
+            None => {
+                bench.warmup += 1;
+                if now - *bench.opened.get_or_insert(now) > OPEN_TIMEOUT {
+                    eprintln!("the folder never settled");
+                    std::process::exit(1);
+                }
+                if bench.warmup > STAGE_WARMUP && settled {
+                    // The time it takes to select is part of the next frame.
+                    let start = Instant::now();
+                    (bench.start, bench.last) = (Some(start), Some(start));
+                    shell.update(cx, |shell, cx| {
+                        shell.tabs.select_all();
+                        cx.notify();
+                    });
+                }
+            }
+            Some(start) => {
+                if let Some(last) = last {
+                    bench.worst_ms = bench.worst_ms.max((now - last).as_secs_f64() * 1000.0);
+                }
+                if settled && bench.settled {
+                    let rows = shell.read(cx).tabs.active().count();
+                    let settled_ms = (now - start).as_secs_f64() * 1000.0;
+                    println!("{}", select_summary(rows, bench.worst_ms, settled_ms));
+                    cx.quit();
+                    return;
+                }
+                bench.settled = settled;
+                if now - start > OPEN_TIMEOUT {
+                    eprintln!("the selection never settled");
+                    std::process::exit(1);
+                }
+            }
+        }
+        select_bench_frame(shell, bench, window);
     });
 }
 
@@ -337,6 +403,14 @@ mod tests {
         assert_eq!(
             bench.see(painted(900, true, true), 4.5).as_deref(),
             Some("open first_rows_ms=2.00 all_rows_ms=3.00 sizes_ms=4.50 rows=900")
+        );
+    }
+
+    #[test]
+    fn select_bench_line() {
+        assert_eq!(
+            select_summary(100_000, 16.666, 250.0),
+            "select rows=100000 worst_frame_ms=16.67 settled_ms=250.00"
         );
     }
 

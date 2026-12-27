@@ -80,6 +80,14 @@ impl Mount {
         NETWORK.iter().any(|kind| kind.as_bytes() == self.kind)
     }
 
+    /// Whether reading it may wait for a server or a program, or mount
+    /// something: `autofs` mounts at a look inside. `fuseblk` is a local disk
+    /// behind ntfs-3g or exfat-fuse.
+    fn remote(&self) -> bool {
+        let fuse = self.kind.starts_with(b"fuse") && self.kind != b"fuseblk";
+        self.network() || fuse || self.kind == b"autofs"
+    }
+
     /// Whether a real disk is behind it.
     fn block(&self) -> bool {
         let source = self.source.as_bytes();
@@ -112,14 +120,14 @@ impl Mount {
     }
 }
 
-/// Every mount point of a `mountinfo` table, and whether it is a network or
-/// FUSE mount.
+/// Every mount point of a `mountinfo` table, and whether it is remote: a
+/// network, FUSE or `autofs` mount, but not a local disk mounted by FUSE.
 pub fn mounts(table: &[u8]) -> Vec<(PathBuf, bool)> {
     table
         .split(|&byte| byte == b'\n')
         .filter_map(Mount::parse)
         .map(|mount| {
-            let remote = mount.network() || mount.kind.starts_with(b"fuse");
+            let remote = mount.remote();
             (mount.point, remote)
         })
         .collect()
@@ -429,6 +437,23 @@ mod tests {
                 drive("/mnt/games", "games"),
             ]
         );
+    }
+
+    #[test]
+    fn automounts_and_fuse_are_remote_but_a_local_fuse_disk_is_not() {
+        let table = b"50 30 0:70 / /mnt/auto rw - autofs systemd-1 rw
+51 30 8:49 / /mnt/ntfs rw - fuseblk /dev/sde1 rw
+52 30 0:71 / /mnt/ssh rw - fuse.sshfs ben@host: rw
+53 30 0:72 / /mnt/smb rw - cifs //nas/share rw
+54 30 0:73 / /run/user/1000/doc rw - fuse.portal portal rw
+55 30 0:74 / /sys/fs/fuse/connections rw - fusectl fusectl rw
+56 30 8:65 / /mnt/disk rw - ext4 /dev/sdf1 rw
+";
+        let remote: Vec<bool> = mounts(table)
+            .into_iter()
+            .map(|(_, remote)| remote)
+            .collect();
+        assert_eq!(remote, [true, false, true, true, true, true, false]);
     }
 
     #[test]

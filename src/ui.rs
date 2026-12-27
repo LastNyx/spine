@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,10 +17,11 @@ use gpui::{
 use image::Frame;
 
 use crate::bench::{
-    Bench, OpenBench, Painted, StageBench, bench_frame, open_bench_frame, stage_bench_frame,
+    Bench, OpenBench, Painted, SelectBench, StageBench, bench_frame, open_bench_frame,
+    select_bench_frame, stage_bench_frame,
 };
 use crate::listing::{Date, Key, Row, Stat};
-use crate::mosaic::{self, Content, Face, Folder, Previews, Scan, Tile, Wanted};
+use crate::mosaic::{self, Choosing, Content, Face, Folder, Made, Previews, Scan, Tile, Wanted};
 use crate::places::{self, Asking, Place};
 use crate::preview_cache::{self, Store, Warm};
 use crate::reader::{Reader, Update};
@@ -365,12 +366,16 @@ pub struct Shell {
     tiles: Vec<Tile>,
     previews: Previews<Arc<RenderImage>>,
     tile_numbers: Vec<Rc<RefCell<title::Cache>>>,
-    /// The visit and revision the mosaic of selected files was made for.
-    picked_shown: Option<(u64, u64)>,
+    /// The mosaic of selected files on show and the one being chosen.
+    choosing: Choosing,
     /// The folders among them are still to be looked into.
     to_look: bool,
     /// They are being looked into, one selection at a time.
     looking: bool,
+    /// How often that has added to the mosaic.
+    fills: u64,
+    /// Set until the first read starts the bench.
+    bench_select: bool,
     /// The miniatures of the rows on screen.
     row_previews: Previews<Arc<RenderImage>>,
     typed: Typed,
@@ -424,9 +429,11 @@ impl Shell {
             tiles: Vec::new(),
             previews: Previews::default(),
             tile_numbers: Vec::new(),
-            picked_shown: None,
+            choosing: Choosing::default(),
             to_look: false,
             looking: false,
+            fills: 0,
+            bench_select: args.bench_select,
             row_previews: Previews::default(),
             typed: Typed::default(),
             message: None,
@@ -731,7 +738,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         let over = update.as_ref().map_or(true, |update| update.done);
-        if (self.bench_scroll || self.bench_stage)
+        if (self.bench_scroll || self.bench_stage || self.bench_select)
             && let Err(error) = &update
         {
             eprintln!("{error}");
@@ -749,8 +756,24 @@ impl Shell {
         if over && std::mem::take(&mut self.bench_stage) {
             stage_bench_frame(cx.entity(), StageBench::default(), window);
         }
+        if over && std::mem::take(&mut self.bench_select) {
+            select_bench_frame(cx.entity(), SelectBench::default(), window);
+        }
         cx.notify();
         true
+    }
+
+    /// Whether the stage shows all there is to show of the selection.
+    pub(crate) fn selection_settled(&self) -> bool {
+        let tab = self.tabs.active();
+        let chosen = !tab.several()
+            || self.choosing.settled(tab.visit(), tab.revision())
+                && self
+                    .choosing
+                    .shown()
+                    .is_some_and(|made| made.fills == self.fills)
+                && !(self.to_look && self.mosaic_on);
+        chosen && !self.scanning && !self.looking && self.previews.is_idle()
     }
 
     /// The error shown in place of the active tab's list.
@@ -828,27 +851,22 @@ impl Shell {
         };
         let several = tab.several();
         // A mosaic of selected files is no folder's: it goes at once.
-        if !several && self.picked_shown.take().is_some() {
+        if !several && self.choosing.clear() {
             self.mosaic = None;
         }
+        let choose = several && rows.is_ok();
         // Made-up rows have no folder behind them.
         match rows {
             Ok(_) if several => {
                 self.mosaic_on = self.generated.is_none();
                 self.scan_wanted = None;
                 self.scanned = None;
-                let made = (tab.visit(), tab.revision());
-                if self.picked_shown != Some(made) {
-                    let mut picked = Folder::of_rows(tab.picked());
-                    if let Some((base, Some(before))) = &self.mosaic
-                        && base == tab.path()
-                        && before.picked
-                    {
-                        picked.keep(before);
-                    }
-                    self.to_look = true;
-                    self.mosaic = Some((tab.path().to_path_buf(), Some(picked)));
-                    self.picked_shown = Some(made);
+                // Another folder's selection goes at once.
+                if let Some((base, Some(folder))) = &self.mosaic
+                    && folder.picked
+                    && base != tab.path()
+                {
+                    self.mosaic = None;
                 }
             }
             Ok(rows) if folder && self.generated.is_none() => {
@@ -867,6 +885,9 @@ impl Shell {
                 self.mosaic = None;
             }
         }
+        if choose {
+            self.choose(window, cx);
+        }
         // A held arrow key passes folders by; they are not all read.
         if !self.stepping {
             self.scan(window, cx);
@@ -874,10 +895,12 @@ impl Shell {
         }
 
         let (width, height) = stage_size(window);
-        self.tiles = match &self.mosaic {
-            Some((_, Some(folder))) => mosaic::tiles(folder, width, height),
-            _ => Vec::new(),
-        };
+        match &self.mosaic {
+            // Laid out by `choose`, off this thread.
+            Some((_, Some(folder))) if folder.picked => {}
+            Some((_, Some(folder))) => self.tiles = mosaic::tiles(folder, width, height),
+            _ => self.tiles = Vec::new(),
+        }
         self.tile_numbers.resize_with(self.tiles.len(), Rc::default);
         let scale = window.scale_factor();
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
@@ -978,12 +1001,63 @@ impl Shell {
         }
     }
 
+    /// Chooses and lays out the mosaic of the selected rows off the UI thread,
+    /// unless the one on show is what is wanted.
+    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.tabs.active();
+        let Some((rows, picked)) = tab.snapshot() else {
+            return;
+        };
+        let made = Made {
+            visit: tab.visit(),
+            revision: tab.revision(),
+            fills: self.fills,
+            size: stage_size(window),
+        };
+        let Some(stop) = self.choosing.want(made, &picked) else {
+            return;
+        };
+        let base = tab.path().to_path_buf();
+        let before = match &self.mosaic {
+            Some((at, Some(folder))) if folder.picked && *at == base => Some(folder.clone()),
+            _ => None,
+        };
+        let flag = stop.clone();
+        let choose = cx.background_spawn(async move {
+            mosaic::choose(&rows, &picked, before.as_ref(), made.size, &flag)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let chosen = choose.await;
+            this.update(cx, |this, cx| {
+                // Dropped if a newer selection has taken over.
+                let Some(fresh) = this.choosing.finish(&stop) else {
+                    return;
+                };
+                let Some((mut folder, tiles)) = chosen else {
+                    return;
+                };
+                // Folders looked into while this ran.
+                if let Some((at, Some(now))) = &this.mosaic
+                    && now.picked
+                    && *at == base
+                {
+                    folder.keep(now);
+                }
+                this.to_look |= fresh;
+                this.mosaic = Some((base, Some(folder)));
+                this.tiles = tiles;
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
     /// Looks into the folders of the selection's mosaic, off the UI thread.
     fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.looking || !self.to_look || !self.mosaic_on {
             return;
         }
-        let (Some(made), Some((base, Some(folder)))) = (self.picked_shown, &self.mosaic) else {
+        let (Some(made), Some((base, Some(folder)))) = (self.choosing.shown(), &self.mosaic) else {
             return;
         };
         let (base, names) = (base.clone(), folder.folder_names());
@@ -1001,10 +1075,14 @@ impl Shell {
             this.update(cx, |this, cx| {
                 this.looking = false;
                 // Dropped if the selection has changed meanwhile.
-                if this.picked_shown == Some(made)
+                let rows = |made: Made| (made.visit, made.revision);
+                if this.choosing.shown().map(rows) == Some(rows(made))
                     && let Some((_, Some(folder))) = &mut this.mosaic
+                    && folder.picked
                 {
                     folder.fill(found);
+                    // Laid out again by `choose`.
+                    this.fills += 1;
                 }
                 cx.notify();
             })
@@ -2152,17 +2230,14 @@ impl Shell {
             if !tab.several() {
                 return item_count(rows.len());
             }
-            let mut size = mosaic::Size::default();
-            let mut selected = 0;
-            for row in tab.picked() {
-                selected += 1;
-                if !row.is_dir && row.stat == Stat::Done {
-                    size.bytes += row.size;
-                } else {
-                    size.over = true;
-                }
-            }
-            selection_text(selected, rows.len(), size)
+            // The folders counted so far are in the selection's mosaic.
+            let shown = match &self.mosaic {
+                Some((base, Some(folder))) if folder.picked && base == tab.path() => Some(folder),
+                _ => None,
+            };
+            let picked = |name: &OsStr| tab.is_picked(name);
+            let size = mosaic::selected_size(tab.tally(), shown, picked);
+            selection_text(tab.count(), rows.len(), size)
         });
         div()
             .min_h(px(20.))
