@@ -779,7 +779,7 @@ fn only_ops_the_caches_and_tests_change_files() {
         "setxattr",
     ];
     // Spine's own files.
-    const CACHES: [&str; 2] = ["preview_cache.rs", "index/store.rs"];
+    const CACHES: [&str; 3] = ["preview_cache.rs", "index/store.rs", "log_file.rs"];
     const ALLOWED: [(&str, &str); 6] = [
         // The sample folder of `--sample`, which it made itself.
         ("dnd.rs", "fs::write"),

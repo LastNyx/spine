@@ -120,7 +120,8 @@ Each tab keeps its own history, selection and scroll position.
 - Files are untrusted. `pdftoppm`, `ffmpeg` and `bsdtar` run in a `bubblewrap` sandbox with no network, a memory and time limit, and read access to the one file they are asked about.
 - Programs and scripts are not run when you open them.
 - Network and FUSE folders are never read for a preview you did not ask for.
-- Besides the files you tell it to change, Spine writes to `~/.cache/spine` (small previews and the search index, readable by you alone) and to `~/.local/state/spine/journal` (a record of each step).
+- Besides the files you tell it to change, Spine writes to `~/.cache/spine` (small previews and the search index, readable by you alone), to `~/.local/state/spine/journal` (a record of each step) and to `~/.local/state/spine/log` (errors, crashes and steps of the last 10 runs, never sent anywhere).
+- To send a log with a bug report, look through it first: it holds file and folder names.
 
 A test kills the program at random moments during copies, moves, merges and undo, then checks that every file still exists. It has passed 1,800 rounds.
 

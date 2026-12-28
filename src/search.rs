@@ -660,7 +660,7 @@ impl Default for Queries {
             }
         });
         if let Err(error) = &started {
-            eprintln!("no thread for queries: {error}");
+            log::error!("no thread for queries: {error}");
         }
         Queries {
             jobs: started.is_ok().then_some(jobs),

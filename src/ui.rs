@@ -709,7 +709,7 @@ impl Shell {
         });
         match started {
             Ok(index) => self.index = Some(index),
-            Err(error) => eprintln!("index: {error}"),
+            Err(error) => log::error!("index: {error}"),
         }
     }
 
@@ -1647,7 +1647,7 @@ impl Shell {
                         Content::Picture((Arc::new(image), false))
                     }
                     Err(error) => {
-                        eprintln!("{}: {error}", job.path.display());
+                        log::warn!("{}: {error}", job.path.display());
                         Content::Number
                     }
                 }
@@ -1667,7 +1667,7 @@ impl Shell {
                         Content::Picture((Arc::new(image), as_is))
                     }
                     Err(error) => {
-                        eprintln!("{error}");
+                        log::warn!("{error}");
                         Content::Number
                     }
                 }
@@ -2111,7 +2111,7 @@ impl Shell {
                                 (Vec::new(), this.stage.cancelled(&picture, quality))
                             }
                             Err(error) => {
-                                eprintln!("{}: {error}", picture.path.display());
+                                log::warn!("{}: {error}", picture.path.display());
                                 // What a program could not draw says why.
                                 let next = if !stage::is_picture(&picture.path) {
                                     this.stage.refuse(&picture, quality, error)
@@ -2163,7 +2163,7 @@ impl Shell {
                         if let Err(error) = &found
                             && !cancel.is_cancelled()
                         {
-                            eprintln!("{}: {error}", file.path.display());
+                            log::warn!("{}: {error}", file.path.display());
                         }
                         let found = (!cancel.is_cancelled()).then_some(found);
                         for job in this.stage.finish_look(&file, found) {
@@ -2203,7 +2203,7 @@ impl Shell {
                                     if let Err(error) = drawn
                                         && !cancel.is_cancelled()
                                     {
-                                        eprintln!("{}: {error}", picture.path.display());
+                                        log::warn!("{}: {error}", picture.path.display());
                                     }
                                     let stopped = cancel.is_cancelled();
                                     for job in this.stage.finish_frames(&picture, stopped) {

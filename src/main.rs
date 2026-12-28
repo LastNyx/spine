@@ -7,6 +7,7 @@ mod history;
 mod index;
 mod jobs;
 mod listing;
+mod log_file;
 mod mosaic;
 mod naming;
 mod open;
@@ -224,6 +225,7 @@ fn parse_args(
 }
 
 fn main() {
+    log_file::install();
     let line: Vec<OsString> = std::env::args_os().skip(1).collect();
     // The child of `tests/torture.rs`.
     #[cfg(debug_assertions)]
@@ -271,11 +273,16 @@ fn main() {
             std::process::exit(2);
         }
     };
+    log_file::start(log_file::folder());
+    if let Ok(folder) = ops::journal::Journal::folder() {
+        jobs::journals_in(folder);
+    }
     // Held here until the app has quit: dropping it removes the folder.
     let sample = args.sample.then(|| match dnd::Sample::create() {
         Ok(sample) => sample,
         Err(error) => {
-            eprintln!("sample folder: {error}");
+            log::error!("sample folder: {error}");
+            log_file::end();
             std::process::exit(1);
         }
     });
@@ -301,12 +308,27 @@ fn main() {
             options.inactive_frame_interval = None;
         }
         cx.open_window(options, |window, cx| {
+            match window.gpu_specs() {
+                Some(gpu) => log::info!(
+                    "GPU {}, driver {} {}{}",
+                    gpu.device_name,
+                    gpu.driver_name,
+                    gpu.driver_info,
+                    if gpu.is_software_emulated {
+                        ", in software"
+                    } else {
+                        ""
+                    },
+                ),
+                None => log::info!("GPU not told"),
+            }
             cx.new(|cx| Shell::new(args, window, cx))
         })
         .detach_and_log_err(cx);
         cx.activate(true);
     });
     drop(sample);
+    log_file::end();
 }
 
 #[cfg(test)]

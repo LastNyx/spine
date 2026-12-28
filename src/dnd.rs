@@ -57,7 +57,7 @@ impl Sample {
 impl Drop for Sample {
     fn drop(&mut self) {
         if let Err(error) = fs::remove_dir_all(&self.dir) {
-            eprintln!("{}: {error}", self.dir.display());
+            log::error!("{}: {error}", self.dir.display());
         }
     }
 }

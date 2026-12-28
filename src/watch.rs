@@ -173,7 +173,7 @@ impl Watches {
         let config = Config::default().with_event_kinds(EventKindMask::CORE);
         let watcher = RecommendedWatcher::new(move |event| deliver(&seen, event), config);
         if let Err(error) = &watcher {
-            eprintln!("folders will not update by themselves: {error}");
+            log::error!("folders will not update by themselves: {error}");
         }
         Watches {
             folders,
@@ -215,7 +215,7 @@ impl Watches {
         if let Some(watcher) = watcher
             && let Err(error) = watcher.watch(path, RecursiveMode::NonRecursive)
         {
-            eprintln!("{}: not watched: {error}", path.display());
+            log::warn!("{}: not watched: {error}", path.display());
         }
     }
 

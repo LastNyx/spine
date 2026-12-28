@@ -4683,6 +4683,7 @@ dependencies = [
  "image",
  "jpeg-decoder",
  "kamadak-exif",
+ "log",
  "md-5",
  "notify",
  "rayon",
