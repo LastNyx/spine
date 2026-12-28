@@ -142,6 +142,48 @@ fn props_redo_reaches_what_an_earlier_redo_made_anew() {
     assert_eq!(items.each_ref().map(|p| mode(p)), changed);
 }
 
+/// A move may be a rename one time and a copy the next, as between two
+/// filesystems: each of the first run, the undo and the redo, either way.
+#[test]
+fn props_redo_reaches_what_a_move_renamed_or_copied() {
+    for ways in 0..8 {
+        let copy = |bit: u32| {
+            (ways & bit != 0).then(|| inject::set(|op, _| (op == Op::Mount).then_some(Errno::XDEV)))
+        };
+        let mut w = world();
+        let control = Control::default();
+        let (from, into) = (w.folder("d", 0o755), w.folder("into", 0o755));
+        w.folder("d/sub", 0o755);
+        w.file("d/sub/f", 0o600);
+        {
+            let _across = copy(1);
+            let plan = plan::plan(&[from], &into, plan::Mode::Move, &control).unwrap();
+            w.history
+                .transfer(&plan, &Default::default(), &w.trash, &control);
+        }
+        let items = [into.join("d/sub/f"), into.join("d/sub")];
+        w.apply(&items, 0o040, 0);
+        {
+            let _across = copy(2);
+            let undone = w.history.back_to(0, &w.trash, &control);
+            assert!(undone.iter().all(|undone| undone.complete()), "ways {ways}");
+        }
+
+        for _ in 0..2 {
+            let _across = copy(4);
+            let redo = w.history.prepare_redo(&control).unwrap().unwrap();
+            let report = w.history.redo(redo, &w.trash, &control).unwrap();
+            let problems = &report.outcome.problems;
+            assert!(problems.is_empty(), "ways {ways}: {problems:?}");
+        }
+        assert_eq!(
+            items.each_ref().map(|p| mode(p)),
+            [0o640, 0o755],
+            "ways {ways}"
+        );
+    }
+}
+
 #[test]
 fn props_a_folder_is_changed() {
     let mut w = world();

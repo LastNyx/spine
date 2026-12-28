@@ -53,6 +53,8 @@ pub struct Undone {
     /// Of the step, what a cancelled undo has not come to.
     remaining: Vec<Change>,
     renewed: Renewed,
+    /// What is another file or folder now than the one it was before the undo.
+    moved: Renewed,
 }
 
 impl Undone {
@@ -101,6 +103,37 @@ impl Renewed {
             }
         }
         renewed
+    }
+
+    /// Adds what was copied and then removed, as a move across filesystems
+    /// does: what was at the source is now its copy. A folder that was merged
+    /// into one already there is not that one.
+    fn copied(&mut self, changes: &[Change]) {
+        let made: HashMap<&Path, Identity> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Created { path, id, .. } | Change::CreatedDir { path, id } => {
+                    Some((path.as_path(), *id))
+                }
+                _ => None,
+            })
+            .collect();
+        for change in changes {
+            match change {
+                Change::RemovedSource { copy, id, .. } => {
+                    if let Some(&new) = made.get(copy.as_path()) {
+                        self.files.insert(*id, new);
+                    }
+                }
+                Change::RemovedDir { copy, id, .. } => {
+                    if let Some(new) = made.get(copy.as_path()) {
+                        let folders = &mut self.folders;
+                        folders.insert((id.device, id.inode), (new.device, new.inode));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The steps that hold on to what they are to change.
@@ -551,11 +584,32 @@ pub fn undo(
         control.add_item();
     }
     undo.finish();
+    let mut moved = Renewed::default();
+    moved.copied(&undo.out.changes);
+    // A folder the step copied, now gone, is the one made again at the source.
+    for change in changes {
+        let Change::RemovedDir { copy, id, .. } = change else {
+            continue;
+        };
+        let Some(&again) = undo.renewed.folders.get(&(id.device, id.inode)) else {
+            continue;
+        };
+        let made = changes.iter().find_map(|change| match change {
+            Change::CreatedDir { path, id } if path == copy => Some((id.device, id.inode)),
+            _ => None,
+        });
+        if let Some(made) = made
+            && lstat(copy).is_err()
+        {
+            moved.folders.insert(made, again);
+        }
+    }
     Undone {
         outcome: undo.out,
         left: undo.left,
         remaining,
         renewed: undo.renewed,
+        moved,
     }
 }
 
@@ -908,12 +962,17 @@ impl History {
         }
         let mut undone = undo(&self.steps[at].changes, trash, Some(journal), control);
         undone.outcome.close();
+        // The steps before this one also learn what was copied. Those from it
+        // on hold on to what they are to change when run again.
+        undone.renewed.files.extend(&undone.moved.files);
+        undone.renewed.folders.extend(&undone.moved.folders);
         for step in &mut self.steps[..at] {
             step.changes
                 .iter_mut()
                 .for_each(|change| undone.renewed.apply(change));
         }
         undone.renewed.steps(&mut self.steps[..at]);
+        undone.moved.steps(&mut self.steps[at..]);
         if undone.remaining.is_empty() {
             self.position = at;
         } else {
@@ -1114,7 +1173,9 @@ impl History {
                 *old = new;
             }
             self.position += 1;
-            let renewed = Renewed::remade(&before, &report.outcome.changes);
+            let mut renewed = Renewed::remade(&before, &report.outcome.changes);
+            // A rename then and a copy now leaves no path to pair them by.
+            renewed.copied(&report.outcome.changes);
             renewed.steps(&mut self.steps[self.position..]);
         }
         Some(report)
