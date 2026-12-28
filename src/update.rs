@@ -20,12 +20,12 @@ use std::time::{Duration, Instant};
 use minisign_verify::{PublicKey, Signature};
 
 /// The address of the newest release: the manifest, its signature and the
-/// archive are asked for below it. Empty until it is decided, and then nothing
-/// is asked and nothing is shown.
-const FEED: &str = "";
+/// archive are asked for below it. If it is empty, nothing is asked and nothing
+/// is shown.
+const FEED: &str = "https://github.com/LastNyx/spine/releases/latest/download";
 /// The public half of the signing key, the second line of `minisign.pub`.
-/// Empty as `FEED` is.
-const PUBLIC_KEY: &str = "";
+/// `release.yml` reads it from this line.
+const PUBLIC_KEY: &str = "RWQCZvdvsXvY5eG66+nAFx4rLZ9JXo9lkPI0Fx1gcS+svtf3KCCTPksW";
 
 const MANIFEST: &str = "spine-x86_64-linux.manifest";
 /// What is in a release archive, as `packaging/pack.sh` makes it.
@@ -1311,6 +1311,39 @@ mod tests {
     fn update_empty_address_or_key_means_no_source() {
         assert!(Source::new("", "RWkey").is_none());
         assert!(Source::new("https://example.org", "").is_none());
+    }
+
+    #[test]
+    fn update_built_in_address_and_key_make_a_source() {
+        // Only built, never asked: no test asks GitHub for anything.
+        let source = Source::new(FEED, PUBLIC_KEY).expect("an address and a key");
+        assert_eq!(
+            source.page(Version(0, 2, 0)),
+            "https://github.com/LastNyx/spine/releases/tag/v0.2.0"
+        );
+        assert!(PublicKey::from_base64(PUBLIC_KEY).is_ok());
+    }
+
+    #[test]
+    fn update_no_release_yet_is_quiet_until_the_next_day() {
+        let world = World::new();
+        world.server.answers.lock().unwrap().clear();
+        let at = |now| check(&world.source, &world.state, "0.1.0", now);
+        let requests = || {
+            let heard = world.server.heard();
+            heard.iter().filter(|l| l.starts_with("GET ")).count()
+        };
+        assert_eq!(at(NOW), None);
+        assert_eq!(at(NOW + DAY - 1), None);
+        // The manifest only: without one there is no signature to ask for.
+        assert_eq!(requests(), 1);
+        assert_eq!(at(NOW + DAY), None);
+        assert_eq!(requests(), 2);
+        assert!(!world.state.join(MANIFEST).exists());
+        // What `check` writes to the log, one line for each look.
+        let failure = ask(&world.source, &world.state, "0.1.0").unwrap_err();
+        assert_eq!(failure.plain, NOT_DOWNLOADED);
+        assert!(failure.reason.contains("404"), "{failure:?}");
     }
 
     #[test]
