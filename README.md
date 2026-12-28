@@ -108,7 +108,7 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Ctrl+T, Ctrl+W, Ctrl+Tab | new tab, close, switch |
 | Middle click on a folder | open in a new tab |
 | Ctrl+H, F5 | hidden files, read again |
-| Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste |
+| Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste; a copy pasted in its own folder is named "name (2).ext" |
 | F2, Ctrl+Shift+N | rename, new folder |
 | Delete | move to the Trash |
 | Ctrl+Z, Ctrl+Shift+Z | undo, redo |

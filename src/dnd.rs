@@ -98,6 +98,19 @@ pub fn rule(
     })
 }
 
+/// What Ctrl+V of `sources` in `folder` does. Copied items may be pasted where
+/// they are, which makes a twin of each; cut ones may not.
+pub fn paste_rule(
+    sources: &[impl AsRef<Path>],
+    folder: &Path,
+    moving: bool,
+) -> Result<How, Refusal> {
+    match rule(sources, folder, false, !moving, moving) {
+        Ok(_) | Err(Refusal::AlreadyThere) if !moving => Ok(How::Paste),
+        other => other,
+    }
+}
+
 /// What a drag of `paths`, each with whether it is a folder, offers other
 /// programs.
 pub fn payload(paths: &[(PathBuf, bool)]) -> Option<ExternalDragPayload> {
@@ -144,6 +157,20 @@ mod tests {
         for bad in ["x", "/a/../x"] {
             assert_eq!(payload(&[(bad.into(), false)]), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn paste_here_copies_but_a_cut_stays_refused() {
+        let here = [PathBuf::from("/a/x"), PathBuf::from("/a/y")];
+        let folder = Path::new("/a");
+        assert_eq!(paste_rule(&here, folder, false), Ok(How::Paste));
+        assert_eq!(paste_rule(&here, folder, true), Err(Refusal::AlreadyThere));
+        assert_eq!(paste_rule(&here, Path::new("/b"), true), Ok(How::Move));
+        assert_eq!(paste_rule(&here, Path::new("/b"), false), Ok(How::Paste));
+        assert_eq!(
+            paste_rule(&here, Path::new("/a/x"), false),
+            Err(Refusal::Itself)
+        );
     }
 
     #[test]

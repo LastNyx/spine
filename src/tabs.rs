@@ -610,6 +610,30 @@ impl Tabs {
         tab.revision += 1;
     }
 
+    /// Selects the rows named and nothing else, and returns the first of them.
+    /// `None`, and nothing changed, until every one that would be shown is.
+    pub fn select_named(&mut self, names: &HashSet<OsString>) -> Option<usize> {
+        let tab = self.active_mut();
+        let Some(Ok(rows)) = &tab.rows else {
+            return None;
+        };
+        let hidden =
+            |name: &OsString| !rows.show_hidden() && name.as_encoded_bytes().starts_with(b".");
+        let wanted = names.iter().filter(|name| !hidden(name)).count();
+        let mut found = HashSet::new();
+        let mut first = None;
+        for (ix, row) in rows.shown.iter().enumerate() {
+            if names.contains(row.file_name()) {
+                first.get_or_insert((ix, row.file_name().to_os_string()));
+                found.insert(row.file_name().to_os_string());
+            }
+        }
+        let (ix, name) = first.filter(|_| found.len() >= wanted)?;
+        tab.place.selection.these(found, name);
+        tab.reselect();
+        Some(ix)
+    }
+
     /// Adds row `ix` to the selection, or takes it out.
     pub fn toggle(&mut self, ix: usize) {
         let tab = self.active_mut();
@@ -1218,6 +1242,22 @@ mod tests {
         assert_eq!(tabs.active().selected_name(), Some("b".as_ref()));
         tabs.apply_change(visit, change(&["a", "b"], &[]));
         assert_eq!(tabs.active().selected(), None);
+    }
+
+    #[test]
+    fn paste_here_copies_are_selected_once_all_are_listed() {
+        let (mut tabs, visit) = five(2);
+        let names: HashSet<OsString> = ["b (2)", "d (2)", ".h (2)"].map(OsString::from).into();
+        tabs.apply_change(visit, change(&[], &["d (2)"]));
+        assert_eq!(tabs.select_named(&names), None);
+        assert_eq!(tabs.active().selected_name(), Some("c".as_ref()));
+        tabs.apply_change(visit, change(&[], &["b (2)"]));
+        // The hidden one is not waited for while hidden files are not shown.
+        let first = tabs.select_named(&names).unwrap();
+        let picked: Vec<_> = tabs.active().picked().map(Row::file_name).collect();
+        assert_eq!(picked, ["b (2)", "d (2)"]);
+        assert_eq!(tabs.active().count(), 2);
+        assert_eq!(tabs.active().cursor(), Some(first));
     }
 
     #[test]

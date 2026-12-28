@@ -3,17 +3,18 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
+use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::clash::{Answers, Ask, From};
+use crate::clash::{Answer, Answers, Ask, From};
 use crate::history::label;
 use crate::mosaic::Touched;
 use crate::naming;
 use crate::ops::journal::{self, Unfinished};
-use crate::ops::plan::{Clash, Mode, plan};
+use crate::ops::plan::{Choice, Clash, Mode, plan};
 use crate::ops::run::{Report, run};
 use crate::ops::trash::{Item, Trash};
 use crate::ops::undo::{History, Undone, Why};
@@ -202,6 +203,8 @@ pub enum How {
     Move,
     /// A drag without keys: a move on the same drive, else a copy.
     Drag,
+    /// A paste of copied items: what is in the folder already gets a twin.
+    Paste,
 }
 
 /// What a step left to be told and shown.
@@ -217,6 +220,8 @@ pub struct Done {
     pub left: Vec<PathBuf>,
     /// A file to select once it is listed.
     pub made: Option<PathBuf>,
+    /// What a paste where its items are has made, to be selected.
+    pub copies: Vec<PathBuf>,
     /// What was changed on disk, also by a step that was cancelled.
     pub touched: Touched,
 }
@@ -248,6 +253,29 @@ pub fn drive_of(path: &Path, mounts: &[PathBuf]) -> PathBuf {
 /// Whether anything is at `path`, a broken link too.
 fn there(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
+}
+
+/// Whether a clash is an item meeting itself, through any links to its folder.
+fn itself(clash: &Clash) -> bool {
+    let folder = |path: &Path| {
+        let meta = std::fs::metadata(path.parent()?).ok()?;
+        Some((meta.dev(), meta.ino()))
+    };
+    clash.source.file_name() == clash.target.file_name()
+        && folder(&clash.source).is_some_and(|from| Some(from) == folder(&clash.target))
+}
+
+/// The top entries a copy into `folder` has made.
+fn made_in(folder: &Path, changes: &[Change]) -> Vec<PathBuf> {
+    changes
+        .iter()
+        .filter_map(|change| match change {
+            Change::Created { path, .. } | Change::CreatedDir { path, .. } => Some(path),
+            _ => None,
+        })
+        .filter(|path| path.parent() == Some(folder))
+        .cloned()
+        .collect()
 }
 
 /// The drive `folder` is on, through any links.
@@ -466,7 +494,7 @@ pub fn transfer(
     control: &Control,
 ) -> Done {
     let mode = match how {
-        How::Copy => Mode::Copy,
+        How::Copy | How::Paste => Mode::Copy,
         How::Move => Mode::Move,
         How::Drag => {
             let into = real_drive(folder, mounts);
@@ -501,19 +529,39 @@ pub fn transfer(
         Ok(plan) => plan,
         Err(error) => return failed(error),
     };
+    // A paste where an item is keeps both, and is not asked about. The answer
+    // is kept, so that it is known again after the other clashes are answered.
+    let mut answers = answers.clone();
+    let mut twins = false;
+    let mut clashes = Vec::new();
+    for clash in &plan.clashes {
+        let chosen = answers.get(&clash.source).map(|answer| answer.choice);
+        let pasted = how == How::Paste || chosen == Some(Choice::Both);
+        if mode == Mode::Copy && pasted && itself(clash) {
+            twins = true;
+            let answer = Answer {
+                choice: Choice::Both,
+                old: clash.old,
+                new: clash.new,
+            };
+            answers.insert(clash.source.clone(), answer);
+        } else {
+            clashes.push(clash.clone());
+        }
+    }
     let answered = |clash: &Clash| {
         answers
             .get(&clash.source)
             .filter(|answer| answer.holds(clash))
     };
-    if plan.clashes.iter().any(|clash| answered(clash).is_none()) {
+    if clashes.iter().any(|clash| answered(clash).is_none()) {
         let from = From::Transfer {
             sources: sources.to_vec(),
             folder: folder.into(),
             mode,
         };
         return Done {
-            ask: Some(Box::new(Ask::new(from, plan.clashes, answers.clone()))),
+            ask: Some(Box::new(Ask::new(from, clashes, answers.clone()))),
             left: if moving {
                 still_there(sources)
             } else {
@@ -556,6 +604,11 @@ pub fn transfer(
         },
         // Nothing is selected later, under the hands of who went on working.
         made: None,
+        copies: if twins {
+            made_in(&plan.folder, &report.outcome.changes)
+        } else {
+            Vec::new()
+        },
         ask: None,
     }
 }
@@ -646,6 +699,10 @@ pub fn travel(
             match answers.get(&clash.source).filter(|a| a.holds(clash)) {
                 Some(answer) => {
                     redo.choices.insert(clash.source.clone(), answer.choice);
+                }
+                // A twin of an item changed since it was pasted.
+                None if itself(clash) => {
+                    redo.choices.insert(clash.source.clone(), Choice::Both);
                 }
                 None => unanswered = true,
             }
@@ -788,9 +845,7 @@ pub fn trash(
 mod tests {
     use super::*;
     use crate::clash::Duel;
-    use crate::ops::plan::Choice;
     use std::fs;
-    use std::os::unix::fs::MetadataExt;
     use std::sync::mpsc;
 
     fn wait<T: Send + 'static>(jobs: &Jobs<T>, count: usize) -> Vec<T> {
@@ -1196,6 +1251,132 @@ mod tests {
         let done = put_back(&history, &trashed.list().items, &trashed, &control);
         assert!(done.said.unwrap().contains("put back as a (2)"));
         assert_eq!(fs::read_to_string(&a).unwrap(), "another");
+    }
+
+    fn paste(t: &Temp, history: &Mutex<History>, sources: &[&str], answers: &Answers) -> Done {
+        let sources: Vec<_> = sources.iter().map(|path| t.at(path)).collect();
+        transfer(
+            history,
+            &sources,
+            &t.at("in"),
+            How::Paste,
+            &[],
+            answers,
+            &t.trash(),
+            &Control::default(),
+        )
+    }
+
+    /// What was pasted, without a question or a complaint.
+    fn pasted(done: Done) -> Vec<PathBuf> {
+        assert_eq!((done.said, done.ask.is_none()), (None, true));
+        let mut copies = done.copies;
+        copies.sort();
+        copies
+    }
+
+    #[test]
+    fn paste_here_makes_a_twin_of_a_file_and_of_a_name_without_extension() {
+        let t = Temp::new();
+        t.file("in/a.txt", "a");
+        t.file("in/notes", "n");
+        let history = t.history();
+        let done = paste(&t, &history, &["in/a.txt", "in/notes"], &Answers::new());
+        assert_eq!(pasted(done), [t.at("in/a (2).txt"), t.at("in/notes (2)")]);
+        assert_eq!(fs::read_to_string(t.at("in/a (2).txt")).unwrap(), "a");
+        assert_eq!(fs::read_to_string(t.at("in/notes (2)")).unwrap(), "n");
+        assert_eq!(fs::read_to_string(t.at("in/a.txt")).unwrap(), "a");
+        assert_eq!(history.lock().unwrap().steps().len(), 1);
+    }
+
+    #[test]
+    fn paste_here_copies_a_folder_with_its_files() {
+        let t = Temp::new();
+        t.file("in/d/x", "x");
+        t.file("in/d/deep/y", "y");
+        let done = paste(&t, &t.history(), &["in/d"], &Answers::new());
+        assert_eq!(pasted(done), [t.at("in/d (2)")]);
+        assert_eq!(fs::read_to_string(t.at("in/d (2)/x")).unwrap(), "x");
+        assert_eq!(fs::read_to_string(t.at("in/d (2)/deep/y")).unwrap(), "y");
+        assert_eq!(tree(&t.at("in/d")).len(), 3);
+    }
+
+    #[test]
+    fn paste_here_twice_in_a_row_counts_on() {
+        let t = Temp::new();
+        t.file("in/a.txt", "a");
+        let history = t.history();
+        for name in ["in/a (2).txt", "in/a (3).txt"] {
+            let done = paste(&t, &history, &["in/a.txt"], &Answers::new());
+            assert_eq!(pasted(done), [t.at(name)]);
+        }
+        assert_eq!(history.lock().unwrap().steps().len(), 2);
+    }
+
+    #[test]
+    fn paste_here_through_a_link_to_the_folder_asks_nothing() {
+        let t = Temp::new();
+        t.file("real/a", "a");
+        std::os::unix::fs::symlink(t.at("real"), t.at("in")).unwrap();
+        let done = paste(&t, &t.history(), &["real/a"], &Answers::new());
+        assert_eq!(pasted(done), [t.at("in/a (2)")]);
+    }
+
+    #[test]
+    fn paste_here_mixed_asks_only_about_the_item_from_elsewhere() {
+        let t = Temp::new();
+        t.file("in/a", "a");
+        t.file("in/b", "old b");
+        t.file("out/b", "new b");
+        let before = tree(&t.0);
+        let history = t.history();
+        let done = paste(&t, &history, &["in/a", "out/b"], &Answers::new());
+        assert!(done.copies.is_empty());
+        let ask = *done.ask.unwrap();
+        let asked: Vec<_> = ask.clashes.iter().map(|clash| &clash.source).collect();
+        assert_eq!(asked, [&t.at("out/b")]);
+        assert_eq!(tree(&t.0), before);
+        let mut duel = Duel::new(ask);
+        assert_eq!(duel.left(), 1);
+        duel.choose(Choice::Both);
+        // The screen comes back with a plain copy.
+        let done = transfer(
+            &history,
+            &[t.at("in/a"), t.at("out/b")],
+            &t.at("in"),
+            How::Copy,
+            &[],
+            &duel.answers().unwrap(),
+            &t.trash(),
+            &Control::default(),
+        );
+        assert_eq!(pasted(done), [t.at("in/a (2)"), t.at("in/b (2)")]);
+        assert_eq!(fs::read_to_string(t.at("in/b")).unwrap(), "old b");
+        assert_eq!(history.lock().unwrap().steps().len(), 1);
+    }
+
+    #[test]
+    fn paste_here_is_one_step_that_one_undo_takes_back() {
+        let t = Temp::new();
+        t.file("in/a", "a");
+        t.file("in/d/x", "x");
+        let before = tree(&t.at("in"));
+        let history = t.history();
+        paste(&t, &history, &["in/a", "in/d"], &Answers::new());
+        let (trash, control) = (t.trash(), Control::default());
+        let go = |to| travel(&history, to, &Answers::new(), &trash, &control);
+        assert_eq!(go(To::Undo).said, None);
+        assert_eq!(tree(&t.at("in")), before);
+        assert_eq!(history.lock().unwrap().position(), 0);
+        // Done again it asks nothing, also after the original changed.
+        t.file("in/a", "changed since");
+        let done = go(To::Redo);
+        assert_eq!((done.said, done.ask.is_none()), (None, true));
+        assert_eq!(
+            fs::read_to_string(t.at("in/a (2)")).unwrap(),
+            "changed since"
+        );
+        assert!(t.at("in/d (2)/x").exists());
     }
 
     #[test]
