@@ -1043,7 +1043,7 @@ mod tests {
     fn update_wrong_signature_offers_nothing() {
         let world = World::new();
         let other = Key::new(&world.temp.0.join("other"));
-        let manifest = World::manifest("0.2.0", &world.archive(NEW), &world.temp.0);
+        let manifest = released(&world);
         let name = format!("{MANIFEST}.minisig");
         world.server.serve(&name, &other.sign(manifest.as_bytes()));
         assert_eq!(world.check(), None);
@@ -1127,7 +1127,9 @@ mod tests {
     #[test]
     fn update_changed_archive_is_refused() {
         let world = World::new();
+        // The very archive the manifest names, so only its SHA-256 differs.
         let mut archive = world.archive(NEW);
+        world.release("0.2.0", &archive);
         let last = archive.len() - 1;
         archive[last] ^= 1;
         world.server.serve(ARCHIVE, &archive);
