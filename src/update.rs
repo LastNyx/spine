@@ -37,8 +37,11 @@ const MEMBERS: [&str; 6] = [
     "spine.desktop",
     "spine.svg",
 ];
-/// The most a manifest or its signature may have.
+/// The most a manifest or a file of the state folder may have.
 const SMALL: u64 = 4096;
+/// The most a signature may have: one of minisign's new kind of key has about
+/// 10,700 bytes, one of a classic key a few hundred.
+const LARGEST_SIGNATURE: u64 = 16 << 10;
 const LARGEST_ARCHIVE: u64 = 200 << 20;
 const LARGEST_PROGRAM: u64 = 500 << 20;
 const DAY: u64 = 24 * 60 * 60;
@@ -295,7 +298,7 @@ fn kept_file(state: &Path) -> PathBuf {
 impl Kept {
     pub fn load(state: &Path) -> Kept {
         let mut kept = Kept::default();
-        let Some(text) = small_file(&kept_file(state)) else {
+        let Some(text) = small_file(&kept_file(state), SMALL) else {
             return kept;
         };
         for line in String::from_utf8_lossy(&text).lines() {
@@ -365,14 +368,14 @@ pub fn open_page(url: &str) -> Result<(), Failure> {
     Err(failed(format!("gio: {status}")))
 }
 
-/// The bytes of a small regular file.
-fn small_file(path: &Path) -> Option<Vec<u8>> {
+/// The bytes of a regular file of at most `limit` bytes.
+fn small_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
     // Opening a pipe would wait for its other end.
     if !fs::metadata(path).is_ok_and(|found| found.is_file()) {
         return None;
     }
     let mut bytes = Vec::new();
-    let read = File::open(path).and_then(|file| copy(file, &mut bytes, SMALL));
+    let read = File::open(path).and_then(|file| copy(file, &mut bytes, limit));
     read.is_ok().then_some(bytes)
 }
 
@@ -393,7 +396,7 @@ fn ask(source: &Source, state: &Path, ours: &str) -> Result<(), Failure> {
     let signature_name = format!("{MANIFEST}.minisig");
     let (mut manifest, mut signature) = (Vec::new(), Vec::new());
     source.fetch(MANIFEST, SMALL, 60, &mut manifest)?;
-    source.fetch(&signature_name, SMALL, 60, &mut signature)?;
+    source.fetch(&signature_name, LARGEST_SIGNATURE, 60, &mut signature)?;
     offered(&source.key, &manifest, &signature, ours)?;
     write_state(state, MANIFEST, &manifest)
         .and_then(|()| write_state(state, &signature_name, &signature))
@@ -415,8 +418,9 @@ pub fn check(source: &Source, state: &Path, ours: &str, now: u64) -> Option<Offe
             failure.logged();
         }
     }
-    let manifest = small_file(&state.join(MANIFEST))?;
-    let signature = small_file(&state.join(format!("{MANIFEST}.minisig")))?;
+    let manifest = small_file(&state.join(MANIFEST), SMALL)?;
+    let signature = state.join(format!("{MANIFEST}.minisig"));
+    let signature = small_file(&signature, LARGEST_SIGNATURE)?;
     let offer = match offered(&source.key, &manifest, &signature, ours) {
         Ok(offer) => offer?,
         Err(failure) => {
@@ -670,7 +674,7 @@ fn starts(program: &Path, version: Version) -> Result<(), Failure> {
             Err(error) => return Err(failed(error.to_string())),
         }
     };
-    let said = small_file(&answer).unwrap_or_default();
+    let said = small_file(&answer, SMALL).unwrap_or_default();
     let said = String::from_utf8_lossy(&said);
     if status.success() && said.trim() == format!("spine {version}") {
         return Ok(());
@@ -1053,6 +1057,71 @@ mod tests {
         let failure = ask(&world.source, &world.state, "0.1.0").unwrap_err();
         assert_eq!(failure.plain, NOT_SIGNED);
         world.untouched();
+    }
+
+    /// `signature` made `length` bytes long by its first line, which nothing
+    /// signs. A signature of minisign's new kind of key has about 10,700.
+    fn padded(signature: &[u8], length: usize) -> Vec<u8> {
+        let first = signature.iter().position(|&byte| byte == b'\n').unwrap();
+        let padding = vec![b'x'; length - signature.len()];
+        [&signature[..first], &padding, &signature[first..]].concat()
+    }
+
+    /// Releases 0.2.0 anew and gives the manifest now served, to be signed
+    /// another way. An archive made twice need not have the same bytes.
+    fn released(world: &World) -> String {
+        let archive = world.archive(NEW);
+        world.release("0.2.0", &archive);
+        World::manifest("0.2.0", &archive, &world.temp.0)
+    }
+
+    #[test]
+    fn update_signature_of_10700_bytes_is_judged_by_its_signature() {
+        let world = World::new();
+        let manifest = released(&world);
+        let name = format!("{MANIFEST}.minisig");
+        let signature = padded(&world.key.sign(manifest.as_bytes()), 10_700);
+        world.server.serve(&name, &signature);
+        assert_eq!(world.check().unwrap().version, Version(0, 2, 0));
+        // Told again from the copy kept in the state folder.
+        assert!(world.check().is_some());
+        world.install().unwrap();
+        // As long, but made with another key.
+        let world = World::new();
+        let other = Key::new(&world.temp.0.join("other"));
+        let manifest = released(&world);
+        let signature = padded(&other.sign(manifest.as_bytes()), 10_700);
+        world.server.serve(&name, &signature);
+        let failure = ask(&world.source, &world.state, "0.1.0").unwrap_err();
+        assert_eq!(failure.plain, NOT_SIGNED, "{failure:?}");
+        assert_eq!(world.check(), None);
+    }
+
+    #[test]
+    fn update_signature_over_16_kb_is_refused() {
+        let world = World::new();
+        let manifest = released(&world);
+        let name = format!("{MANIFEST}.minisig");
+        let signature = world.key.sign(manifest.as_bytes());
+        world
+            .server
+            .serve(&name, &padded(&signature, 16 * 1024 + 1));
+        let failure = ask(&world.source, &world.state, "0.1.0").unwrap_err();
+        assert_eq!(failure.plain, NOT_DOWNLOADED, "{failure:?}");
+        assert_eq!(world.check(), None);
+        world.server.serve(&name, &padded(&signature, 16 * 1024));
+        ask(&world.source, &world.state, "0.1.0").unwrap();
+    }
+
+    #[test]
+    fn update_signature_limit_leaves_the_manifest_at_4096() {
+        let world = World::new();
+        // Rightly signed, so only its size is against it.
+        let manifest = World::manifest("0.2.0", &world.archive(NEW), &world.temp.0);
+        world.publish(&format!("{manifest}{}", "\n".repeat(4097 - manifest.len())));
+        let failure = ask(&world.source, &world.state, "0.1.0").unwrap_err();
+        assert_eq!(failure.plain, NOT_DOWNLOADED, "{failure:?}");
+        assert_eq!(world.check(), None);
     }
 
     #[test]

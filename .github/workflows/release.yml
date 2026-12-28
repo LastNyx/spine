@@ -15,6 +15,8 @@ defaults:
 jobs:
   tag:
     runs-on: ubuntu-24.04
+    outputs:
+      public_key: ${{ steps.key.outputs.public }}
     steps:
       # Asked first, so that without it nothing is built or uploaded. This job
       # learns only whether there is a key.
@@ -37,6 +39,12 @@ jobs:
             echo "::error::the tag is $GITHUB_REF_NAME, Cargo.toml says $version"
             exit 1
           fi
+      # For the release job, which has no checkout. Empty if the constant is.
+      - name: The public key Spine is built with
+        id: key
+        run: |
+          key=$(sed -n 's|^const PUBLIC_KEY: &str = "\([A-Za-z0-9+/=]*\)";$|\1|p' src/update.rs)
+          echo "public=$key" >>"$GITHUB_OUTPUT"
 
   check:
     needs: tag
@@ -84,7 +92,7 @@ jobs:
           retention-days: 7
 
   release:
-    needs: build
+    needs: [tag, build]
     runs-on: ubuntu-24.04
     # The only job that may write. It runs no code of this repository or of its
     # dependencies.
@@ -99,8 +107,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends minisign
-      # The key was made without a password (minisign -G -W). It goes into a file
-      # that only this user can read, through a builtin, and is removed again.
+      # The key is a classic (Ed25519) one without a password: minisign -G -E -W.
+      # Without -E minisign 2 makes a new kind of key, which the minisign of this
+      # runner (0.11) is too old for. It goes into a file that only this user can
+      # read, through a builtin, and is removed again.
       - name: Sign the manifest
         env:
           SPINE_SIGN_KEY: ${{ secrets.SPINE_SIGN_KEY }}
@@ -110,6 +120,25 @@ jobs:
           trap 'rm -f -- "$key"' EXIT
           printf '%s\n' "$SPINE_SIGN_KEY" >"$key"
           minisign -S -H -s "$key" -m dist/spine-x86_64-linux.manifest </dev/null
+      # A release signed with another key than the built-in one would be refused
+      # by every installed Spine.
+      - name: Spine accepts the signature
+        env:
+          PUBLIC_KEY: ${{ needs.tag.outputs.public_key }}
+        run: |
+          manifest=dist/spine-x86_64-linux.manifest
+          if [[ -z $PUBLIC_KEY ]]; then
+            echo '::error::no PUBLIC_KEY is set in src/update.rs'
+            exit 1
+          fi
+          if [[ ! -f $manifest.minisig ]]; then
+            echo '::error::the manifest has no signature file'
+            exit 1
+          fi
+          if ! minisign -V -P "$PUBLIC_KEY" -m "$manifest"; then
+            echo '::error::the manifest is not signed with the key of PUBLIC_KEY in src/update.rs'
+            exit 1
+          fi
       - name: Draft the release
         env:
           GH_TOKEN: ${{ github.token }}
