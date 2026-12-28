@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,7 @@ use rustix::fs::{
 use rustix::io::Errno;
 
 use super::trash::{Trash, take_back};
+use super::undo::Why;
 use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
 
 /// Bytes between two looks at pause and cancel.
@@ -889,6 +891,90 @@ pub(super) fn rename_entry(source: &Path, target: &Path, out: &mut Outcome) -> R
         Some(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => Ok(false),
         _ => Err(failed("move", source)(error)),
     }
+}
+
+/// Whether a mode change would take the set-group-ID bit along: Linux drops it
+/// for a file of a group the caller is not in.
+fn loses_setgid(mode: u32, group: u32) -> bool {
+    mode & 0o2000 != 0
+        && group != rustix::process::getegid().as_raw()
+        && !rustix::process::getgroups()
+            .is_ok_and(|groups| groups.iter().any(|own| own.as_raw() == group))
+}
+
+/// Gives the file at `path` the mode `new` makes of its own, if it is still
+/// `id`; `None` from `new` means it is not as expected. The file is held open
+/// without following a link, so that the one looked at is the one changed. The
+/// inner error is why it was left as it is, the outer one ends the step.
+pub(super) fn change_mode(
+    path: &Path,
+    id: Identity,
+    new: impl FnOnce(u32) -> Option<u32>,
+    out: &mut Outcome,
+) -> Result<Result<(), Why>, Error> {
+    let held = File::options()
+        .read(true)
+        .custom_flags((OFlags::PATH | OFlags::NOFOLLOW).bits() as i32)
+        .open(path)
+        .and_then(|file| Ok((file.metadata()?, file)));
+    let (meta, file) = match held {
+        Ok(held) => held,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Err(Why::Missing)),
+        Err(error) => return Ok(Err(Why::Failed(error.to_string()))),
+    };
+    let now = Identity::of(&meta);
+    let same = if meta.is_dir() {
+        (now.device, now.inode) == (id.device, id.inode)
+    } else {
+        now == id
+    };
+    if !same || meta.file_type().is_symlink() {
+        return Ok(Err(Why::Changed));
+    }
+    let from = meta.mode() & 0o7777;
+    let Some(to) = new(from) else {
+        return Ok(Err(Why::Changed));
+    };
+    if to == from {
+        return Ok(Ok(()));
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() {
+        return Ok(Err(Why::Failed("it belongs to another user".into())));
+    }
+    if loses_setgid(from, meta.gid()) {
+        let why = "its set-group-ID bit would be lost, as you are not in its group";
+        return Ok(Err(Why::Failed(why.into())));
+    }
+    let change = |to| Change::Mode {
+        path: path.into(),
+        id: now,
+        from,
+        to,
+    };
+    out.intend(&change(to))?;
+    // The only way to change the file held, and not what has its name now.
+    let same_file = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let set = gate(Op::SetAttr, path)
+        .and_then(|()| fs::set_permissions(&same_file, fs::Permissions::from_mode(to)))
+        .and_then(|()| file.metadata());
+    let kept = match set {
+        Ok(meta) => meta.mode() & 0o7777,
+        Err(error) => return Ok(Err(Why::Failed(error.to_string()))),
+    };
+    if kept == from {
+        let why = "the drive does not keep permissions";
+        return Ok(Err(Why::Failed(why.into())));
+    }
+    out.done(change(kept))?;
+    // Not all can be opened to be synced; the journal tells of those.
+    if (meta.is_file() || meta.is_dir())
+        && let Ok(open) = File::open(&same_file)
+    {
+        gate(Op::Sync, path)
+            .and_then(|()| open.sync_all())
+            .map_err(failed("sync", path))?;
+    }
+    Ok(Ok(()))
 }
 
 /// Makes an empty folder at the free name `path`.

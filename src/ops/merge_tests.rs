@@ -480,6 +480,7 @@ fn replay(mut model: BTreeMap<PathBuf, String>, journal: &Path) -> BTreeMap<Path
             Change::RemovedSource { path, .. } | Change::RemovedDir { path, .. } => {
                 model.remove(path).unwrap();
             }
+            Change::Mode { .. } => unreachable!("a copy or move changes no mode"),
         }
     }
     model

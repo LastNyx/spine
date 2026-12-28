@@ -999,10 +999,11 @@ mod tests {
         }
 
         /// The install fails with `plain` and changes nothing.
-        fn refused(&self, plain: &str) {
+        fn refused(&self, plain: &str) -> Failure {
             let failure = self.install().expect_err(plain);
             assert_eq!(failure.plain, plain, "{failure:?}");
             self.untouched();
+            failure
         }
     }
 
@@ -1047,10 +1048,12 @@ mod tests {
         let name = format!("{MANIFEST}.minisig");
         world.server.serve(&name, &other.sign(manifest.as_bytes()));
         assert_eq!(world.check(), None);
+        let failure = ask(&world.source, &world.state, "0.1.0").unwrap_err();
+        assert_eq!(failure.plain, NOT_SIGNED, "{failure:?}");
         world.untouched();
         // A changed byte of the signed manifest is as bad.
         let world = World::new();
-        let manifest = World::manifest("0.2.0", &world.archive(NEW), &world.temp.0);
+        let manifest = released(&world);
         let changed = manifest.replace("size=", "size=1");
         world.server.serve(MANIFEST, changed.as_bytes());
         assert_eq!(world.check(), None);
@@ -1133,7 +1136,9 @@ mod tests {
         let last = archive.len() - 1;
         archive[last] ^= 1;
         world.server.serve(ARCHIVE, &archive);
-        world.refused(NOT_AS_SIGNED);
+        let failure = world.refused(NOT_AS_SIGNED);
+        // The size is the signed one.
+        assert!(failure.reason.starts_with("SHA-256 "), "{failure:?}");
     }
 
     #[test]

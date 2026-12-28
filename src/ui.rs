@@ -408,6 +408,8 @@ enum Command {
     Trash,
     Undo,
     Redo,
+    /// The panel over the stage, opened or closed.
+    Properties,
 }
 
 impl Command {
@@ -475,6 +477,7 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
         (false, true, "up") | (false, false, "backspace") => Command::Parent,
         (false, false, "f5") => Command::Reload,
         (false, false, "enter") => Command::Open,
+        (false, true, "enter") if !shift => Command::Properties,
         (false, false, "up") => Command::Move(Motion::Up, shift),
         (false, false, "down") => Command::Move(Motion::Down, shift),
         (false, false, "pageup") => Command::Move(Motion::PageUp, shift),
@@ -711,6 +714,7 @@ impl Shell {
         shell.read_cut_off(cx);
         shell.start_reads(window, cx);
         shell.follow_places(cx);
+        shell.follow_clipboard(window, cx);
         shell.find_monospace(cx);
         shell
     }
@@ -2526,6 +2530,7 @@ impl Shell {
                     }),
             );
         }
+        area = area.children(self.properties_view(cx));
         area.child(
             div()
                 // A group of its own, so that it gets a hitbox to be styled by.
@@ -2734,6 +2739,7 @@ impl Shell {
             Command::Undo | Command::Redo if self.searching => {}
             Command::Undo => self.travel(To::Undo, None, Default::default(), window, cx),
             Command::Redo => self.travel(To::Redo, None, Default::default(), window, cx),
+            Command::Properties => self.switch_properties(cx),
         }
     }
 
@@ -2776,6 +2782,18 @@ impl Shell {
             return;
         }
         let command = command(key, held.control, held.alt, held.shift);
+        // Before the search, which would take both.
+        if command == Some(Command::Properties) {
+            if !event.is_held {
+                self.switch_properties(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key == "escape" && self.close_properties(cx) {
+            cx.stop_propagation();
+            return;
+        }
         if event.is_held && command.is_some_and(Command::changes_files) {
             cx.stop_propagation();
             return;
@@ -3277,6 +3295,7 @@ impl Render for Shell {
         self.restore_scroll();
         self.sync_files(window, cx);
         self.sync_looks(window, cx);
+        self.sync_properties(cx);
         // A folder that was left gets no more small versions made.
         self.warm.open(self.tabs.active().visit());
         self.sync_stage(window, cx);
@@ -3566,6 +3585,10 @@ mod tests {
         assert_eq!(ctrl("n", true), Some(Command::NewFolder));
         assert_eq!(plain("f2"), Some(Command::Rename));
         assert_eq!(plain("delete"), Some(Command::Trash));
+        assert_eq!(
+            command("enter", false, true, false),
+            Some(Command::Properties)
+        );
         assert_eq!(command("delete", false, false, true), None);
         assert_eq!(plain("a"), None);
         for key in ["t", "w", "tab", "left"] {

@@ -19,6 +19,8 @@ rayon = "1.12.0"
 resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 rustix = { version = "1", default-features = false, features = ["std", "fs", "event", "process"] }
 skrifa = "0.40"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "staging"] }
 
 # A backtrace in the log has files and lines, for Spine and GPUI only: the line
 # tables of every crate make the binary five times as large.

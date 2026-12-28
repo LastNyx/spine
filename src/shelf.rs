@@ -24,6 +24,9 @@ impl AsRef<Path> for Item {
 pub struct Held {
     pub items: Vec<Item>,
     pub mode: Mode,
+    /// For a cut another program made: which list on the clipboard it was.
+    /// Such a one is never on the shelf.
+    pub from: Option<u64>,
 }
 
 /// What Ctrl+V is to do.
@@ -43,6 +46,10 @@ pub struct Shelf {
     cut: HashSet<PathBuf>,
     /// What was last written to the clipboard, to know it from another's.
     written: Vec<PathBuf>,
+    /// Another program has taken the clipboard since the shelf was filled.
+    lost: bool,
+    /// The lists of other programs whose cut is being moved.
+    moving: HashSet<u64>,
 }
 
 impl Shelf {
@@ -54,7 +61,9 @@ impl Shelf {
         }
         self.written = items.iter().map(|item| item.path.clone()).collect();
         let text = uri_list(&self.written);
-        self.set(Some(Held { items, mode }));
+        self.lost = false;
+        let from = None;
+        self.set(Some(Held { items, mode, from }));
         Some(text)
     }
 
@@ -64,6 +73,35 @@ impl Shelf {
 
     pub fn put_back(&mut self) {
         self.set(None);
+    }
+
+    /// Another program took the clipboard: nothing is held any more, also not
+    /// what a running move would leave.
+    pub fn lose(&mut self) {
+        self.lost = true;
+        self.set(None);
+    }
+
+    /// The move of the files another program cut. `None` while that very list
+    /// is being moved already.
+    pub fn foreign_move(&mut self, id: u64, paths: &[PathBuf]) -> Option<Held> {
+        let item = |path: &PathBuf| Item {
+            path: path.clone(),
+            is_dir: false,
+        };
+        self.moving.insert(id).then(|| Held {
+            items: paths.iter().map(item).collect(),
+            mode: Mode::Move,
+            from: Some(id),
+        })
+    }
+
+    /// Ends such a move. The list to clear from the clipboard, if it moved
+    /// anything: it is not to be tried again.
+    pub fn foreign_over(&mut self, held: &Held, moved: bool) -> Option<u64> {
+        let id = held.from?;
+        self.moving.remove(&id);
+        moved.then_some(id)
     }
 
     fn set(&mut self, held: Option<Held>) {
@@ -97,7 +135,11 @@ impl Shelf {
 
     /// Puts back on an empty shelf what a move left where it was.
     pub fn give_back(&mut self, left: Held) {
-        if self.held.is_none() && !left.items.is_empty() {
+        if left.from.is_some() {
+            self.foreign_over(&left, false);
+            return;
+        }
+        if !self.lost && self.held.is_none() && !left.items.is_empty() {
             self.set(Some(left));
         }
     }
@@ -137,15 +179,19 @@ pub fn parse_uri_list(text: &str) -> Option<Vec<PathBuf>> {
     let lines = text
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'));
-    let paths: Vec<PathBuf> = lines.map(local_file).collect::<Option<_>>()?;
+    let paths: Vec<PathBuf> = lines
+        .map(|line| local_file(line, ""))
+        .collect::<Option<_>>()?;
     (!paths.is_empty()).then_some(paths)
 }
 
-/// The path of one `file://` line: absolute, with a name and without `..`.
-fn local_file(line: &str) -> Option<PathBuf> {
+/// The path of one `file://` line with no host, `localhost` or `host`:
+/// absolute, with a name and without `..`.
+pub fn local_file(line: &str, host: &str) -> Option<PathBuf> {
     let rest = line.strip_prefix("file://")?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    if !rest.starts_with('/') {
+    let (named, rest) = rest.split_at(rest.find('/')?);
+    let here = !host.is_empty() && named.eq_ignore_ascii_case(host);
+    if !(named.is_empty() || named == "localhost" || here) {
         return None;
     }
     let mut bytes = rest.bytes();
@@ -165,7 +211,8 @@ fn local_file(line: &str) -> Option<PathBuf> {
     }
     let path = PathBuf::from(OsString::from_vec(path));
     let up = path.components().any(|part| part == Component::ParentDir);
-    (!up && path.file_name().is_some()).then_some(path)
+    // Without `.` parts and a closing slash, which would follow a link.
+    (!up && path.file_name().is_some()).then(|| path.components().collect())
 }
 
 #[cfg(test)]
@@ -201,6 +248,7 @@ mod tests {
         let held = Held {
             items: items(&["/a/x", "/a/y"]),
             mode: Mode::Move,
+            from: None,
         };
         assert_eq!(shelf.held(), Some(&held));
         assert_eq!(shelf.paste(Some(&text)), Some(Paste::Shelf(held.clone())));
@@ -246,6 +294,43 @@ mod tests {
         assert_eq!(shelf.held().unwrap().items, items(&["/a/y"]));
         shelf.gone(&paths(&["/a/y"]));
         assert_eq!(shelf.held(), None);
+    }
+
+    #[test]
+    fn clip_a_move_clears_only_its_own_list() {
+        let mut shelf = Shelf::default();
+        let held = shelf.foreign_move(3, &paths(&["/b/z"])).unwrap();
+        assert_eq!((held.mode, held.from), (Mode::Move, Some(3)));
+        // Pasted again while it runs.
+        assert_eq!(shelf.foreign_move(3, &paths(&["/b/z"])), None);
+        assert_eq!(shelf.foreign_over(&held, true), Some(3));
+        // Nothing moved: the list stays, and can be pasted again.
+        let held = shelf.foreign_move(3, &paths(&["/b/z"])).unwrap();
+        assert_eq!(shelf.foreign_over(&held, false), None);
+        // Cancelled at the clash screen: never onto our shelf.
+        let held = shelf.foreign_move(3, &paths(&["/b/z"])).unwrap();
+        shelf.give_back(held);
+        assert_eq!(shelf.held(), None);
+        assert!(shelf.foreign_move(3, &paths(&["/b/z"])).is_some());
+        shelf.hold(items(&["/a/x"]), Mode::Move);
+        let ours = shelf.held().unwrap().clone();
+        assert_eq!(shelf.foreign_over(&ours, true), None);
+    }
+
+    #[test]
+    fn clip_a_taken_clipboard_puts_the_shelf_back_for_good() {
+        let mut shelf = Shelf::default();
+        shelf.hold(items(&["/a/x"]), Mode::Move);
+        let held = shelf.held().unwrap().clone();
+        shelf.lose();
+        assert!(!shelf.is_cut(Path::new("/a/x")));
+        // A move that was running ends afterwards.
+        shelf.give_back(held.clone());
+        assert_eq!(shelf.held(), None);
+        shelf.hold(items(&["/a/y"]), Mode::Move);
+        shelf.taken();
+        shelf.give_back(held);
+        assert!(shelf.held().is_some());
     }
 
     #[test]

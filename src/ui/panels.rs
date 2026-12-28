@@ -24,11 +24,13 @@ use crate::ops::plan::{Choice, Kind, Mode};
 use crate::ops::trash::{Item, Listing, Trash};
 use crate::shelf::Held;
 use crate::update::{self, Kept, Offer, Program, Source};
-use crate::{preview, stage, theme};
+use crate::{preview, props, stage, theme};
 
 /// The size previews of a clash are decoded to.
 const PREVIEW: (u32, u32) = (480, 320);
 const TEXT_LINES: usize = 10;
+/// How often the panel shows how far a folder is counted.
+const COUNT_TICK: Duration = Duration::from_millis(100);
 
 /// What one version of a clash looks like.
 pub(super) enum Look {
@@ -85,8 +87,56 @@ fn seconds() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+/// The properties panel, while it is open.
+struct Properties {
+    panel: props::Panel,
+    /// Tells a look at another selection apart.
+    asked: u64,
+    /// `Shell::changes` at the last look.
+    changes: u64,
+    stale: bool,
+    reading: bool,
+}
+
+/// A bit with its label, also the one where it differs.
+type Bit = (u32, &'static str, &'static str);
+
+/// The switches, by whom they are for.
+const SWITCHES: [(&str, [Bit; 3]); 3] = [
+    (
+        "Owner",
+        [
+            (0o400, "read", "read: differs"),
+            (0o200, "write", "write: differs"),
+            (0o100, "run", "run: differs"),
+        ],
+    ),
+    (
+        "Group",
+        [
+            (0o040, "read", "read: differs"),
+            (0o020, "write", "write: differs"),
+            (0o010, "run", "run: differs"),
+        ],
+    ),
+    (
+        "Others",
+        [
+            (0o004, "read", "read: differs"),
+            (0o002, "write", "write: differs"),
+            (0o001, "run", "run: differs"),
+        ],
+    ),
+];
+
+/// The width of the names beside the values.
+const FACT_NAME: f32 = 100.0;
+
 #[derive(Default)]
 pub(super) struct Panels {
+    properties: Option<Properties>,
+    /// Selections the panel was opened on.
+    selections: u64,
     pub(super) updates: Updates,
     pub(super) strip: Strip,
     /// The history moved on since `strip` was taken.
@@ -180,7 +230,230 @@ fn look_at(path: &Path, kind: Kind, cache: &Path) -> Look {
     })
 }
 
+impl Panels {
+    /// A step is over, which may have changed what the panel shows.
+    pub(super) fn properties_stale(&mut self) {
+        if let Some(open) = &mut self.properties {
+            open.stale = true;
+        }
+    }
+}
+
+/// The user the program runs as.
+fn me() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
 impl Shell {
+    pub(super) fn switch_properties(&mut self, cx: &mut Context<Self>) {
+        if !self.close_properties(cx) && !self.choosing() && !self.in_trash() {
+            self.panels.properties = Some(Properties {
+                panel: props::Panel::new(Vec::new(), me()),
+                asked: 0,
+                changes: self.changes,
+                stale: true,
+                reading: false,
+            });
+            cx.notify();
+        }
+    }
+
+    /// Whether there was a panel to close. Its count stops with it.
+    pub(super) fn close_properties(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = self.panels.properties.take().is_some();
+        if open {
+            cx.notify();
+        }
+        open
+    }
+
+    /// Has the panel follow the selection, and look again after changes. The
+    /// disk is read off the UI thread.
+    pub(super) fn sync_properties(&mut self, cx: &mut Context<Self>) {
+        // The clash choosing and the Trash have the stage to themselves.
+        if self.choosing() || self.in_trash() {
+            self.panels.properties = None;
+        }
+        if self.panels.properties.is_none() {
+            return;
+        }
+        let paths: Vec<PathBuf> = if self.showing_results() {
+            let hit = self.search.selected();
+            hit.map(|hit| hit.path.clone()).into_iter().collect()
+        } else {
+            let files = self.selected_files();
+            files.into_iter().map(|item| item.path).collect()
+        };
+        let changes = self.changes;
+        let Some(open) = &mut self.panels.properties else {
+            return;
+        };
+        if open.panel.paths != paths {
+            self.panels.selections += 1;
+            open.asked = self.panels.selections;
+            open.panel = props::Panel::new(paths, me());
+            (open.stale, open.reading) = (true, false);
+        }
+        if open.reading || !(open.stale || open.changes != changes) {
+            return;
+        }
+        (open.stale, open.reading, open.changes) = (false, true, changes);
+        let (asked, paths) = (open.asked, open.panel.paths.clone());
+        let read = cx.background_spawn(async move { props::read(&paths) });
+        cx.spawn(async move |this, cx| {
+            let entries = read.await;
+            let first = this.update(cx, |this, cx| {
+                let open = this.panels.properties.as_mut();
+                // The view has moved on.
+                let Some(open) = open.filter(|open| open.asked == asked) else {
+                    return false;
+                };
+                let first = open.panel.entries().is_none();
+                open.panel.arrived(entries);
+                open.reading = false;
+                cx.notify();
+                first
+            });
+            if !matches!(first, Ok(true)) {
+                return;
+            }
+            // The count grows on the screen while it goes on.
+            loop {
+                cx.background_executor().timer(COUNT_TICK).await;
+                let going = this.update(cx, |this, cx| {
+                    let open = this.panels.properties.as_ref();
+                    let Some(open) = open.filter(|open| open.asked == asked) else {
+                        return false;
+                    };
+                    cx.notify();
+                    open.panel.counting()
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.panels.properties else {
+            return;
+        };
+        if let props::Press::Apply { items, add, remove } = open.panel.press() {
+            self.queue(
+                "/".into(),
+                "Changing permissions".into(),
+                None,
+                false,
+                window,
+                cx,
+                move |history, control| jobs::permissions(history, items, add, remove, control),
+            );
+        }
+        cx.notify();
+    }
+
+    /// The panel over the stage.
+    pub(super) fn properties_view(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let panel = &self.panels.properties.as_ref()?.panel;
+        let now = now();
+        let when = |seconds| {
+            Date::local(seconds).map_or_else(|| "unknown".into(), |then| stamp(then, now))
+        };
+        let dim = rgb(theme::now().dim);
+        let row = |name: &'static str| {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(ROW_GAP))
+                .child(
+                    div()
+                        .w(px(FACT_NAME))
+                        .flex_shrink_0()
+                        .text_color(dim)
+                        .child(name),
+                )
+        };
+        let facts = panel.facts(when).into_iter().map(|(name, value)| {
+            row(name)
+                .items_start()
+                .child(div().flex_1().min_w_0().child(plain(&value)))
+        });
+        let switches = panel.switches().then(|| {
+            let rows = SWITCHES.iter().map(|&(who, bits)| {
+                row(who).children(bits.map(|(bit, label, differs)| {
+                    let switch = panel.switch(bit);
+                    let label = match switch {
+                        props::Switch::Mixed => differs,
+                        props::Switch::On | props::Switch::Off => label,
+                    };
+                    let id = format!("mode-{bit:o}");
+                    button(id, label, switch == props::Switch::On).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            if let Some(open) = &mut this.panels.properties {
+                                open.panel.touch(bit);
+                                cx.notify();
+                            }
+                        },
+                    ))
+                }))
+            });
+            let warning = panel.warning();
+            let label = if warning.is_some() {
+                "Apply anyway"
+            } else {
+                "Apply"
+            };
+            let apply = button("apply-permissions", label, panel.changed()).on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.apply_permissions(window, cx)),
+            );
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(ROW_GAP))
+                .child(div().font_weight(FontWeight::BOLD).child("Permissions"))
+                .children(rows)
+                .children(
+                    warning
+                        .map(|warning| div().font_weight(FontWeight::BOLD).child(plain(&warning))),
+                )
+                .child(div().flex().child(apply))
+        });
+        Some(
+            div()
+                .id("properties")
+                .absolute()
+                .inset_0()
+                // Nothing below is clicked or scrolled through it.
+                .occlude()
+                .overflow_y_scroll()
+                .p(px(24.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .bg(rgb(theme::now().background))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::BOLD)
+                        .child(plain(&panel.title())),
+                )
+                .children(facts)
+                .children(switches)
+                .children(
+                    panel
+                        .refusal()
+                        .map(|why| div().flex_shrink_0().child(plain(&why))),
+                ),
+        )
+    }
+
     pub(super) fn choosing(&self) -> bool {
         self.panels.choosing.is_some()
     }

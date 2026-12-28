@@ -4697,6 +4697,8 @@ dependencies = [
  "resvg",
  "rustix",
  "skrifa 0.40.0",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

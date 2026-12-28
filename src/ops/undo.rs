@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime};
 use rustix::io::Errno;
 
 use super::fs::{
-    Op, copy_meta, errno, failed, gate, lstat, move_into, new_folder_into, parent, plain,
-    remove_moved_source, sync_dir,
+    Op, change_mode, copy_meta, errno, failed, gate, lstat, move_into, new_folder_into, parent,
+    plain, remove_moved_source, sync_dir,
 };
 use super::journal::Journal;
 use super::plan::{Choice, Clash, Kind, Mode, Plan, Side, plan};
@@ -70,6 +70,48 @@ struct Renewed {
 }
 
 impl Renewed {
+    /// What a redo made anew: what is at a path now, in place of what was
+    /// there when the step was first run.
+    fn remade(before: &[Change], after: &[Change]) -> Renewed {
+        let placed = |change: &Change| match change {
+            Change::CreatedDir { path, id } => Some((path.clone(), *id, true)),
+            Change::Created { path, id, .. } | Change::Moved { path, id, .. } => {
+                Some((path.clone(), *id, false))
+            }
+            Change::RemovedSource { .. }
+            | Change::RemovedDir { .. }
+            | Change::Trashed { .. }
+            | Change::Mode { .. } => None,
+        };
+        let old: HashMap<PathBuf, Identity> = before
+            .iter()
+            .filter_map(placed)
+            .map(|(path, id, _)| (path, id))
+            .collect();
+        let mut renewed = Renewed::default();
+        for (path, new, folder) in after.iter().filter_map(placed) {
+            let Some(old) = old.get(&path) else {
+                continue;
+            };
+            if folder {
+                let folders = &mut renewed.folders;
+                folders.insert((old.device, old.inode), (new.device, new.inode));
+            } else {
+                renewed.files.insert(*old, new);
+            }
+        }
+        renewed
+    }
+
+    /// The steps that hold on to what they are to change.
+    fn steps(&self, steps: &mut [Step]) {
+        for step in steps {
+            if let Action::Permissions { items, .. } = &mut step.action {
+                items.iter_mut().for_each(|(_, id)| self.renew(id));
+            }
+        }
+    }
+
     fn apply(&self, change: &mut Change) {
         let id = match change {
             Change::CreatedDir { id, .. }
@@ -77,8 +119,13 @@ impl Renewed {
             | Change::Moved { id, .. }
             | Change::RemovedSource { id, .. }
             | Change::RemovedDir { id, .. }
-            | Change::Trashed { id, .. } => id,
+            | Change::Trashed { id, .. }
+            | Change::Mode { id, .. } => id,
         };
+        self.renew(id);
+    }
+
+    fn renew(&self, id: &mut Identity) {
         if let Some(new) = self.files.get(id) {
             *id = *new;
         } else if let Some(&(device, inode)) = self.folders.get(&(id.device, id.inode)) {
@@ -261,6 +308,14 @@ impl Undo<'_> {
                 id,
                 mode,
             } => self.make_again(path, copy, *id, *mode),
+            Change::Mode { path, id, from, to } => {
+                let old = |now| (now == *to).then_some(*from);
+                match change_mode(path, *id, old, &mut self.out) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(why)) => self.leave(path, why),
+                    Err(error) => self.failed(path, error),
+                }
+            }
         }
         Ok(())
     }
@@ -528,6 +583,12 @@ pub enum Action {
     Restore {
         items: Vec<(PathBuf, PathBuf)>,
     },
+    /// Permission bits switched on and off, each item as it was looked at.
+    Permissions {
+        items: Vec<(PathBuf, Identity)>,
+        add: u32,
+        remove: u32,
+    },
 }
 
 impl Action {
@@ -538,6 +599,7 @@ impl Action {
             Action::Rename { from: path, .. } | Action::NewFolder { path } => Some(parent(path)),
             Action::Trash { paths } => paths.first().map(|path| parent(path)),
             Action::Restore { items } => items.first().map(|(_, original)| parent(original)),
+            Action::Permissions { items, .. } => items.first().map(|(path, _)| parent(path)),
         }
     }
 }
@@ -688,6 +750,7 @@ impl History {
             Action::NewFolder { .. } => "new folder",
             Action::Trash { .. } => "trash",
             Action::Restore { .. } => "put back",
+            Action::Permissions { .. } => "permissions",
         };
         if let Some(folder) = action.folder() {
             out.begin(doing, folder);
@@ -695,6 +758,28 @@ impl History {
         let done = match action {
             // Run from its plan.
             Action::Transfer { .. } => Ok(()),
+            Action::Permissions { items, add, remove } => {
+                // Read, write and run only: set-id and sticky stay.
+                let (add, remove) = (add & 0o777, remove & 0o777);
+                let new = |old| Some((old & !remove) | add);
+                items.iter().try_for_each(|(path, id)| {
+                    control.checkpoint()?;
+                    if let Err(why) = change_mode(path, *id, new, &mut out)? {
+                        let why = match why {
+                            Why::Failed(why) => why,
+                            Why::Missing => "it is not there any more".into(),
+                            Why::Changed | Why::Taken | Why::NotEmpty => {
+                                "it changed since it was looked at".into()
+                            }
+                        };
+                        out.problems.push(Problem {
+                            path: path.clone(),
+                            kind: ProblemKind::ModeKept(why),
+                        });
+                    }
+                    Ok(())
+                })
+            }
             Action::Rename { from, to } => move_into(from, to, control, &mut out),
             Action::NewFolder { path } => new_folder_into(path, control, &mut out),
             Action::Trash { paths } => {
@@ -789,6 +874,18 @@ impl History {
         self.step(Action::Trash { paths }, Some(trash), control)
     }
 
+    /// Switches the permission bits of `add` on and those of `remove` off, as
+    /// one step. A link, or another file than was looked at, is left.
+    pub fn permissions(
+        &mut self,
+        items: Vec<(PathBuf, Identity)>,
+        add: u32,
+        remove: u32,
+        control: &Control,
+    ) -> Outcome {
+        self.step(Action::Permissions { items, add, remove }, None, control)
+    }
+
     /// Takes back the latest step that is done. It counts as undone also if
     /// parts had to be left; only a cancelled undo keeps the rest of it done.
     pub fn undo(&mut self, trash: &Trash, control: &Control) -> Option<Undone> {
@@ -816,6 +913,7 @@ impl History {
                 .iter_mut()
                 .for_each(|change| undone.renewed.apply(change));
         }
+        undone.renewed.steps(&mut self.steps[..at]);
         if undone.remaining.is_empty() {
             self.position = at;
         } else {
@@ -1010,12 +1108,14 @@ impl History {
         };
         if !report.outcome.changes.is_empty() {
             let step = &mut self.steps[self.position];
-            step.changes = report.outcome.changes.clone();
+            let before = std::mem::replace(&mut step.changes, report.outcome.changes.clone());
             if let (Action::Transfer { choices: old, .. }, Some(new)) = (&mut step.action, choices)
             {
                 *old = new;
             }
             self.position += 1;
+            let renewed = Renewed::remade(&before, &report.outcome.changes);
+            renewed.steps(&mut self.steps[self.position..]);
         }
         Some(report)
     }

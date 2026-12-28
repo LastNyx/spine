@@ -731,7 +731,7 @@ fn random_steps_agree_with_a_model() {
                 .cloned()
                 .collect();
             folders.push(PathBuf::new());
-            let action = random.below(9);
+            let action = random.below(10);
             let context = format!("SPINE_SEED={seed} step {steps} action {action}");
             match action {
                 0..=2 if !all.is_empty() => {
@@ -792,10 +792,29 @@ fn random_steps_agree_with_a_model() {
                     assert_eq!(w.redo(), 0, "{context}");
                     model = states[at + 1].clone();
                 }
+                9 if !all.is_empty() => {
+                    let paths = [random.of(&all).clone(), random.of(&all).clone()];
+                    // What the test itself needs to read stays.
+                    let add = *random.of(&[0, 0o040, 0o004, 0o022]);
+                    let remove = *random.of(&[0, 0o040, 0o005, 0o077]) & !add;
+                    for path in BTreeSet::from(paths.clone()) {
+                        match model.get_mut(&path).unwrap() {
+                            Entry::Folder(bits) | Entry::File(bits, ..) => {
+                                *bits = (*bits & !remove) | add;
+                            }
+                        }
+                    }
+                    let items = paths
+                        .iter()
+                        .map(|path| (root.join(path), Identity::at(&root.join(path))))
+                        .collect();
+                    let out = w.history.permissions(items, add, remove, &control);
+                    assert!(out.problems.is_empty(), "{context} {:?}", out.problems);
+                }
                 _ => continue,
             }
             assert_eq!(disk(&root), model, "{context}");
-            if action < 6 && w.history.position() > at {
+            if !(6..=8).contains(&action) && w.history.position() > at {
                 states.truncate(at + 1);
                 states.push(model);
             }
