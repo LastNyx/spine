@@ -966,6 +966,45 @@ impl<T: Clone> Stage<T> {
     }
 }
 
+/// Whether the stage has the whole window below the tab row.
+#[derive(Default)]
+pub struct Wide {
+    on: bool,
+    /// The height the list had when it was hidden.
+    list: f32,
+}
+
+impl Wide {
+    pub fn on(&self) -> bool {
+        self.on
+    }
+
+    /// Goes wide, hiding a list `list` pixels high, or back.
+    pub fn switch(&mut self, list: f32) {
+        if !self.leave() {
+            *self = Wide { on: true, list };
+        }
+    }
+
+    /// Back to the list. False if it was not wide: then the key that asked
+    /// does what it does otherwise.
+    pub fn leave(&mut self) -> bool {
+        std::mem::take(&mut self.on)
+    }
+
+    /// The stage's width in a window of `window` pixels, the places column and
+    /// the list being `beside` pixels.
+    pub fn width(&self, window: f32, beside: f32) -> f32 {
+        if self.on { window } else { window - beside }
+    }
+
+    /// The height a page of the list is counted by, `on_screen` being what the
+    /// list was last laid out with.
+    pub fn list_height(&self, on_screen: f32) -> f32 {
+        if self.on { self.list } else { on_screen }
+    }
+}
+
 /// Keyboard steps closer together than this are a run.
 const RUN: Duration = Duration::from_millis(150);
 
@@ -1634,5 +1673,38 @@ mod tests {
         let (free, jobs) = done(&mut stage, "/d/in/a", Small, 3);
         assert_eq!((free, jobs), (vec![3], vec![job("/d/in/a", Small)]));
         assert_eq!(shown(&stage), None);
+    }
+
+    #[test]
+    fn wide_the_stage_takes_the_width_of_what_is_beside_it() {
+        let mut wide = Wide::default();
+        assert!(!wide.on());
+        assert_eq!(wide.width(1440.0, 562.0), 878.0);
+        wide.switch(600.0);
+        assert!(wide.on());
+        assert_eq!(wide.width(1440.0, 562.0), 1440.0);
+        wide.switch(0.0);
+        assert!(!wide.on());
+    }
+
+    #[test]
+    fn wide_is_left_by_the_first_escape_alone() {
+        let mut wide = Wide::default();
+        wide.switch(600.0);
+        // The first is taken; the next is free to clear the selection.
+        assert!(wide.leave());
+        assert!(!wide.leave());
+        assert!(!wide.on());
+    }
+
+    #[test]
+    fn wide_pages_by_the_height_the_hidden_list_had() {
+        let mut wide = Wide::default();
+        assert_eq!(wide.list_height(300.0), 300.0);
+        wide.switch(600.0);
+        // A folder entered while wide has a list that was never laid out.
+        assert_eq!(wide.list_height(0.0), 600.0);
+        wide.leave();
+        assert_eq!(wide.list_height(300.0), 300.0);
     }
 }

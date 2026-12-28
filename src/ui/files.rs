@@ -523,11 +523,14 @@ impl Shell {
         let Some(row) = row.filter(|row| tab.is_picked(row.file_name())) else {
             return;
         };
-        let old = row.file_name().to_os_string();
+        let (old, is_dir) = (row.file_name().to_os_string(), row.is_dir);
+        // The field is in the list.
+        self.leave_wide(cx);
+        let tab = self.tabs.active();
         let text = old.to_string_lossy();
         let mut line = Line::default();
         line.set(&text);
-        let stem = naming::stem(line.text(), row.is_dir);
+        let stem = naming::stem(line.text(), is_dir);
         line.select(line.to_utf16(0..stem));
         self.files.rename = Some(Rename {
             visit: tab.visit(),
@@ -676,6 +679,7 @@ impl Shell {
         if !self.may_edit() {
             return;
         }
+        self.leave_wide(cx);
         let folder = self.tabs.active().path().to_path_buf();
         let lane = jobs::drive_of(&folder, &self.files.mounts);
         let title = "Making a folder".to_string();

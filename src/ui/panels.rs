@@ -182,6 +182,8 @@ impl Shell {
             return;
         };
         self.end_rename(window, cx);
+        // The choosing takes the list's column.
+        self.leave_wide(cx);
         self.panels.choosing = Some(Choosing {
             duel: Duel::new(*ask),
             cut,
@@ -861,6 +863,7 @@ impl Shell {
     pub(super) fn open_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_search();
         self.end_rename(window, cx);
+        self.leave_wide(cx);
         self.panels.trash = Some(TrashView::default());
         self.panels.trash_scroll = UniformListScrollHandle::new();
         self.read_trash(cx);

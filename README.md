@@ -103,6 +103,7 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 |---|---|
 | Any letter, Ctrl+F | search |
 | Up, Down, Enter | move, open |
+| Space, Escape | the stage fills the window, and back |
 | Backspace, Alt+Up | parent folder |
 | Alt+Left, Alt+Right, mouse side buttons | back, forward |
 | Ctrl+T, Ctrl+W, Ctrl+Tab | new tab, close, switch |

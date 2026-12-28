@@ -36,7 +36,9 @@ use crate::places::{self, Asking, Place};
 use crate::preview_cache::{self, Store, Warm};
 use crate::reader::{Reader, Ticket, Update};
 use crate::search::{self, Engine, Queries, Search};
-use crate::stage::{Found, Job, Quality, Song, Stage, Steps, Target, Text, Travel, View, Wheel};
+use crate::stage::{
+    Found, Job, Quality, Song, Stage, Steps, Target, Text, Travel, View, Wheel, Wide,
+};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
 use crate::{Args, archive, dnd, frame, listing, open, preview, stage, title, video, watch};
@@ -165,15 +167,6 @@ fn corner(text: String) -> gpui::Div {
         .text_size(px(13.))
         .text_color(rgb(DIM))
         .child(text)
-}
-
-/// The stage's width and height.
-fn stage_size(window: &Window) -> (f32, f32) {
-    let viewport = window.viewport_size();
-    (
-        f32::from(viewport.width) - PLACES - COLUMN,
-        f32::from(viewport.height) - frame::HEIGHT,
-    )
 }
 
 /// A right-aligned size or date of a row.
@@ -440,6 +433,30 @@ impl Command {
     }
 }
 
+/// What Space does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Space {
+    /// The field that has the keyboard takes it.
+    Type,
+    Nothing,
+    /// The stage goes wide, or back.
+    Switch,
+}
+
+/// What Space does while the title is searched in, a name is changed or a
+/// clash or the Trash is on show; `repeated` for one that is held down.
+fn space(searching: bool, renaming: bool, column_taken: bool, repeated: bool) -> Space {
+    if column_taken {
+        Space::Nothing
+    } else if searching || renaming {
+        Space::Type
+    } else if repeated {
+        Space::Nothing
+    } else {
+        Space::Switch
+    }
+}
+
 /// What a key press asks for.
 fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> {
     Some(match (control, alt, key) {
@@ -497,6 +514,9 @@ pub struct Shell {
     /// The strip, the reports, the clash choosing and the Trash view.
     panels: Panels,
     pub(crate) stage: Stage<Shown>,
+    /// The stage over the places column and the list. The window's, not a
+    /// tab's, and not remembered.
+    wide: Wide,
     travel: Travel,
     /// The wheel over a PDF on the stage.
     wheel: Wheel,
@@ -612,6 +632,7 @@ impl Shell {
             files: Files::default(),
             panels: Panels::default(),
             stage: Stage::default(),
+            wide: Wide::default(),
             travel: Travel::default(),
             wheel: Wheel::default(),
             steps: 0,
@@ -1070,6 +1091,42 @@ impl Shell {
             .map(String::as_str)
     }
 
+    /// The stage's width and height.
+    fn stage_size(&self, window: &Window) -> (f32, f32) {
+        let viewport = window.viewport_size();
+        (
+            self.wide.width(f32::from(viewport.width), PLACES + COLUMN),
+            f32::from(viewport.height) - frame::HEIGHT,
+        )
+    }
+
+    /// Space: the stage takes the whole window below the tab row, or gives it
+    /// back.
+    fn switch_wide(&mut self, cx: &mut Context<Self>) {
+        if !self.leave_wide(cx) {
+            let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+            self.wide.switch(f32::from(height));
+            cx.notify();
+        }
+    }
+
+    /// Brings the list back, the cursor's row in view. False if the stage was
+    /// not wide.
+    pub(super) fn leave_wide(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.wide.leave() {
+            return false;
+        }
+        let tab = self.tabs.active();
+        // A list still waiting for its position gets it as it would have.
+        if self.shown == self.handle_of
+            && let Some(ix) = tab.cursor().or(tab.selected())
+        {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+        true
+    }
+
     /// Points the stage at the selection, at the size it has now.
     fn sync_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (image, _) in self.stage.spent() {
@@ -1104,7 +1161,7 @@ impl Shell {
         }
         let scale = window.scale_factor();
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
-        let (width, height) = stage_size(window);
+        let (width, height) = self.stage_size(window);
         let size = (device(width), device(height));
         let margin = device(SHEET_MARGIN);
         let target = stage::inset(Target::of(tab.path(), row, size), margin);
@@ -1151,7 +1208,7 @@ impl Shell {
         }
         let scale = window.scale_factor();
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
-        let (width, height) = stage_size(window);
+        let (width, height) = self.stage_size(window);
         // A typed path leads to folders alone: the mosaic shows them.
         let hit = self.search.selected().filter(|_| !path);
         // Nor while its size is still to come.
@@ -1174,7 +1231,7 @@ impl Shell {
 
     /// Lays out the mosaic of the archive on the stage, if it is one.
     fn sync_archive(&mut self, window: &Window) {
-        let (width, height) = stage_size(window);
+        let (width, height) = self.stage_size(window);
         self.archive_tiles = match self.stage.view() {
             View::Found(Found::Archive(folder)) => mosaic::tiles(folder, width, height),
             _ => Vec::new(),
@@ -1343,7 +1400,7 @@ impl Shell {
             self.look(window, cx);
         }
 
-        let (width, height) = stage_size(window);
+        let (width, height) = self.stage_size(window);
         match &self.mosaic {
             // Laid out by `choose`, off this thread.
             Some((_, Some(folder))) if folder.picked => {}
@@ -1469,7 +1526,7 @@ impl Shell {
             visit: tab.visit(),
             revision: tab.revision(),
             fills: self.fills,
-            size: stage_size(window),
+            size: self.stage_size(window),
         };
         let Some(stop) = self.choosing.want(made, &picked) else {
             return;
@@ -1800,8 +1857,10 @@ impl Shell {
             .frame()
             .map(|frame| picture_view(frame, scale).absolute().inset_0());
         let pointer = cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-            let left = PLACES + COLUMN;
-            let across = (f32::from(event.position.x) - left) / stage_size(window).0;
+            let width = this.stage_size(window).0;
+            // The stage ends at the window's right edge.
+            let left = f32::from(window.viewport_size().width) - width;
+            let across = (f32::from(event.position.x) - left) / width;
             if this.stage.point(Some(across)) {
                 cx.notify();
             }
@@ -2139,7 +2198,7 @@ impl Shell {
                 let stop = cancel.clone();
                 let scale = window.scale_factor();
                 let device = |length: f32| (length * scale).round().max(1.0) as u32;
-                let (width, height) = stage_size(window);
+                let (width, height) = self.stage_size(window);
                 let size = (device(width), device(height));
                 let look = cx.background_spawn(async move {
                     if stage::is_sound(&path) {
@@ -2491,8 +2550,9 @@ impl Shell {
     /// Moves the cursor with the keyboard and brings it into view.
     fn travel_to(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
         let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+        let height = self.wide.list_height(f32::from(height));
         // One row stays in sight from page to page.
-        let page = ((f32::from(height) / ROW_HEIGHT) as isize - 1).max(1);
+        let page = ((height / ROW_HEIGHT) as isize - 1).max(1);
         let delta = match motion {
             Motion::Up => -1,
             Motion::Down => 1,
@@ -2561,8 +2621,11 @@ impl Shell {
                 cx.notify();
             }
             Command::SelectNone => {
-                self.tabs.select_none();
-                cx.notify();
+                // The first Escape only leaves the wide stage.
+                if !self.leave_wide(cx) {
+                    self.tabs.select_none();
+                    cx.notify();
+                }
             }
             Command::Open => self.open_selected(window, cx),
             Command::Parent => self.change(window, cx, Tabs::up),
@@ -2603,6 +2666,18 @@ impl Shell {
         if self.asking_to_close() {
             if key == "escape" {
                 self.stay_open(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key == "space" && !(held.control || held.alt || held.platform || held.shift) {
+            let taken = self.choosing() || self.in_trash();
+            let renaming = self.files.rename.is_some();
+            match space(self.searching, renaming, taken, event.is_held) {
+                // Left to reach the input handler.
+                Space::Type => return,
+                Space::Nothing => {}
+                Space::Switch => self.switch_wide(cx),
             }
             cx.stop_propagation();
             return;
@@ -3178,6 +3253,27 @@ impl Render for Shell {
             let folder = self.tabs.active().path().to_path_buf();
             self.drop_target(column, folder, true, cx)
         };
+        // What lies below the list, or below the wide stage.
+        let notes: Vec<gpui::AnyElement> = [
+            self.reports_view(cx).map(IntoElement::into_any_element),
+            self.shelf_view(cx)
+                .filter(|_| !self.choosing())
+                .map(IntoElement::into_any_element),
+            self.message.clone().map(|message| {
+                div()
+                    .flex_shrink_0()
+                    .px(px(ROW_LEFT))
+                    .py(px(10.))
+                    .bg(rgb(TEXT))
+                    .text_color(rgb(BACKGROUND))
+                    .font_weight(FontWeight::BOLD)
+                    .child(message)
+                    .into_any_element()
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         div()
             .size_full()
             .relative()
@@ -3200,60 +3296,68 @@ impl Render for Shell {
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), back)
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), forward)
             .child(top_row)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(self.places_column(cx))
-                    .child(
+            .child(div().flex_1().min_h_0().flex().map(|body| {
+                if self.wide.on() {
+                    // The list is not there to ask for the selected row's size.
+                    self.tabs.want(0..0);
+                    body.child(
                         div()
-                            .w(px(COLUMN))
-                            .h_full()
-                            .flex_shrink_0()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
-                            .map(|d| {
-                                if let Some(duel) = self.duel_column(cx) {
-                                    d.child(div().flex_1().min_h_0().child(duel))
-                                } else if let Some(trash) = self.trash_column(cx) {
-                                    d.child(div().flex_1().min_h_0().child(trash))
-                                } else {
-                                    d.child(
-                                        div()
-                                            .pt(px(20.))
-                                            .pl(px(ROW_LEFT))
-                                            .pr(px(ROW_RIGHT))
-                                            .child(crumbs)
-                                            .child(title),
-                                    )
-                                    .child(columns)
-                                    .child(column)
-                                }
-                            })
-                            .children(self.reports_view(cx))
-                            .children(self.shelf_view(cx).filter(|_| !self.choosing()))
-                            .children(self.message.clone().map(|message| {
+                            // Typing starts a search here too.
+                            .child(self.input_area(cx))
+                            .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .px(px(ROW_LEFT))
-                                    .py(px(10.))
-                                    .bg(rgb(TEXT))
-                                    .text_color(rgb(BACKGROUND))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(message)
-                            })),
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .child(self.stage_area(window, cx)),
+                            )
+                            .children(notes),
                     )
-                    .map(|d| {
-                        if let Some(duel) = self.duel_stage(window, cx) {
-                            d.child(duel)
-                        } else if let Some(trash) = self.trash_stage() {
-                            d.child(trash)
-                        } else {
-                            d.child(self.stage_area(window, cx))
-                        }
-                    }),
-            )
+                } else {
+                    body.child(self.places_column(cx))
+                        .child(
+                            div()
+                                .w(px(COLUMN))
+                                .h_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .map(|d| {
+                                    if let Some(duel) = self.duel_column(cx) {
+                                        d.child(div().flex_1().min_h_0().child(duel))
+                                    } else if let Some(trash) = self.trash_column(cx) {
+                                        d.child(div().flex_1().min_h_0().child(trash))
+                                    } else {
+                                        d.child(
+                                            div()
+                                                .pt(px(20.))
+                                                .pl(px(ROW_LEFT))
+                                                .pr(px(ROW_RIGHT))
+                                                .child(crumbs)
+                                                .child(title),
+                                        )
+                                        .child(columns)
+                                        .child(column)
+                                    }
+                                })
+                                .children(notes),
+                        )
+                        .map(|d| {
+                            if let Some(duel) = self.duel_stage(window, cx) {
+                                d.child(duel)
+                            } else if let Some(trash) = self.trash_stage() {
+                                d.child(trash)
+                            } else {
+                                d.child(self.stage_area(window, cx))
+                            }
+                        })
+                }
+            }))
             .children(self.strip_view(cx))
             .children(self.drag_line(window))
             .children(self.close_question(cx))
@@ -3383,6 +3487,32 @@ mod tests {
         for key in ["t", "w", "tab", "left"] {
             assert_eq!(plain(key), None, "{key}");
         }
+    }
+
+    #[test]
+    fn wide_space_switches_from_the_list() {
+        assert_eq!(space(false, false, false, false), Space::Switch);
+    }
+
+    #[test]
+    fn wide_space_is_a_letter_in_the_search_and_the_rename_field() {
+        // Held too: a letter repeats as letters do.
+        for held in [false, true] {
+            assert_eq!(space(true, false, false, held), Space::Type);
+            assert_eq!(space(false, true, false, held), Space::Type);
+        }
+    }
+
+    #[test]
+    fn wide_space_does_nothing_over_a_clash_or_the_trash() {
+        assert_eq!(space(false, false, true, false), Space::Nothing);
+        // A search open when the question came does not make it a letter.
+        assert_eq!(space(true, false, true, false), Space::Nothing);
+    }
+
+    #[test]
+    fn wide_a_held_space_counts_once() {
+        assert_eq!(space(false, false, false, true), Space::Nothing);
     }
 
     #[test]

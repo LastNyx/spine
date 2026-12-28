@@ -69,6 +69,7 @@ impl Shell {
             self.search.line.select_all();
         }
         self.searching = true;
+        self.leave_wide(cx);
         cx.notify();
     }
 
@@ -127,7 +128,7 @@ impl Shell {
     ) {
         let before = self.search.line.text().to_string();
         change(&mut self.search.line);
-        let text = self.search.line.text();
+        let text = self.search.line.text().to_string();
         if !self.searching {
             // A space alone starts nothing.
             if text.trim().is_empty() && self.search.line.marked().is_none() {
@@ -135,6 +136,8 @@ impl Shell {
                 return;
             }
             self.searching = true;
+            // The results need the list.
+            self.leave_wide(cx);
         }
         if text != before {
             if text.is_empty() {
