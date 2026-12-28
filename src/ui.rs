@@ -36,34 +36,20 @@ use crate::places::{self, Asking, Place};
 use crate::preview_cache::{self, Store, Warm};
 use crate::reader::{Reader, Ticket, Update};
 use crate::search::{self, Engine, Queries, Search};
-use crate::stage::{Found, Job, Quality, Song, Stage, Steps, Target, Text, Travel, View, Wheel};
+use crate::stage::{
+    Found, Job, Quality, Song, Stage, Steps, Target, Text, Travel, View, Wheel, Wide,
+};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
-use crate::{Args, archive, dnd, frame, listing, open, preview, stage, title, video, watch};
+use crate::{Args, archive, dnd, frame, listing, open, preview, stage, theme, title, video, watch};
 use files::{Files, RowDrag};
 use panels::Panels;
 use search_view::How;
 
-const BACKGROUND: u32 = 0x0a0a0b;
-const RAISED: u32 = 0x161618;
-const TEXT: u32 = 0xf3f2ef;
-const DIM: u32 = 0xadacb1;
-const ACCENT: u32 = 0xff5a36;
-const ON_ACCENT: u32 = 0x160400;
-/// A selected row that is not the one the keyboard is on.
-const SELECTED: u32 = 0x3a1810;
-/// The miniature of a document, and the lines on it.
-const PAPER: u32 = 0xedebe4;
-const PAPER_LINES: u32 = 0x5b5a56;
-/// The shape of a folder without pictures to show.
-const FOLDER: u32 = 0x6b6a70;
 /// The size of a row's miniature.
 const MINI: (f32, f32) = (28.0, 20.0);
 /// How long the line at the bottom stays.
 const MESSAGE_FOR: Duration = Duration::from_secs(5);
-/// A mosaic's tile, and a folder's frame.
-const TILE: u32 = 0x1d1d20;
-const FRAME: u32 = 0x2b2b2f;
 /// Height of a line of text in a tile, and the space above the first.
 const TILE_LINE: f32 = 19.0;
 const TILE_TOP: f32 = 44.0;
@@ -105,7 +91,7 @@ fn picture_view((image, as_is): &Shown, scale: f32) -> gpui::Div {
         .items_center()
         .justify_center()
         .overflow_hidden()
-        .bg(rgb(RAISED))
+        .bg(rgb(theme::now().raised))
         .child(
             picture
                 .w(px(size.width.0 as f32 / scale))
@@ -161,19 +147,10 @@ fn corner(text: String) -> gpui::Div {
         .right(px(10.))
         .bottom(px(8.))
         .px(px(6.))
-        .bg(rgb(BACKGROUND))
+        .bg(rgb(theme::now().background))
         .text_size(px(13.))
-        .text_color(rgb(DIM))
+        .text_color(rgb(theme::now().dim))
         .child(text)
-}
-
-/// The stage's width and height.
-fn stage_size(window: &Window) -> (f32, f32) {
-    let viewport = window.viewport_size();
-    (
-        f32::from(viewport.width) - PLACES - COLUMN,
-        f32::from(viewport.height) - frame::HEIGHT,
-    )
 }
 
 /// A right-aligned size or date of a row.
@@ -186,7 +163,7 @@ fn cell(width: f32, selected: bool) -> gpui::Div {
         .whitespace_nowrap()
         .overflow_hidden()
         .text_size(px(13.))
-        .when(!selected, |d| d.text_color(rgb(DIM)))
+        .when(!selected, |d| d.text_color(rgb(theme::now().dim)))
 }
 
 /// How many entries the list holds, as far as it is read.
@@ -263,7 +240,12 @@ impl Mini {
         match (self, picture) {
             // A block with a tab: not to be taken for a picture still to come.
             (Mini::Folder, None) => {
-                let colour = rgb(if on_accent { ON_ACCENT } else { FOLDER });
+                let theme = theme::now();
+                let colour = rgb(if on_accent {
+                    theme.on_accent
+                } else {
+                    theme.folder
+                });
                 frame
                     .flex_col()
                     .py(px(1.))
@@ -276,7 +258,7 @@ impl Mini {
                     .object_fit(ObjectFit::Cover),
             ),
             // Not loaded yet.
-            (Mini::Picture, None) => frame.bg(rgb(RAISED)),
+            (Mini::Picture, None) => frame.bg(rgb(theme::now().raised)),
             (Mini::Paper, _) => frame.child(
                 div()
                     .w(px(16.))
@@ -286,15 +268,16 @@ impl Mini {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .bg(rgb(PAPER))
-                    .children((0..3).map(|_| div().h(px(1.)).bg(rgb(PAPER_LINES)))),
+                    .bg(rgb(theme::now().paper))
+                    .children((0..3).map(|_| div().h(px(1.)).bg(rgb(theme::now().paper_lines)))),
             ),
             // A box with a band around it.
             (Mini::Archive, _) => {
+                let theme = theme::now();
                 let (colour, band) = if on_accent {
-                    (ON_ACCENT, ACCENT)
+                    (theme.on_accent, theme.accent)
                 } else {
-                    (DIM, BACKGROUND)
+                    (theme.dim, theme.background)
                 };
                 frame.items_center().child(
                     div()
@@ -309,7 +292,12 @@ impl Mini {
             }
             // A note: its head, stem and flag.
             (Mini::Sound, _) => {
-                let colour = rgb(if on_accent { ON_ACCENT } else { DIM });
+                let theme = theme::now();
+                let colour = rgb(if on_accent {
+                    theme.on_accent
+                } else {
+                    theme.dim
+                });
                 let part = |left, top, width, height| {
                     div()
                         .absolute()
@@ -329,11 +317,11 @@ impl Mini {
                         .child(part(9., 2., 4., 4.)),
                 )
             }
-            (Mini::Other, _) => {
-                frame
-                    .border_2()
-                    .border_color(rgb(if on_accent { ON_ACCENT } else { DIM }))
-            }
+            (Mini::Other, _) => frame.border_2().border_color(rgb(if on_accent {
+                theme::now().on_accent
+            } else {
+                theme::now().dim
+            })),
         }
     }
 }
@@ -346,8 +334,8 @@ impl Render for DragName {
         div()
             .px(px(10.))
             .py(px(4.))
-            .bg(rgb(RAISED))
-            .text_color(rgb(TEXT))
+            .bg(rgb(theme::now().raised))
+            .text_color(rgb(theme::now().text))
             .font_family("Spine Text")
             .text_size(px(14.))
             .child(self.0.clone())
@@ -440,6 +428,30 @@ impl Command {
     }
 }
 
+/// What Space does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Space {
+    /// The field that has the keyboard takes it.
+    Type,
+    Nothing,
+    /// The stage goes wide, or back.
+    Switch,
+}
+
+/// What Space does while the title is searched in, a name is changed or a
+/// clash or the Trash is on show; `repeated` for one that is held down.
+fn space(searching: bool, renaming: bool, column_taken: bool, repeated: bool) -> Space {
+    if column_taken {
+        Space::Nothing
+    } else if searching || renaming {
+        Space::Type
+    } else if repeated {
+        Space::Nothing
+    } else {
+        Space::Switch
+    }
+}
+
 /// What a key press asks for.
 fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> {
     Some(match (control, alt, key) {
@@ -497,6 +509,9 @@ pub struct Shell {
     /// The strip, the reports, the clash choosing and the Trash view.
     panels: Panels,
     pub(crate) stage: Stage<Shown>,
+    /// The stage over the places column and the list. The window's, not a
+    /// tab's, and not remembered.
+    wide: Wide,
     travel: Travel,
     /// The wheel over a PDF on the stage.
     wheel: Wheel,
@@ -612,6 +627,7 @@ impl Shell {
             files: Files::default(),
             panels: Panels::default(),
             stage: Stage::default(),
+            wide: Wide::default(),
             travel: Travel::default(),
             wheel: Wheel::default(),
             steps: 0,
@@ -691,6 +707,7 @@ impl Shell {
                 .unwrap_or(true)
         });
         shell.read_mounts(cx);
+        shell.read_cut_off(cx);
         shell.start_reads(window, cx);
         shell.follow_places(cx);
         shell.find_monospace(cx);
@@ -709,7 +726,7 @@ impl Shell {
         });
         match started {
             Ok(index) => self.index = Some(index),
-            Err(error) => eprintln!("index: {error}"),
+            Err(error) => log::error!("index: {error}"),
         }
     }
 
@@ -870,8 +887,12 @@ impl Shell {
                 .flex_col()
                 .justify_center()
                 .when(first_drive == Some(ix), |d| d.mt(px(16.)))
-                .text_color(rgb(if bold { TEXT } else { DIM }))
-                .hover(|d| d.text_color(rgb(TEXT)))
+                .text_color(rgb(if bold {
+                    theme::now().text
+                } else {
+                    theme::now().dim
+                }))
+                .hover(|d| d.text_color(rgb(theme::now().text)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
@@ -903,13 +924,30 @@ impl Shell {
                         .w_full()
                         .truncate()
                         .text_size(px(12.))
-                        .text_color(rgb(DIM))
+                        .text_color(rgb(theme::now().dim))
                         .child(format!("{} free", listing::format_size(free)))
                 }));
             column = column.child(self.drop_target(row, target, false, cx));
         }
         let in_trash = self.in_trash();
-        column.child(
+        let go = if theme::is_light() {
+            "Go dark"
+        } else {
+            "Go light"
+        };
+        let switch = div()
+            .id("theme")
+            .min_h(px(28.))
+            .flex()
+            .items_center()
+            .text_color(rgb(theme::now().dim))
+            .hover(|d| d.text_color(rgb(theme::now().text)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.switch_theme(cx)),
+            )
+            .child(go);
+        let column = column.child(
             div()
                 .id("trash-place")
                 .min_h(px(28.))
@@ -917,15 +955,28 @@ impl Shell {
                 .flex()
                 .items_center()
                 .mt(px(16.))
-                .text_color(rgb(if in_trash { TEXT } else { DIM }))
+                .text_color(rgb(if in_trash {
+                    theme::now().text
+                } else {
+                    theme::now().dim
+                }))
                 .when(in_trash, |d| d.font_weight(FontWeight::BOLD))
-                .hover(|d| d.text_color(rgb(TEXT)))
+                .hover(|d| d.text_color(rgb(theme::now().text)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| this.open_trash(window, cx)),
                 )
                 .child("Trash"),
-        )
+        );
+        // At the bottom, or below the places where they fill the column.
+        column.child(div().mt_auto().pt(px(16.)).flex_shrink_0().child(switch))
+    }
+
+    /// Draws everything in the other theme and keeps that choice.
+    fn switch_theme(&mut self, cx: &mut Context<Self>) {
+        theme::set_light(!theme::is_light());
+        cx.background_spawn(async { theme::keep() }).detach();
+        cx.notify();
     }
 
     /// Reads, off the UI thread, every folder the tabs have asked for, and then
@@ -1069,6 +1120,42 @@ impl Shell {
             .map(String::as_str)
     }
 
+    /// The stage's width and height.
+    fn stage_size(&self, window: &Window) -> (f32, f32) {
+        let viewport = window.viewport_size();
+        (
+            self.wide.width(f32::from(viewport.width), PLACES + COLUMN),
+            f32::from(viewport.height) - frame::HEIGHT,
+        )
+    }
+
+    /// Space: the stage takes the whole window below the tab row, or gives it
+    /// back.
+    fn switch_wide(&mut self, cx: &mut Context<Self>) {
+        if !self.leave_wide(cx) {
+            let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+            self.wide.switch(f32::from(height));
+            cx.notify();
+        }
+    }
+
+    /// Brings the list back, the cursor's row in view. False if the stage was
+    /// not wide.
+    pub(super) fn leave_wide(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.wide.leave() {
+            return false;
+        }
+        let tab = self.tabs.active();
+        // A list still waiting for its position gets it as it would have.
+        if self.shown == self.handle_of
+            && let Some(ix) = tab.cursor().or(tab.selected())
+        {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+        true
+    }
+
     /// Points the stage at the selection, at the size it has now.
     fn sync_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (image, _) in self.stage.spent() {
@@ -1103,7 +1190,7 @@ impl Shell {
         }
         let scale = window.scale_factor();
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
-        let (width, height) = stage_size(window);
+        let (width, height) = self.stage_size(window);
         let size = (device(width), device(height));
         let margin = device(SHEET_MARGIN);
         let target = stage::inset(Target::of(tab.path(), row, size), margin);
@@ -1150,7 +1237,7 @@ impl Shell {
         }
         let scale = window.scale_factor();
         let device = |length: f32| (length * scale).round().max(1.0) as u32;
-        let (width, height) = stage_size(window);
+        let (width, height) = self.stage_size(window);
         // A typed path leads to folders alone: the mosaic shows them.
         let hit = self.search.selected().filter(|_| !path);
         // Nor while its size is still to come.
@@ -1173,7 +1260,7 @@ impl Shell {
 
     /// Lays out the mosaic of the archive on the stage, if it is one.
     fn sync_archive(&mut self, window: &Window) {
-        let (width, height) = stage_size(window);
+        let (width, height) = self.stage_size(window);
         self.archive_tiles = match self.stage.view() {
             View::Found(Found::Archive(folder)) => mosaic::tiles(folder, width, height),
             _ => Vec::new(),
@@ -1342,7 +1429,7 @@ impl Shell {
             self.look(window, cx);
         }
 
-        let (width, height) = stage_size(window);
+        let (width, height) = self.stage_size(window);
         match &self.mosaic {
             // Laid out by `choose`, off this thread.
             Some((_, Some(folder))) if folder.picked => {}
@@ -1468,7 +1555,7 @@ impl Shell {
             visit: tab.visit(),
             revision: tab.revision(),
             fills: self.fills,
-            size: stage_size(window),
+            size: self.stage_size(window),
         };
         let Some(stop) = self.choosing.want(made, &picked) else {
             return;
@@ -1647,7 +1734,7 @@ impl Shell {
                         Content::Picture((Arc::new(image), false))
                     }
                     Err(error) => {
-                        eprintln!("{}: {error}", job.path.display());
+                        log::warn!("{}: {error}", job.path.display());
                         Content::Number
                     }
                 }
@@ -1667,7 +1754,7 @@ impl Shell {
                         Content::Picture((Arc::new(image), as_is))
                     }
                     Err(error) => {
-                        eprintln!("{error}");
+                        log::warn!("{error}");
                         Content::Number
                     }
                 }
@@ -1721,7 +1808,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(DIM))
+                .text_color(rgb(theme::now().dim))
                 .child(text)
         };
         match folder {
@@ -1744,7 +1831,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(DIM))
+                .text_color(rgb(theme::now().dim))
                 .child("Empty");
         }
         area.children(
@@ -1769,7 +1856,11 @@ impl Shell {
                     .object_fit(ObjectFit::Contain),
             );
         }
-        let title = title::title(song.title.clone().into(), self.song_cache.clone(), TEXT);
+        let title = title::title(
+            song.title.clone().into(),
+            self.song_cache.clone(),
+            theme::now().text,
+        );
         let below = |line: &String| {
             div()
                 .w_full()
@@ -1786,7 +1877,7 @@ impl Shell {
             .children(
                 song.length
                     .as_ref()
-                    .map(|line| below(line).text_color(rgb(DIM))),
+                    .map(|line| below(line).text_color(rgb(theme::now().dim))),
             )
     }
 
@@ -1799,8 +1890,10 @@ impl Shell {
             .frame()
             .map(|frame| picture_view(frame, scale).absolute().inset_0());
         let pointer = cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-            let left = PLACES + COLUMN;
-            let across = (f32::from(event.position.x) - left) / stage_size(window).0;
+            let width = this.stage_size(window).0;
+            // The stage ends at the window's right edge.
+            let left = f32::from(window.viewport_size().width) - width;
+            let across = (f32::from(event.position.x) - left) / width;
             if this.stage.point(Some(across)) {
                 cx.notify();
             }
@@ -1818,8 +1911,13 @@ impl Shell {
                 .right_0()
                 .bottom_0()
                 .h(px(SCRUB_LINE))
-                .bg(rgb(BACKGROUND))
-                .child(div().h_full().w(relative(across)).bg(rgb(ACCENT)))
+                .bg(rgb(theme::now().background))
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(across))
+                        .bg(rgb(theme::now().accent)),
+                )
         });
         let time = self.stage.length().map(|length| time_at(across, length));
         area.children(frame)
@@ -1919,7 +2017,11 @@ impl Shell {
                 .bottom(px(10.))
                 .left(px(10.))
                 .right(px(10.))
-                .child(title::number(text.into(), numbers.clone(), TEXT))
+                .child(title::number(
+                    text.into(),
+                    numbers.clone(),
+                    theme::now().text,
+                ))
         };
         let big = rect.w >= 64.0 && rect.h >= 70.0;
         let content = name
@@ -1935,12 +2037,16 @@ impl Shell {
             .h(px(rect.h))
             .overflow_hidden()
             .bg(rgb(if frame || tile.face == Face::Folder {
-                FRAME
+                theme::now().frame
             } else {
-                TILE
+                theme::now().tile
             }))
             .border_2()
-            .border_color(rgb(if tile.inner { FRAME } else { BACKGROUND }));
+            .border_color(rgb(if tile.inner {
+                theme::now().frame
+            } else {
+                theme::now().background
+            }));
         let chip = mosaic::chip(rect);
         let narrow = rect.w < 110.0;
         body = match (tile.face, content) {
@@ -1961,7 +2067,7 @@ impl Shell {
                         .overflow_hidden()
                         .font_family(self.mono.clone())
                         .text_size(px(12.))
-                        .text_color(rgb(DIM))
+                        .text_color(rgb(theme::now().dim))
                         .children(lines.iter().take(room).map(|line| {
                             div()
                                 .h(px(TILE_LINE))
@@ -1988,7 +2094,7 @@ impl Shell {
         };
         if !frame {
             if real {
-                body = body.hover(|d| d.border_color(rgb(ACCENT)));
+                body = body.hover(|d| d.border_color(rgb(theme::now().accent)));
             }
             let face = font("Spine Text");
             let width = |text: &str| line_width(window, &face, TAB_TEXT, text);
@@ -2001,7 +2107,7 @@ impl Shell {
                         .top_0()
                         .px(px(padding))
                         .py(px(5.))
-                        .bg(rgb(BACKGROUND))
+                        .bg(rgb(theme::now().background))
                         .text_size(px(TAB_TEXT))
                         .whitespace_nowrap()
                         .child(mosaic::label(&shown, rect.w - 4.0 - 2.0 * padding, width)),
@@ -2036,7 +2142,10 @@ impl Shell {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .when(real, |d| {
-                    d.hover(|d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
+                    d.hover(|d| {
+                        d.bg(rgb(theme::now().accent))
+                            .text_color(rgb(theme::now().on_accent))
+                    })
                 })
                 .on_mouse_down(MouseButton::Left, click)
                 .child(
@@ -2111,7 +2220,7 @@ impl Shell {
                                 (Vec::new(), this.stage.cancelled(&picture, quality))
                             }
                             Err(error) => {
-                                eprintln!("{}: {error}", picture.path.display());
+                                log::warn!("{}: {error}", picture.path.display());
                                 // What a program could not draw says why.
                                 let next = if !stage::is_picture(&picture.path) {
                                     this.stage.refuse(&picture, quality, error)
@@ -2138,7 +2247,7 @@ impl Shell {
                 let stop = cancel.clone();
                 let scale = window.scale_factor();
                 let device = |length: f32| (length * scale).round().max(1.0) as u32;
-                let (width, height) = stage_size(window);
+                let (width, height) = self.stage_size(window);
                 let size = (device(width), device(height));
                 let look = cx.background_spawn(async move {
                     if stage::is_sound(&path) {
@@ -2163,7 +2272,7 @@ impl Shell {
                         if let Err(error) = &found
                             && !cancel.is_cancelled()
                         {
-                            eprintln!("{}: {error}", file.path.display());
+                            log::warn!("{}: {error}", file.path.display());
                         }
                         let found = (!cancel.is_cancelled()).then_some(found);
                         for job in this.stage.finish_look(&file, found) {
@@ -2203,7 +2312,7 @@ impl Shell {
                                     if let Err(error) = drawn
                                         && !cancel.is_cancelled()
                                     {
-                                        eprintln!("{}: {error}", picture.path.display());
+                                        log::warn!("{}: {error}", picture.path.display());
                                     }
                                     let stopped = cancel.is_cancelled();
                                     for job in this.stage.finish_frames(&picture, stopped) {
@@ -2285,7 +2394,7 @@ impl Shell {
             .child(div().w_full().child(title::title(
                 listing::format_size(bytes).into(),
                 self.number_cache.clone(),
-                TEXT,
+                theme::now().text,
             )))
     }
 
@@ -2298,7 +2407,7 @@ impl Shell {
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .bg(rgb(RAISED));
+            .bg(rgb(theme::now().raised));
         area = match self.stage.view() {
             View::Nothing if self.mosaic_on => area.child(self.mosaic_view(window, cx)),
             View::Nothing => area,
@@ -2346,7 +2455,7 @@ impl Shell {
                     .bottom(px(24.))
                     .flex()
                     .justify_center()
-                    .text_color(rgb(DIM))
+                    .text_color(rgb(theme::now().dim))
                     .child(why.clone()),
             ),
         };
@@ -2377,7 +2486,7 @@ impl Shell {
                     .flex_col()
                     .gap(px(6.))
                     .overflow_hidden()
-                    .bg(rgb(BACKGROUND))
+                    .bg(rgb(theme::now().background))
                     .child(div().font_weight(FontWeight::BOLD).child("Dropped here"))
                     .children(paths.iter().take(DROPPED_SHOWN).map(|path| {
                         let shown = path.to_string_lossy().replace(char::is_control, " ");
@@ -2397,7 +2506,7 @@ impl Shell {
                 .border_2()
                 .border_color(gpui::transparent_black())
                 .group_drag_over::<ExternalPaths>("window", |style| {
-                    style.border_color(rgb(ACCENT))
+                    style.border_color(rgb(theme::now().accent))
                 }),
         )
     }
@@ -2490,8 +2599,9 @@ impl Shell {
     /// Moves the cursor with the keyboard and brings it into view.
     fn travel_to(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
         let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+        let height = self.wide.list_height(f32::from(height));
         // One row stays in sight from page to page.
-        let page = ((f32::from(height) / ROW_HEIGHT) as isize - 1).max(1);
+        let page = ((height / ROW_HEIGHT) as isize - 1).max(1);
         let delta = match motion {
             Motion::Up => -1,
             Motion::Down => 1,
@@ -2560,8 +2670,11 @@ impl Shell {
                 cx.notify();
             }
             Command::SelectNone => {
-                self.tabs.select_none();
-                cx.notify();
+                // The first Escape only leaves the wide stage.
+                if !self.leave_wide(cx) {
+                    self.tabs.select_none();
+                    cx.notify();
+                }
             }
             Command::Open => self.open_selected(window, cx),
             Command::Parent => self.change(window, cx, Tabs::up),
@@ -2602,6 +2715,18 @@ impl Shell {
         if self.asking_to_close() {
             if key == "escape" {
                 self.stay_open(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key == "space" && !(held.control || held.alt || held.platform || held.shift) {
+            let taken = self.choosing() || self.in_trash();
+            let renaming = self.files.rename.is_some();
+            match space(self.searching, renaming, taken, event.is_held) {
+                // Left to reach the input handler.
+                Space::Type => return,
+                Space::Nothing => {}
+                Space::Switch => self.switch_wide(cx),
             }
             cx.stop_propagation();
             return;
@@ -2746,9 +2871,12 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(ROW_GAP))
-            .when(selected, |d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
-            .when(picked && !selected, |d| d.bg(rgb(SELECTED)))
-            .when(!picked, |d| d.hover(|d| d.bg(rgb(RAISED))))
+            .when(selected, |d| {
+                d.bg(rgb(theme::now().accent))
+                    .text_color(rgb(theme::now().on_accent))
+            })
+            .when(picked && !selected, |d| d.bg(rgb(theme::now().selected)))
+            .when(!picked, |d| d.hover(|d| d.bg(rgb(theme::now().raised))))
             .opacity(row_fade)
             // One of several is picked alone only if it was not dragged.
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -2838,8 +2966,8 @@ impl Shell {
             };
             div()
                 .id(name)
-                .when(sorted, |d| d.text_color(rgb(TEXT)))
-                .hover(|d| d.text_color(rgb(TEXT)))
+                .when(sorted, |d| d.text_color(rgb(theme::now().text)))
+                .hover(|d| d.text_color(rgb(theme::now().text)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
@@ -2857,7 +2985,7 @@ impl Shell {
             .items_center()
             .gap(px(ROW_GAP))
             .text_size(px(13.))
-            .text_color(rgb(DIM))
+            .text_color(rgb(theme::now().dim))
             .child(div().flex_1().flex().child(column(Key::Name, "Name")))
             .child(
                 div()
@@ -2879,7 +3007,7 @@ impl Shell {
         let note = |text: SharedString| {
             div()
                 .px(px(14.))
-                .text_color(rgb(DIM))
+                .text_color(rgb(theme::now().dim))
                 .child(text)
                 .into_any_element()
         };
@@ -2969,9 +3097,12 @@ impl Shell {
                 .when(count > 1, |d| d.justify_center())
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .when(marked, |d| d.bg(rgb(RAISED)).font_weight(FontWeight::BOLD))
+                .when(marked, |d| {
+                    d.bg(rgb(theme::now().raised)).font_weight(FontWeight::BOLD)
+                })
                 .when(!active, |d| {
-                    d.text_color(rgb(DIM)).hover(|d| d.text_color(rgb(TEXT)))
+                    d.text_color(rgb(theme::now().dim))
+                        .hover(|d| d.text_color(rgb(theme::now().text)))
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2993,7 +3124,7 @@ impl Shell {
                             .top(px(10.))
                             .bottom(px(10.))
                             .w(px(1.))
-                            .bg(rgb(FRAME)),
+                            .bg(rgb(theme::now().line)),
                     )
                 });
             strip = strip.child(self.drop_target(element, target, false, cx));
@@ -3065,7 +3196,7 @@ impl Shell {
             .flex_wrap()
             .gap_x(px(4.))
             .text_size(px(13.))
-            .text_color(rgb(DIM));
+            .text_color(rgb(theme::now().dim));
         for (ix, (path, name)) in crumbs(self.tabs.active().path()).into_iter().enumerate() {
             // The root is a slash itself.
             if ix > 1 {
@@ -3076,7 +3207,7 @@ impl Shell {
                 .id(("crumb", ix))
                 .max_w_full()
                 .truncate()
-                .hover(|d| d.text_color(rgb(TEXT)).underline())
+                .hover(|d| d.text_color(rgb(theme::now().text)).underline())
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
@@ -3106,7 +3237,7 @@ impl Shell {
             .items_start()
             .gap(px(ROW_GAP))
             .text_size(px(13.))
-            .text_color(rgb(DIM))
+            .text_color(rgb(theme::now().dim))
             .child(line)
             .children(count.map(|count| div().flex_shrink_0().child(count)))
     }
@@ -3177,13 +3308,34 @@ impl Render for Shell {
             let folder = self.tabs.active().path().to_path_buf();
             self.drop_target(column, folder, true, cx)
         };
+        // What lies below the list, or below the wide stage.
+        let notes: Vec<gpui::AnyElement> = [
+            self.reports_view(cx).map(IntoElement::into_any_element),
+            self.shelf_view(cx)
+                .filter(|_| !self.choosing())
+                .map(IntoElement::into_any_element),
+            self.message.clone().map(|message| {
+                div()
+                    .flex_shrink_0()
+                    .px(px(ROW_LEFT))
+                    .py(px(10.))
+                    .bg(rgb(theme::now().text))
+                    .text_color(rgb(theme::now().background))
+                    .font_weight(FontWeight::BOLD)
+                    .child(message)
+                    .into_any_element()
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         div()
             .size_full()
             .relative()
             .flex()
             .flex_col()
-            .bg(rgb(BACKGROUND))
-            .text_color(rgb(TEXT))
+            .bg(rgb(theme::now().background))
+            .text_color(rgb(theme::now().text))
             .font_family("Spine Text")
             .text_size(px(14.))
             .track_focus(&self.focus)
@@ -3199,60 +3351,68 @@ impl Render for Shell {
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), back)
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), forward)
             .child(top_row)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(self.places_column(cx))
-                    .child(
+            .child(div().flex_1().min_h_0().flex().map(|body| {
+                if self.wide.on() {
+                    // The list is not there to ask for the selected row's size.
+                    self.tabs.want(0..0);
+                    body.child(
                         div()
-                            .w(px(COLUMN))
-                            .h_full()
-                            .flex_shrink_0()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
-                            .map(|d| {
-                                if let Some(duel) = self.duel_column(cx) {
-                                    d.child(div().flex_1().min_h_0().child(duel))
-                                } else if let Some(trash) = self.trash_column(cx) {
-                                    d.child(div().flex_1().min_h_0().child(trash))
-                                } else {
-                                    d.child(
-                                        div()
-                                            .pt(px(20.))
-                                            .pl(px(ROW_LEFT))
-                                            .pr(px(ROW_RIGHT))
-                                            .child(crumbs)
-                                            .child(title),
-                                    )
-                                    .child(columns)
-                                    .child(column)
-                                }
-                            })
-                            .children(self.reports_view(cx))
-                            .children(self.shelf_view(cx).filter(|_| !self.choosing()))
-                            .children(self.message.clone().map(|message| {
+                            // Typing starts a search here too.
+                            .child(self.input_area(cx))
+                            .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .px(px(ROW_LEFT))
-                                    .py(px(10.))
-                                    .bg(rgb(TEXT))
-                                    .text_color(rgb(BACKGROUND))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(message)
-                            })),
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .child(self.stage_area(window, cx)),
+                            )
+                            .children(notes),
                     )
-                    .map(|d| {
-                        if let Some(duel) = self.duel_stage(window, cx) {
-                            d.child(duel)
-                        } else if let Some(trash) = self.trash_stage() {
-                            d.child(trash)
-                        } else {
-                            d.child(self.stage_area(window, cx))
-                        }
-                    }),
-            )
+                } else {
+                    body.child(self.places_column(cx))
+                        .child(
+                            div()
+                                .w(px(COLUMN))
+                                .h_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .map(|d| {
+                                    if let Some(duel) = self.duel_column(cx) {
+                                        d.child(div().flex_1().min_h_0().child(duel))
+                                    } else if let Some(trash) = self.trash_column(cx) {
+                                        d.child(div().flex_1().min_h_0().child(trash))
+                                    } else {
+                                        d.child(
+                                            div()
+                                                .pt(px(20.))
+                                                .pl(px(ROW_LEFT))
+                                                .pr(px(ROW_RIGHT))
+                                                .child(crumbs)
+                                                .child(title),
+                                        )
+                                        .child(columns)
+                                        .child(column)
+                                    }
+                                })
+                                .children(notes),
+                        )
+                        .map(|d| {
+                            if let Some(duel) = self.duel_stage(window, cx) {
+                                d.child(duel)
+                            } else if let Some(trash) = self.trash_stage() {
+                                d.child(trash)
+                            } else {
+                                d.child(self.stage_area(window, cx))
+                            }
+                        })
+                }
+            }))
             .children(self.strip_view(cx))
             .children(self.drag_line(window))
             .children(self.close_question(cx))
@@ -3385,6 +3545,32 @@ mod tests {
     }
 
     #[test]
+    fn wide_space_switches_from_the_list() {
+        assert_eq!(space(false, false, false, false), Space::Switch);
+    }
+
+    #[test]
+    fn wide_space_is_a_letter_in_the_search_and_the_rename_field() {
+        // Held too: a letter repeats as letters do.
+        for held in [false, true] {
+            assert_eq!(space(true, false, false, held), Space::Type);
+            assert_eq!(space(false, true, false, held), Space::Type);
+        }
+    }
+
+    #[test]
+    fn wide_space_does_nothing_over_a_clash_or_the_trash() {
+        assert_eq!(space(false, false, true, false), Space::Nothing);
+        // A search open when the question came does not make it a letter.
+        assert_eq!(space(true, false, true, false), Space::Nothing);
+    }
+
+    #[test]
+    fn wide_a_held_space_counts_once() {
+        assert_eq!(space(false, false, false, true), Space::Nothing);
+    }
+
+    #[test]
     fn breadcrumbs_list_every_parent_from_the_root() {
         let crumbs = crumbs(Path::new("/a/b/c"));
         let shown: Vec<_> = crumbs
@@ -3414,8 +3600,10 @@ mod tests {
         };
         // The row keeps its colours, the cursor's and a selected one's.
         assert_eq!(cut_fade(true, true).0, 1.0);
-        assert!(contrast(ON_ACCENT, ACCENT) >= 4.5);
-        assert!(contrast(TEXT, SELECTED) >= 4.5);
+        for theme in [theme::DARK, theme::LIGHT] {
+            assert!(contrast(theme.on_accent, theme.accent) >= 4.5);
+            assert!(contrast(theme.text, theme.selected) >= 4.5);
+        }
         // And still tells that it is cut.
         assert!(cut_fade(true, true).1 < 1.0 && cut_fade(true, false).0 < 1.0);
     }

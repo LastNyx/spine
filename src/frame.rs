@@ -7,6 +7,8 @@ use gpui::{
     WindowBounds, WindowDecorations, WindowOptions, canvas, div, point, prelude::*, px, rgb,
 };
 
+use crate::theme;
+
 /// Height of the top row, which holds the tabs and the window buttons.
 pub const HEIGHT: f32 = 38.0;
 /// Width of one window button.
@@ -17,8 +19,6 @@ pub const BUTTONS: f32 = 3.0 * BUTTON;
 pub const GRIP: f32 = 48.0;
 /// Width of the zone along each side that resizes the window.
 const EDGE: f32 = 6.0;
-const HOVER: u32 = 0x2b2b2f;
-const INK: u32 = 0xf3f2ef;
 
 pub fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     WindowOptions {
@@ -124,7 +124,7 @@ fn paint_sign(button: Button, bounds: Bounds<Pixels>, window: &mut Window) {
             }
         }
         if let Ok(path) = path.build() {
-            window.paint_path(path, rgb(INK));
+            window.paint_path(path, rgb(theme::now().text));
         }
     }
 }
@@ -138,7 +138,7 @@ pub fn buttons(close: impl Fn(&mut Window, &mut App) + Clone + 'static) -> impl 
                 .id(("window-button", button as usize))
                 .w(px(BUTTON))
                 .h_full()
-                .hover(|d| d.bg(rgb(HOVER)))
+                .hover(|d| d.bg(rgb(theme::now().frame)))
                 // A press on a button must not drag the window.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, window, cx| match button {

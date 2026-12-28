@@ -267,15 +267,26 @@ impl Undo<'_> {
 
     /// Only an empty folder goes.
     fn remove_folder(&mut self, path: &Path, id: Identity) {
-        match same(path, id) {
+        let mode = match same(path, id) {
             Err(why) => return self.leave(path, why),
             Ok(meta) if !meta.is_dir() => return self.leave(path, Why::Changed),
-            Ok(_) => {}
+            Ok(meta) => meta.mode() & 0o7777,
+        };
+        // Only in the journal: there is nothing to take back about it.
+        let change = Change::RemovedDir {
+            path: path.into(),
+            copy: PathBuf::new(),
+            id,
+            mode,
+        };
+        if let Err(error) = self.out.intend(&change) {
+            return self.failed(path, error);
         }
         let removed = gate(Op::Rmdir, path).and_then(|()| fs::remove_dir(path));
         match removed {
             Ok(()) => {
-                if let Err(error) = sync_dir(parent(path)) {
+                let told = self.out.write_down(true, &change);
+                if let Err(error) = told.and_then(|()| sync_dir(parent(path))) {
                     self.failed(path, error);
                 }
             }
@@ -519,6 +530,18 @@ pub enum Action {
     },
 }
 
+impl Action {
+    /// The folder the step works in, as its journal tells it.
+    fn folder(&self) -> Option<&Path> {
+        match self {
+            Action::Transfer { folder, .. } => Some(folder),
+            Action::Rename { from: path, .. } | Action::NewFolder { path } => Some(parent(path)),
+            Action::Trash { paths } => paths.first().map(|path| parent(path)),
+            Action::Restore { items } => items.first().map(|(_, original)| parent(original)),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Step {
     pub action: Action,
@@ -611,6 +634,7 @@ impl History {
     }
 
     /// Runs a copy or move as a new step.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn transfer(
         &mut self,
         plan: &Plan,
@@ -657,6 +681,16 @@ impl History {
                 out.error = Some(error);
                 return out;
             }
+        }
+        let doing = match action {
+            Action::Transfer { .. } => "copy",
+            Action::Rename { .. } => "rename",
+            Action::NewFolder { .. } => "new folder",
+            Action::Trash { .. } => "trash",
+            Action::Restore { .. } => "put back",
+        };
+        if let Some(folder) = action.folder() {
+            out.begin(doing, folder);
         }
         let done = match action {
             // Run from its plan.
@@ -717,6 +751,7 @@ impl History {
             }),
         };
         out.error = done.err();
+        out.close();
         out
     }
 
@@ -766,10 +801,16 @@ impl History {
                 return Some(undone);
             }
         };
+        if let Some(folder) = self.steps[at].action.folder() {
+            journal.begin("undo", folder);
+        }
         if matches!(self.steps[at].action, Action::Restore { .. }) {
-            return Some(self.trash_again(at, trash, journal, control));
+            let undone = self.trash_again(at, trash, journal, control);
+            undone.outcome.close();
+            return Some(undone);
         }
         let mut undone = undo(&self.steps[at].changes, trash, Some(journal), control);
+        undone.outcome.close();
         for step in &mut self.steps[..at] {
             step.changes
                 .iter_mut()
@@ -890,6 +931,7 @@ impl History {
 
     /// Undoes the steps after `position`, the newest first, and stops at the
     /// first that could not be undone completely.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn back_to(&mut self, position: usize, trash: &Trash, control: &Control) -> Vec<Undone> {
         let mut all = Vec::new();
         while self.position > position {

@@ -22,8 +22,8 @@
 </p>
 
 > [!NOTE]
-> Spine is days old. This version browses, searches and previews, and it cannot change your files.
-> Copy, move, merge, Trash and undo are built on a separate branch and are being reviewed.
+> Spine is days old, so try it on files you have a copy of. This version can copy, move, merge, rename,
+> make folders, move to the Trash and undo. It has no permanent delete.
 
 ## The stage
 
@@ -103,11 +103,16 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 |---|---|
 | Any letter, Ctrl+F | search |
 | Up, Down, Enter | move, open |
+| Space, Escape | the stage fills the window, and back |
 | Backspace, Alt+Up | parent folder |
 | Alt+Left, Alt+Right, mouse side buttons | back, forward |
 | Ctrl+T, Ctrl+W, Ctrl+Tab | new tab, close, switch |
 | Middle click on a folder | open in a new tab |
 | Ctrl+H, F5 | hidden files, read again |
+| Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste; a copy pasted in its own folder is named "name (2).ext" |
+| F2, Ctrl+Shift+N | rename, new folder |
+| Delete | move to the Trash |
+| Ctrl+Z, Ctrl+Shift+Z | undo, redo |
 
 Each tab keeps its own history, selection and scroll position.
 
@@ -116,13 +121,15 @@ Each tab keeps its own history, selection and scroll position.
 - Files are untrusted. `pdftoppm`, `ffmpeg` and `bsdtar` run in a `bubblewrap` sandbox with no network, a memory and time limit, and read access to the one file they are asked about.
 - Programs and scripts are not run when you open them.
 - Network and FUSE folders are never read for a preview you did not ask for.
-- Spine writes only to `~/.cache/spine`: small previews and the search index, readable by you alone.
+- Besides the files you tell it to change, Spine writes to `~/.cache/spine` (small previews and the search index, readable by you alone), to `~/.local/state/spine/journal` (a record of each step, removed after 30 days once there is nothing left to tell), to `~/.local/state/spine/theme` (one word, `light` or `dark`, as last chosen with the button below the places) and to `~/.local/state/spine/log` (errors, crashes and steps of the last 10 runs, never sent anywhere).
+- If Spine ends in the middle of a step (a crash, a power cut), the next start says which step was cut off, how far it came, where the item it stopped at is now, and which temporary files were left. Nothing is finished, undone or removed by itself. Network and FUSE folders are not looked at.
+- To send a log with a bug report, look through it first: it holds file and folder names.
 
-For the branch that changes files, a test kills the program at random moments during copies, moves, merges and undo, then checks that every file still exists. It has passed 1,800 rounds.
+A test kills the program at random moments during copies, moves, merges and undo, then checks that every file still exists. It has passed 1,800 rounds.
 
 ## Not there yet
 
-Copying, moving and Trash (in review), pasting files copied in another file manager, network folders, icon view, a light theme, packages.
+Pasting files copied in another file manager, network folders, icon view, packages.
 
 ## How it is made
 

@@ -130,7 +130,9 @@ pub struct Plan {
     pub items: u64,
     pub bytes: u64,
     /// Space needed if every clash writes a new file.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub needed: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub free: u64,
     pub clashes: Vec<Clash>,
     pub(super) nodes: Vec<Node>,

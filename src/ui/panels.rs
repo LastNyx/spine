@@ -1,5 +1,6 @@
 //! What the window shows about steps: the clash choosing, the history strip,
-//! the reports and the Trash. No disk is read or written on the UI thread.
+//! the reports, the notice of a cut-off step and the Trash. No disk is read or
+//! written on the UI thread.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -13,18 +14,16 @@ use gpui::{
 use image::Frame;
 
 use super::files::button;
-use super::{
-    ACCENT, BACKGROUND, DIM, FRAME, ON_ACCENT, RAISED, ROW_GAP, ROW_LEFT, ROW_RIGHT, SELECTED,
-    Shell, Shown, TEXT, folder_name, item_count, picture_view,
-};
+use super::{ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, Shown, folder_name, item_count, picture_view};
 use crate::clash::{self, Ask, Duel, From, Newer, Weight};
 use crate::history::Strip;
 use crate::jobs::{self, How, To};
 use crate::listing::{self, Date};
+use crate::ops::journal::{self, Journal, Unfinished};
 use crate::ops::plan::{Choice, Kind, Mode};
 use crate::ops::trash::{Item, Listing, Trash};
 use crate::shelf::Held;
-use crate::{preview, stage};
+use crate::{preview, stage, theme};
 
 /// The size previews of a clash are decoded to.
 const PREVIEW: (u32, u32) = (480, 320);
@@ -63,6 +62,8 @@ pub(super) struct Panels {
     /// The history moved on since `strip` was taken.
     pub(super) stale: bool,
     pub(super) reports: Vec<String>,
+    /// Steps an earlier run ended in, until dismissed.
+    cut_off: Vec<Unfinished>,
     choosing: Option<Choosing>,
     /// Clashes of other steps, to be asked after this one.
     asks: VecDeque<(Box<Ask>, Option<Held>)>,
@@ -178,6 +179,8 @@ impl Shell {
             return;
         };
         self.end_rename(window, cx);
+        // The choosing takes the list's column.
+        self.leave_wide(cx);
         self.panels.choosing = Some(Choosing {
             duel: Duel::new(*ask),
             cut,
@@ -376,13 +379,13 @@ impl Shell {
                                 .gap(px(ROW_GAP))
                                 .pl(px(ROW_LEFT))
                                 .pr(px(ROW_RIGHT))
-                                .when(ix == duel.at(), |d| d.bg(rgb(SELECTED)))
+                                .when(ix == duel.at(), |d| d.bg(rgb(theme::now().selected)))
                                 .child(div().flex_1().min_w_0().truncate().child(plain(&name)))
                                 .child(
                                     div()
                                         .flex_shrink_0()
                                         .text_size(px(13.))
-                                        .text_color(rgb(DIM))
+                                        .text_color(rgb(theme::now().dim))
                                         .child(said_of(duel.pick(ix))),
                                 )
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -437,14 +440,19 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .child(div().truncate().text_color(rgb(DIM)).child(into))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_color(rgb(theme::now().dim))
+                                .child(into),
+                        )
                         .child(
                             div()
                                 .text_size(px(28.))
                                 .font_weight(FontWeight::BOLD)
                                 .child(title),
                         )
-                        .child(div().text_color(rgb(DIM)).child(
+                        .child(div().text_color(rgb(theme::now().dim)).child(
                             "Pick which version stays. A replaced file goes to the Trash. \
                              A file you don't take stays where it was.",
                         )),
@@ -499,7 +507,7 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .text_size(px(28.))
-                    .text_color(rgb(DIM))
+                    .text_color(rgb(theme::now().dim))
                     .child(match look {
                         Look::Coming => "Reading…".to_string(),
                         _ => held_by(side.kind, weight),
@@ -509,7 +517,7 @@ impl Shell {
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .bg(rgb(RAISED))
+                .bg(rgb(theme::now().raised))
                 .child(
                     div()
                         .flex_1()
@@ -528,13 +536,17 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .bg(rgb(if chosen { ACCENT } else { FRAME }))
-                        .text_color(rgb(if chosen {
-                            ON_ACCENT
-                        } else if may {
-                            TEXT
+                        .bg(rgb(if chosen {
+                            theme::now().accent
                         } else {
-                            DIM
+                            theme::now().frame
+                        }))
+                        .text_color(rgb(if chosen {
+                            theme::now().on_accent
+                        } else if may {
+                            theme::now().text
+                        } else {
+                            theme::now().dim
                         }))
                         .child(
                             div()
@@ -634,7 +646,7 @@ impl Shell {
                     div()
                         .flex_shrink_0()
                         .px(px(6.))
-                        .text_color(rgb(DIM))
+                        .text_color(rgb(theme::now().dim))
                         .child("Undone"),
                 );
             }
@@ -649,10 +661,13 @@ impl Shell {
                     .py(px(3.))
                     .whitespace_nowrap()
                     .when(entry.current, |d| {
-                        d.font_weight(FontWeight::BOLD).bg(rgb(FRAME))
+                        d.font_weight(FontWeight::BOLD).bg(rgb(theme::now().frame))
                     })
-                    .when(entry.undone, |d| d.text_color(rgb(DIM)).opacity(0.6))
-                    .hover(|d| d.bg(rgb(SELECTED)))
+                    .when(entry.undone, |d| {
+                        d.text_color(rgb(theme::now().dim))
+                            .opacity(theme::now().undone)
+                    })
+                    .hover(|d| d.bg(rgb(theme::now().selected)))
                     .child(entry.label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.travel(To::At(to), None, Default::default(), window, cx);
@@ -665,7 +680,7 @@ impl Shell {
                 .w_full()
                 .flex()
                 .flex_col()
-                .bg(rgb(RAISED))
+                .bg(rgb(theme::now().raised))
                 .text_size(px(13.))
                 .children(steps)
                 .when(!strip.is_empty(), |d| {
@@ -730,11 +745,87 @@ impl Shell {
         );
     }
 
+    /// Looks, once at start and off the UI thread, for steps that were cut
+    /// off.
+    pub(super) fn read_cut_off(&mut self, cx: &mut Context<Self>) {
+        let read = cx.background_spawn(async {
+            match Journal::folder() {
+                Ok(folder) => jobs::at_start(&folder),
+                Err(error) => {
+                    log::warn!("journals: {error}");
+                    Vec::new()
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let found = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.panels.cut_off = found;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn dismiss_cut_off(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.panels.cut_off.len() {
+            return;
+        }
+        let journal = self.panels.cut_off.remove(ix).journal;
+        cx.background_spawn(async move {
+            if let Err(error) = journal::told(&journal) {
+                log::warn!("journal {}: {error}", journal.display());
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The notices of cut-off steps, in the place of the reports.
+    fn cut_off_notices(&self, cx: &mut Context<Self>) -> Vec<gpui::Div> {
+        let notice = |(ix, step): (usize, &Unfinished)| {
+            let open = step.folder.clone().map(|folder| {
+                button(format!("cut-off-open-{ix}"), "Open folder", false).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        let folder = folder.clone();
+                        this.change(window, cx, |tabs| {
+                            if tabs.active().path() != folder {
+                                tabs.navigate(folder);
+                            }
+                        });
+                    },
+                ))
+            });
+            let dismiss = button(format!("cut-off-dismiss-{ix}"), "Dismiss", false).on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.dismiss_cut_off(ix, cx);
+                }),
+            );
+            // The buttons are below, so that the paths have the full width.
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(ROW_GAP))
+                .px(px(ROW_LEFT))
+                .py(px(10.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .font_weight(FontWeight::BOLD)
+                        .children(step.lines().iter().map(|line| div().child(plain(line)))),
+                )
+                .child(div().flex().gap(px(ROW_GAP)).children(open).child(dismiss))
+        };
+        self.panels.cut_off.iter().enumerate().map(notice).collect()
+    }
+
     /// The reports of what did not go as asked, until dismissed.
     pub(super) fn reports_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
-        if self.panels.reports.is_empty() {
+        if self.panels.reports.is_empty() && self.panels.cut_off.is_empty() {
             return None;
         }
+        let cut_off = self.cut_off_notices(cx);
         let reports = self.panels.reports.iter().enumerate().map(|(ix, report)| {
             div()
                 .flex_shrink_0()
@@ -769,8 +860,9 @@ impl Shell {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .bg(rgb(TEXT))
-                .text_color(rgb(BACKGROUND))
+                .bg(rgb(theme::now().text))
+                .text_color(rgb(theme::now().background))
+                .children(cut_off)
                 .children(reports),
         )
     }
@@ -778,6 +870,7 @@ impl Shell {
     pub(super) fn open_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_search();
         self.end_rename(window, cx);
+        self.leave_wide(cx);
         self.panels.trash = Some(TrashView::default());
         self.panels.trash_scroll = UniformListScrollHandle::new();
         self.read_trash(cx);
@@ -905,7 +998,7 @@ impl Shell {
         let note = |text: String| {
             div()
                 .px(px(ROW_LEFT))
-                .text_color(rgb(DIM))
+                .text_color(rgb(theme::now().dim))
                 .child(text)
                 .into_any_element()
         };
@@ -960,7 +1053,7 @@ impl Shell {
                         .pr(px(ROW_RIGHT))
                         .pb(px(6.))
                         .text_size(px(12.))
-                        .text_color(rgb(DIM))
+                        .text_color(rgb(theme::now().dim))
                         .child(div().flex_1().child("Name"))
                         .child(column(140., "Was in"))
                         .child(column(82., "Deleted")),
@@ -1000,7 +1093,7 @@ impl Shell {
                 .flex_shrink_0()
                 .truncate()
                 .text_size(px(13.))
-                .text_color(rgb(DIM))
+                .text_color(rgb(theme::now().dim))
                 .child(text)
         };
         Some(
@@ -1013,7 +1106,7 @@ impl Shell {
                 .gap(px(ROW_GAP))
                 .pl(px(ROW_LEFT))
                 .pr(px(ROW_RIGHT))
-                .when(picked, |d| d.bg(rgb(SELECTED)))
+                .when(picked, |d| d.bg(rgb(theme::now().selected)))
                 .child(div().flex_1().min_w_0().truncate().child(name))
                 .child(column(140., plain(&was_in)))
                 .child(column(82., deleted_when(&item.deleted, now)))
@@ -1063,8 +1156,8 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .overflow_hidden()
-                .bg(rgb(RAISED))
-                .text_color(rgb(DIM))
+                .bg(rgb(theme::now().raised))
+                .text_color(rgb(theme::now().dim))
                 .children(facts),
         )
     }

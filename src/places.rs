@@ -387,7 +387,7 @@ pub fn follow(home: PathBuf, config: PathBuf) -> Arc<Feed> {
         }
     });
     if let Err(error) = spawned {
-        eprintln!("places: {error}");
+        log::error!("places: {error}");
     }
     feed
 }

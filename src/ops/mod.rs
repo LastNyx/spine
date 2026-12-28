@@ -1,5 +1,7 @@
 //! Every call that changes a user's file lives in this folder.
 
+#[cfg(test)]
+mod cut_off_tests;
 pub mod fs;
 pub mod journal;
 #[cfg(test)]
@@ -41,7 +43,9 @@ pub struct Control {
 pub struct Progress {
     pub bytes_done: u64,
     pub bytes_total: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub items_done: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub items_total: u64,
 }
 
@@ -300,6 +304,31 @@ impl Outcome {
             path: journal.path().into(),
             error,
         })
+    }
+
+    /// Says in the journal what the step is and where it works.
+    fn begin(&self, doing: &str, folder: &Path) {
+        if let Some(journal) = &self.journal {
+            journal.begin(doing, folder);
+        }
+    }
+
+    /// Says in the journal which file is about to be copied.
+    fn copying(&self, from: &Path, to: &Path) {
+        if let Some(journal) = &self.journal {
+            journal.copying(from, to);
+        }
+    }
+
+    /// Writes the closing line: the step has ended, however it went.
+    fn close(&self) {
+        if let Some(journal) = &self.journal {
+            journal.end(match self.error {
+                None => "done",
+                Some(Error::Cancelled) => "cancelled",
+                Some(_) => "failed",
+            });
+        }
     }
 
     /// To be called before each change, with what it is going to be. On an

@@ -10,6 +10,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,6 +18,7 @@ use rustix::fs::{CWD, OFlags, RenameFlags};
 use rustix::io::Errno;
 
 use super::fs::{Op, discard, errno, failed, gate, lstat, parent, plain, sync_dir};
+#[cfg(test)]
 use super::journal::Journal;
 use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
 use crate::listing::Date;
@@ -426,6 +428,7 @@ impl Trash {
 
     /// Moves a file, link or folder to the Trash of its drive. Where that
     /// cannot be done it stays, and the error says why.
+    #[cfg(test)]
     pub fn trash(&self, path: &Path, control: &Control) -> Outcome {
         let mut out = Outcome::default();
         out.error = self.trash_into(&plain(path), control, &mut out).err();
@@ -594,6 +597,7 @@ impl Trash {
 
     /// Puts an item back where it was, or beside what took its name. Missing
     /// folders are made again.
+    #[cfg(test)]
     pub fn restore(&self, item: &Item, control: &Control) -> Outcome {
         let mut out = Outcome::default();
         out.error = put_back(item, control, &mut out).err();
@@ -601,6 +605,7 @@ impl Trash {
     }
 
     /// `restore`, with each change recorded in `journal` before and after.
+    #[cfg(test)]
     pub fn restore_journaled(
         &self,
         item: &Item,
@@ -611,7 +616,9 @@ impl Trash {
             journal: Some(journal),
             ..Outcome::default()
         };
+        out.begin("put back", parent(&item.original));
         out.error = put_back(item, control, &mut out).err();
+        out.close();
         out
     }
 }

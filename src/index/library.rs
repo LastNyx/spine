@@ -289,7 +289,7 @@ impl Library {
     fn save(&self) {
         let indexes = lock(&self.indexes).clone();
         if let Err(error) = store::save(&self.file(), &indexes) {
-            eprintln!("index not saved: {error}");
+            log::error!("index not saved: {error}");
         }
     }
 
@@ -332,7 +332,7 @@ impl Library {
                 }
                 Ok(_) => false,
                 Err(error) => {
-                    eprintln!("{}: not indexed: {error}", root.display());
+                    log::error!("{}: not indexed: {error}", root.display());
                     false
                 }
             };

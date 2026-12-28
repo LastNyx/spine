@@ -55,6 +55,13 @@ impl Selection {
         self.picked = Arc::new(all.collect());
     }
 
+    /// Selects `names` and nothing else, the keyboard on `first`.
+    pub fn these(&mut self, names: HashSet<OsString>, first: OsString) {
+        self.picked = Arc::new(names);
+        self.cursor = Some(first.clone());
+        self.anchor = Some(first);
+    }
+
     /// Selects nothing; the cursor stays.
     pub fn none(&mut self) {
         self.picked = Arc::default();

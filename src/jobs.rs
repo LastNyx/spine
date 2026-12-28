@@ -3,16 +3,18 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
+use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::clash::{Answers, Ask, From};
+use crate::clash::{Answer, Answers, Ask, From};
 use crate::history::label;
 use crate::mosaic::Touched;
 use crate::naming;
-use crate::ops::plan::{Clash, Mode, plan};
+use crate::ops::journal::{self, Unfinished};
+use crate::ops::plan::{Choice, Clash, Mode, plan};
 use crate::ops::run::{Report, run};
 use crate::ops::trash::{Item, Trash};
 use crate::ops::undo::{History, Undone, Why};
@@ -94,6 +96,9 @@ fn drain<T>(state: &Mutex<State<T>>, drive: &Path) {
         };
         let (id, control, work) = next;
         let done = catch_unwind(AssertUnwindSafe(|| work(&control)));
+        if done.is_err() {
+            log::error!("a step on {} failed: it panicked", drive.display());
+        }
         let mut state = lock(state);
         state.running.retain(|running| running.id != id);
         state.done.extend(done.ok());
@@ -198,6 +203,8 @@ pub enum How {
     Move,
     /// A drag without keys: a move on the same drive, else a copy.
     Drag,
+    /// A paste of copied items: what is in the folder already gets a twin.
+    Paste,
 }
 
 /// What a step left to be told and shown.
@@ -213,6 +220,8 @@ pub struct Done {
     pub left: Vec<PathBuf>,
     /// A file to select once it is listed.
     pub made: Option<PathBuf>,
+    /// What a paste where its items are has made, to be selected.
+    pub copies: Vec<PathBuf>,
     /// What was changed on disk, also by a step that was cancelled.
     pub touched: Touched,
 }
@@ -244,6 +253,29 @@ pub fn drive_of(path: &Path, mounts: &[PathBuf]) -> PathBuf {
 /// Whether anything is at `path`, a broken link too.
 fn there(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
+}
+
+/// Whether a clash is an item meeting itself, through any links to its folder.
+fn itself(clash: &Clash) -> bool {
+    let folder = |path: &Path| {
+        let meta = std::fs::metadata(path.parent()?).ok()?;
+        Some((meta.dev(), meta.ino()))
+    };
+    clash.source.file_name() == clash.target.file_name()
+        && folder(&clash.source).is_some_and(|from| Some(from) == folder(&clash.target))
+}
+
+/// The top entries a copy into `folder` has made.
+fn made_in(folder: &Path, changes: &[Change]) -> Vec<PathBuf> {
+    changes
+        .iter()
+        .filter_map(|change| match change {
+            Change::Created { path, .. } | Change::CreatedDir { path, .. } => Some(path),
+            _ => None,
+        })
+        .filter(|path| path.parent() == Some(folder))
+        .cloned()
+        .collect()
 }
 
 /// The drive `folder` is on, through any links.
@@ -319,6 +351,142 @@ fn gone_from(paths: &[PathBuf]) -> Vec<PathBuf> {
     paths.iter().filter(|path| !there(path)).cloned().collect()
 }
 
+/// Where the history keeps its journals, for the log to name them.
+static JOURNALS: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn journals_in(folder: PathBuf) {
+    let _ = JOURNALS.set(folder);
+}
+
+/// The names of the journals this process made in `folder` since `stamp`,
+/// which is how `Journal::create` starts a name.
+fn journals_since(folder: &Path, stamp: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let process = std::process::id().to_string();
+    let mut names: Vec<String> = entries
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.as_str() > stamp && name.split('-').nth(2) == Some(&process))
+        .collect();
+    names.sort();
+    names
+}
+
+/// What is done with the journals at start: the steps that were cut off are
+/// written to the log and returned, and old journals that are done with are
+/// removed. Blocks: not for the UI thread.
+pub fn at_start(folder: &Path) -> Vec<Unfinished> {
+    let found = journal::unfinished(folder).unwrap_or_else(|error| {
+        log::warn!("journals in {}: {error}", folder.display());
+        Vec::new()
+    });
+    for step in &found {
+        let name = name_of(&step.journal);
+        log::warn!("cut off step, journal {name}: {}", step.lines().join(" "));
+    }
+    journal::prune(folder, SystemTime::now());
+    found
+}
+
+/// "1 change", "2 changes".
+fn counted(count: usize, noun: &str) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{s}")
+}
+
+/// What the log is told of one step: a line at its start, one for each problem
+/// and error, and one at its end.
+struct Logged {
+    kind: &'static str,
+    since: Instant,
+    journals: Vec<String>,
+    changes: usize,
+    problems: usize,
+    result: &'static str,
+}
+
+impl Logged {
+    fn start(
+        kind: &'static str,
+        sources: usize,
+        into: Option<&Path>,
+        journal: Option<&Path>,
+    ) -> Logged {
+        let journals: Vec<String> = journal.map(name_of).into_iter().collect();
+        let into = into.map_or("-".into(), |into| into.display().to_string());
+        let named = journals.first().map_or("-", String::as_str);
+        let sources = counted(sources, "source");
+        log::info!("step {kind}: started, {sources}, into {into}, journal {named}");
+        Logged {
+            kind,
+            since: Instant::now(),
+            journals,
+            changes: 0,
+            problems: 0,
+            result: "done",
+        }
+    }
+
+    /// Runs `act` with the history held, and notes the journals it made.
+    fn held<T>(&mut self, history: &Mutex<History>, act: impl FnOnce(&mut History) -> T) -> T {
+        let mut history = lock(history);
+        self.with(&mut history, act)
+    }
+
+    fn with<T>(&mut self, history: &mut History, act: impl FnOnce(&mut History) -> T) -> T {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let stamp = format!("{:012}-{:09}", now.as_secs(), now.subsec_nanos());
+        let out = act(history);
+        if let Some(folder) = JOURNALS.get() {
+            self.journals.extend(journals_since(folder, &stamp));
+        }
+        out
+    }
+
+    fn problem(&mut self, what: &str) {
+        self.problems += 1;
+        log::warn!("step {}: problem: {what}", self.kind);
+    }
+
+    fn error(&mut self, error: &Error) {
+        if matches!(error, Error::Cancelled) {
+            self.result = "cancelled";
+        } else {
+            self.result = "failed";
+            log::error!("step {}: error: {error}", self.kind);
+        }
+    }
+
+    fn outcome(&mut self, outcome: &Outcome) {
+        self.changes += outcome.changes.len();
+        if let Some(error) = &outcome.error {
+            self.error(error);
+        }
+        for problem in &outcome.problems {
+            self.problem(&format!("{}: {}", problem.path.display(), trouble(problem)));
+        }
+    }
+
+    fn end(self) {
+        let journals = if self.journals.is_empty() {
+            "-".into()
+        } else {
+            self.journals.join(" ")
+        };
+        log::info!(
+            "step {}: {}, {}, {}, {} ms, journal {journals}",
+            self.kind,
+            self.result,
+            counted(self.changes, "change"),
+            counted(self.problems, "problem"),
+            self.since.elapsed().as_millis(),
+        );
+    }
+}
+
 /// Copies or moves `sources` into `folder`. While a clash has no answer that
 /// still holds, nothing at all is done and the clashes are asked about.
 #[allow(clippy::too_many_arguments)]
@@ -333,7 +501,7 @@ pub fn transfer(
     control: &Control,
 ) -> Done {
     let mode = match how {
-        How::Copy => Mode::Copy,
+        How::Copy | How::Paste => Mode::Copy,
         How::Move => Mode::Move,
         How::Drag => {
             let into = real_drive(folder, mounts);
@@ -345,36 +513,62 @@ pub fn transfer(
         }
     };
     let moving = mode == Mode::Move;
-    let failed = |error: Error| Done {
-        said: Some(match error {
-            Error::Cancelled => "Cancelled".into(),
-            error => error.to_string(),
-        }),
-        left: if moving {
-            still_there(sources)
-        } else {
-            Vec::new()
-        },
-        ..Done::default()
+    let kind = if moving { "move" } else { "copy" };
+    let failed = |error: Error| {
+        let mut step = Logged::start(kind, sources.len(), Some(folder), None);
+        step.error(&error);
+        step.end();
+        Done {
+            said: Some(match error {
+                Error::Cancelled => "Cancelled".into(),
+                error => error.to_string(),
+            }),
+            left: if moving {
+                still_there(sources)
+            } else {
+                Vec::new()
+            },
+            ..Done::default()
+        }
     };
     let planned = control_first(control).and_then(|()| plan(sources, folder, mode, control));
     let plan = match planned {
         Ok(plan) => plan,
         Err(error) => return failed(error),
     };
+    // A paste where an item is keeps both, and is not asked about. The answer
+    // is kept, so that it is known again after the other clashes are answered.
+    let mut answers = answers.clone();
+    let mut twins = false;
+    let mut clashes = Vec::new();
+    for clash in &plan.clashes {
+        let chosen = answers.get(&clash.source).map(|answer| answer.choice);
+        let pasted = how == How::Paste || chosen == Some(Choice::Both);
+        if mode == Mode::Copy && pasted && itself(clash) {
+            twins = true;
+            let answer = Answer {
+                choice: Choice::Both,
+                old: clash.old,
+                new: clash.new,
+            };
+            answers.insert(clash.source.clone(), answer);
+        } else {
+            clashes.push(clash.clone());
+        }
+    }
     let answered = |clash: &Clash| {
         answers
             .get(&clash.source)
             .filter(|answer| answer.holds(clash))
     };
-    if plan.clashes.iter().any(|clash| answered(clash).is_none()) {
+    if clashes.iter().any(|clash| answered(clash).is_none()) {
         let from = From::Transfer {
             sources: sources.to_vec(),
             folder: folder.into(),
             mode,
         };
         return Done {
-            ask: Some(Box::new(Ask::new(from, plan.clashes, answers.clone()))),
+            ask: Some(Box::new(Ask::new(from, clashes, answers.clone()))),
             left: if moving {
                 still_there(sources)
             } else {
@@ -393,9 +587,15 @@ pub fn transfer(
         Ok(journal) => journal,
         Err(error) => return failed(error),
     };
+    let mut step = Logged::start(kind, sources.len(), Some(folder), Some(journal.path()));
     let report = run(&plan, &choices, trash, journal, control);
     lock(history).record(&plan, &choices, &report);
     let clashes = left_alone(&report.clashes);
+    step.outcome(&report.outcome);
+    for clash in &clashes {
+        step.problem(clash);
+    }
+    step.end();
     Done {
         said: said(&report.outcome, clashes),
         touched: touched(&report.outcome.changes),
@@ -411,6 +611,11 @@ pub fn transfer(
         },
         // Nothing is selected later, under the hands of who went on working.
         made: None,
+        copies: if twins {
+            made_in(&plan.folder, &report.outcome.changes)
+        } else {
+            Vec::new()
+        },
         ask: None,
     }
 }
@@ -456,15 +661,29 @@ pub fn travel(
         To::At(position) => position,
     };
     let target = target.min(history.steps().len());
+    let kind = if target < history.position() {
+        "undo"
+    } else {
+        "redo"
+    };
+    let mut step = Logged::start(kind, history.position().abs_diff(target), None, None);
     let mut told = Vec::new();
     let mut changed = Touched::default();
     while history.position() > target {
         // Taken before: an undo that is cancelled keeps only the rest.
         changed.add(history.steps()[history.position() - 1].paths());
-        let Some(undone) = history.undo(trash, control) else {
+        let Some(undone) = step.with(&mut history, |history| history.undo(trash, control)) else {
             break;
         };
         changed.add(undone.outcome.changes.iter().flat_map(Change::paths));
+        step.outcome(&undone.outcome);
+        // Of these lines, those after the outcome's own are of what was left.
+        for left in left_behind(&undone)
+            .iter()
+            .skip(lines(&undone.outcome).len())
+        {
+            step.problem(left);
+        }
         told.extend(left_behind(&undone));
         if !undone.complete() || !told.is_empty() {
             break;
@@ -476,6 +695,7 @@ pub fn travel(
         let mut redo = match history.prepare_redo(control) {
             Some(Ok(redo)) => redo,
             Some(Err(error)) => {
+                step.error(&error);
                 told.push(format!("Not done again: {what}: {error}"));
                 break;
             }
@@ -487,21 +707,31 @@ pub fn travel(
                 Some(answer) => {
                     redo.choices.insert(clash.source.clone(), answer.choice);
                 }
+                // A twin of an item changed since it was pasted.
+                None if itself(clash) => {
+                    redo.choices.insert(clash.source.clone(), Choice::Both);
+                }
                 None => unanswered = true,
             }
         }
         if unanswered {
             let from = From::Redo { position, target };
+            step.end();
             return Done {
                 ask: Some(Box::new(Ask::new(from, redo.ask, answers.clone()))),
                 touched: changed,
                 ..Done::default()
             };
         }
-        let Some(report) = history.redo(redo, trash, control) else {
+        let Some(report) = step.with(&mut history, |history| history.redo(redo, trash, control))
+        else {
             break;
         };
         changed.add(report.outcome.changes.iter().flat_map(Change::paths));
+        step.outcome(&report.outcome);
+        for clash in left_alone(&report.clashes) {
+            step.problem(&clash);
+        }
         told.extend(ran(&report));
         if history.position() == position {
             if told.is_empty() {
@@ -510,6 +740,7 @@ pub fn travel(
             break;
         }
     }
+    step.end();
     Done {
         said: (!told.is_empty()).then(|| told.join("\n")),
         touched: changed,
@@ -524,7 +755,10 @@ pub fn put_back(
     trash: &Trash,
     control: &Control,
 ) -> Done {
-    let out = lock(history).restore(items, trash, control);
+    let mut step = Logged::start("put back", items.len(), None, None);
+    let out = step.held(history, |history| history.restore(items, trash, control));
+    step.outcome(&out);
+    step.end();
     // A name that was taken meanwhile gets a number, which is to be told.
     let renamed = out.changes.iter().filter_map(|change| {
         let Change::Moved { from, path, .. } = change else {
@@ -554,7 +788,12 @@ fn control_first(control: &Control) -> Result<(), Error> {
 }
 
 pub fn rename(history: &Mutex<History>, from: &Path, name: &str, control: &Control) -> Done {
-    let out = lock(history).rename(from, OsStr::new(name), control);
+    let mut step = Logged::start("rename", 1, from.parent(), None);
+    let out = step.held(history, |history| {
+        history.rename(from, OsStr::new(name), control)
+    });
+    step.outcome(&out);
+    step.end();
     if out.changes.is_empty() {
         return Done {
             said: said(&out, Vec::new()),
@@ -572,12 +811,15 @@ pub fn rename(history: &Mutex<History>, from: &Path, name: &str, control: &Contr
 
 pub fn new_folder(history: &Mutex<History>, folder: &Path, control: &Control) -> Done {
     // Another program may take the name between the look and the making.
+    let mut step = Logged::start("new folder", 0, Some(folder), None);
     for again in (0..3).rev() {
         let path = naming::new_folder(folder, there);
-        let out = lock(history).new_folder(&path, control);
+        let out = step.held(history, |history| history.new_folder(&path, control));
         if again > 0 && matches!(out.error, Some(Error::Exists(_))) {
             continue;
         }
+        step.outcome(&out);
+        step.end();
         return Done {
             said: said(&out, Vec::new()),
             touched: touched(&out.changes),
@@ -594,7 +836,10 @@ pub fn trash(
     trash: &Trash,
     control: &Control,
 ) -> Done {
-    let out = lock(history).trash(paths, trash, control);
+    let mut step = Logged::start("trash", paths.len(), None, None);
+    let out = step.held(history, |history| history.trash(paths, trash, control));
+    step.outcome(&out);
+    step.end();
     Done {
         said: said(&out, Vec::new()),
         touched: touched(&out.changes),
@@ -607,9 +852,7 @@ pub fn trash(
 mod tests {
     use super::*;
     use crate::clash::Duel;
-    use crate::ops::plan::Choice;
     use std::fs;
-    use std::os::unix::fs::MetadataExt;
     use std::sync::mpsc;
 
     fn wait<T: Send + 'static>(jobs: &Jobs<T>, count: usize) -> Vec<T> {
@@ -622,6 +865,124 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("{} of {count} steps done", all.len());
+    }
+
+    #[test]
+    fn log_steps_child_process() {
+        use crate::log_file::tests::child_task;
+        let Some((task, root)) = child_task() else {
+            return;
+        };
+        if task != "steps" {
+            return;
+        }
+        crate::log_file::install();
+        crate::log_file::start(Some(root.join("log")));
+        journals_in(root.join("journal"));
+        let history = Mutex::new(History::new(root.join("journal")));
+        let control = Control::default();
+        let trash = Trash::new(root.join("data"), vec![PathBuf::from("/")], 0);
+        let copy = |control: &Control| {
+            transfer(
+                &history,
+                &[root.join("from/a")],
+                &root.join("to"),
+                How::Copy,
+                &[],
+                &Answers::new(),
+                &trash,
+                control,
+            )
+        };
+        copy(&control);
+        travel(&history, To::Undo, &Answers::new(), &trash, &control);
+        rename(&history, &root.join("from/a"), "new\nline", &control);
+        rename(&history, &root.join("from/none"), "b", &control);
+        let cancelled = Control::default();
+        cancelled.cancel();
+        copy(&cancelled);
+        crate::log_file::end();
+    }
+
+    #[test]
+    fn log_steps_are_written_with_their_end_and_journal() {
+        use crate::log_file::tests::{child, texts};
+        let t = Temp::new();
+        t.file("from/a", "a");
+        fs::create_dir(t.at("to")).unwrap();
+        let test = "jobs::tests::log_steps_child_process";
+        assert!(child(test, "steps", &t.0).status().unwrap().success());
+        let text = &texts(&t.at("log"))[0];
+        let steps: Vec<&str> = text
+            .lines()
+            .filter_map(|line| Some(line.split_once("] step ")?.1))
+            .collect();
+        let to = t.at("to").display().to_string();
+        let started = format!("copy: started, 1 source, into {to}, journal 0");
+        assert!(steps[0].starts_with(&started), "{text}");
+        let ends: Vec<&str> = steps
+            .iter()
+            .filter(|step| step.contains(" change"))
+            .copied()
+            .collect();
+        let expected = [
+            "copy: done, 1 change, 0 problems, ",
+            "undo: done, ",
+            "rename: done, 1 change, 0 problems, ",
+            "rename: failed, 0 changes, 0 problems, ",
+            "copy: cancelled, 0 changes, 0 problems, ",
+        ];
+        assert_eq!(ends.len(), expected.len(), "{text}");
+        for (end, start) in ends.iter().zip(expected) {
+            assert!(end.starts_with(start), "{end}");
+        }
+        // The first three made a journal each, and are named by it.
+        for end in &ends[..3] {
+            let name = end.rsplit_once("journal ").unwrap().1;
+            assert!(t.at("journal").join(name).is_file(), "{end}");
+        }
+        assert!(text.lines().all(|line| line.starts_with("20")), "{text}");
+        let errors = |line: &&str| line.contains(" ERROR ") && line.contains("rename: error: ");
+        assert_eq!(text.lines().filter(errors).count(), 1, "{text}");
+    }
+
+    #[test]
+    fn log_counts_of_one_are_singular() {
+        assert_eq!(counted(0, "source"), "0 sources");
+        assert_eq!(counted(1, "source"), "1 source");
+        assert_eq!(counted(2, "change"), "2 changes");
+    }
+
+    #[test]
+    fn cut_off_child_process() {
+        use crate::log_file::tests::child_task;
+        let Some((task, root)) = child_task() else {
+            return;
+        };
+        if task != "cut off" {
+            return;
+        }
+        crate::log_file::install();
+        crate::log_file::start(Some(root.join("log")));
+        assert_eq!(at_start(&root.join("journal")).len(), 1);
+        crate::log_file::end();
+    }
+
+    #[test]
+    fn cut_off_step_is_written_to_the_log_with_its_journal() {
+        use crate::log_file::tests::{child, texts};
+        let t = Temp::new();
+        // Created and dropped without its closing line.
+        let journal = crate::ops::journal::Journal::create(&t.at("journal")).unwrap();
+        let name = name_of(journal.path());
+        drop(journal);
+        let test = "jobs::tests::cut_off_child_process";
+        assert!(child(test, "cut off", &t.0).status().unwrap().success());
+        let text = &texts(&t.at("log"))[0];
+        assert!(
+            text.contains(&format!("cut off step, journal {name}: ")),
+            "{text}"
+        );
     }
 
     #[test]
@@ -904,6 +1265,132 @@ mod tests {
         let done = put_back(&history, &trashed.list().items, &trashed, &control);
         assert!(done.said.unwrap().contains("put back as a (2)"));
         assert_eq!(fs::read_to_string(&a).unwrap(), "another");
+    }
+
+    fn paste(t: &Temp, history: &Mutex<History>, sources: &[&str], answers: &Answers) -> Done {
+        let sources: Vec<_> = sources.iter().map(|path| t.at(path)).collect();
+        transfer(
+            history,
+            &sources,
+            &t.at("in"),
+            How::Paste,
+            &[],
+            answers,
+            &t.trash(),
+            &Control::default(),
+        )
+    }
+
+    /// What was pasted, without a question or a complaint.
+    fn pasted(done: Done) -> Vec<PathBuf> {
+        assert_eq!((done.said, done.ask.is_none()), (None, true));
+        let mut copies = done.copies;
+        copies.sort();
+        copies
+    }
+
+    #[test]
+    fn paste_here_makes_a_twin_of_a_file_and_of_a_name_without_extension() {
+        let t = Temp::new();
+        t.file("in/a.txt", "a");
+        t.file("in/notes", "n");
+        let history = t.history();
+        let done = paste(&t, &history, &["in/a.txt", "in/notes"], &Answers::new());
+        assert_eq!(pasted(done), [t.at("in/a (2).txt"), t.at("in/notes (2)")]);
+        assert_eq!(fs::read_to_string(t.at("in/a (2).txt")).unwrap(), "a");
+        assert_eq!(fs::read_to_string(t.at("in/notes (2)")).unwrap(), "n");
+        assert_eq!(fs::read_to_string(t.at("in/a.txt")).unwrap(), "a");
+        assert_eq!(history.lock().unwrap().steps().len(), 1);
+    }
+
+    #[test]
+    fn paste_here_copies_a_folder_with_its_files() {
+        let t = Temp::new();
+        t.file("in/d/x", "x");
+        t.file("in/d/deep/y", "y");
+        let done = paste(&t, &t.history(), &["in/d"], &Answers::new());
+        assert_eq!(pasted(done), [t.at("in/d (2)")]);
+        assert_eq!(fs::read_to_string(t.at("in/d (2)/x")).unwrap(), "x");
+        assert_eq!(fs::read_to_string(t.at("in/d (2)/deep/y")).unwrap(), "y");
+        assert_eq!(tree(&t.at("in/d")).len(), 3);
+    }
+
+    #[test]
+    fn paste_here_twice_in_a_row_counts_on() {
+        let t = Temp::new();
+        t.file("in/a.txt", "a");
+        let history = t.history();
+        for name in ["in/a (2).txt", "in/a (3).txt"] {
+            let done = paste(&t, &history, &["in/a.txt"], &Answers::new());
+            assert_eq!(pasted(done), [t.at(name)]);
+        }
+        assert_eq!(history.lock().unwrap().steps().len(), 2);
+    }
+
+    #[test]
+    fn paste_here_through_a_link_to_the_folder_asks_nothing() {
+        let t = Temp::new();
+        t.file("real/a", "a");
+        std::os::unix::fs::symlink(t.at("real"), t.at("in")).unwrap();
+        let done = paste(&t, &t.history(), &["real/a"], &Answers::new());
+        assert_eq!(pasted(done), [t.at("in/a (2)")]);
+    }
+
+    #[test]
+    fn paste_here_mixed_asks_only_about_the_item_from_elsewhere() {
+        let t = Temp::new();
+        t.file("in/a", "a");
+        t.file("in/b", "old b");
+        t.file("out/b", "new b");
+        let before = tree(&t.0);
+        let history = t.history();
+        let done = paste(&t, &history, &["in/a", "out/b"], &Answers::new());
+        assert!(done.copies.is_empty());
+        let ask = *done.ask.unwrap();
+        let asked: Vec<_> = ask.clashes.iter().map(|clash| &clash.source).collect();
+        assert_eq!(asked, [&t.at("out/b")]);
+        assert_eq!(tree(&t.0), before);
+        let mut duel = Duel::new(ask);
+        assert_eq!(duel.left(), 1);
+        duel.choose(Choice::Both);
+        // The screen comes back with a plain copy.
+        let done = transfer(
+            &history,
+            &[t.at("in/a"), t.at("out/b")],
+            &t.at("in"),
+            How::Copy,
+            &[],
+            &duel.answers().unwrap(),
+            &t.trash(),
+            &Control::default(),
+        );
+        assert_eq!(pasted(done), [t.at("in/a (2)"), t.at("in/b (2)")]);
+        assert_eq!(fs::read_to_string(t.at("in/b")).unwrap(), "old b");
+        assert_eq!(history.lock().unwrap().steps().len(), 1);
+    }
+
+    #[test]
+    fn paste_here_is_one_step_that_one_undo_takes_back() {
+        let t = Temp::new();
+        t.file("in/a", "a");
+        t.file("in/d/x", "x");
+        let before = tree(&t.at("in"));
+        let history = t.history();
+        paste(&t, &history, &["in/a", "in/d"], &Answers::new());
+        let (trash, control) = (t.trash(), Control::default());
+        let go = |to| travel(&history, to, &Answers::new(), &trash, &control);
+        assert_eq!(go(To::Undo).said, None);
+        assert_eq!(tree(&t.at("in")), before);
+        assert_eq!(history.lock().unwrap().position(), 0);
+        // Done again it asks nothing, also after the original changed.
+        t.file("in/a", "changed since");
+        let done = go(To::Redo);
+        assert_eq!((done.said, done.ask.is_none()), (None, true));
+        assert_eq!(
+            fs::read_to_string(t.at("in/a (2)")).unwrap(),
+            "changed since"
+        );
+        assert!(t.at("in/d (2)/x").exists());
     }
 
     #[test]

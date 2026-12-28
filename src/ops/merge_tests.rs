@@ -886,7 +886,11 @@ fn unfinished_finds_the_step_cut_after_any_line_of_a_merge() {
         ));
     }
     let text = fs::read_to_string(journal.path()).unwrap();
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    // The change lines alone, as an older Spine wrote them.
+    let lines: Vec<&str> = text
+        .split_inclusive('\n')
+        .filter(|line| line.starts_with("before\t") || line.starts_with("after\t"))
+        .collect();
     let records = journal::read(journal.path()).unwrap();
     assert_eq!(records.len(), lines.len());
     let cut = w.at("cut");
@@ -908,7 +912,7 @@ fn unfinished_finds_the_step_cut_after_any_line_of_a_merge() {
                         panic!("{count}: {found:?}");
                     };
                     assert_eq!(step.journal, file);
-                    assert_eq!(step.change, record.change);
+                    assert_eq!(step.change.as_ref(), Some(&record.change));
                     assert_eq!(step.on_disk[0].path, record.change.path());
                     for seen in &step.on_disk {
                         let now = fs::symlink_metadata(&seen.path).ok();

@@ -394,7 +394,7 @@ pub fn field(field: Field, colors: FieldColors) -> impl IntoElement {
                             if let Err(error) =
                                 line.paint(at, tall, TextAlign::Left, None, window, cx)
                             {
-                                eprintln!("title: {error}");
+                                log::error!("title: {error}");
                             }
                         }
                         None => {

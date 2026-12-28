@@ -302,6 +302,11 @@ pub fn run(
         journal: Some(journal),
         ..Outcome::default()
     };
+    let doing = match plan.mode {
+        Mode::Copy => "copy",
+        Mode::Move => "move",
+    };
+    outcome.begin(doing, &plan.folder);
     let mut claimed = HashSet::new();
     claim(&plan.nodes, &mut claimed);
     let mut run = Run {
@@ -333,5 +338,6 @@ pub fn run(
         });
     let clashes = run.clashes;
     outcome.error = done.err();
+    outcome.close();
     Report { outcome, clashes }
 }

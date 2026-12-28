@@ -3,6 +3,7 @@
 //! `jobs`; nothing here reads or writes a disk on the UI thread.
 
 use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -14,10 +15,7 @@ use gpui::{
     Pixels, Point, SharedString, Stateful, Window, div, prelude::*, px, rgb,
 };
 
-use super::{
-    ACCENT, BACKGROUND, DIM, FRAME, Mini, ON_ACCENT, RAISED, ROW_GAP, ROW_LEFT, ROW_RIGHT,
-    SELECTED, Shell, TEXT, folder_name, item_count,
-};
+use super::{Mini, ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, folder_name, item_count};
 use crate::clash::Answers;
 use crate::history::Strip;
 use crate::jobs::{self, Done, How, Jobs};
@@ -30,6 +28,7 @@ use crate::ops::trash::Trash;
 use crate::ops::undo::History;
 use crate::search::Line;
 use crate::shelf::{Held, Item, Paste, Shelf};
+use crate::theme;
 use crate::{dnd, naming, places};
 
 /// How often running steps are looked at.
@@ -48,6 +47,18 @@ struct Finished {
     visit: u64,
     /// When a folder was asked for, to be named if it comes at once.
     name_it: Option<Instant>,
+    /// The names selected when it was asked for.
+    picked: Picked,
+}
+
+type Picked = Option<Arc<HashSet<OsString>>>;
+
+/// Pasted copies to select once they are listed, unless other files were
+/// selected meanwhile.
+struct Copies {
+    visit: u64,
+    names: HashSet<OsString>,
+    picked: Picked,
 }
 
 /// The name being typed over a row.
@@ -101,6 +112,7 @@ pub(super) struct Files {
     mounts: Vec<PathBuf>,
     pub(super) rename: Option<Rename>,
     select: Option<Select>,
+    copies: Option<Copies>,
     /// The folder under a drag, and whether the drag is from outside.
     over: Option<(PathBuf, Rc<[PathBuf]>, bool)>,
     /// The same for the list's empty space, which the folder wins over.
@@ -121,6 +133,7 @@ impl Default for Files {
             mounts: Vec::new(),
             rename: None,
             select: None,
+            copies: None,
             over: None,
             over_list: None,
             pointer: Point::default(),
@@ -187,8 +200,16 @@ pub(super) fn button(
         .py(px(4.))
         .text_size(px(13.))
         .font_weight(gpui::FontWeight::BOLD)
-        .bg(rgb(if on { ACCENT } else { FRAME }))
-        .text_color(rgb(if on { ON_ACCENT } else { TEXT }))
+        .bg(rgb(if on {
+            theme::now().accent
+        } else {
+            theme::now().frame
+        }))
+        .text_color(rgb(if on {
+            theme::now().on_accent
+        } else {
+            theme::now().text
+        }))
         .hover(|d| d.opacity(0.85))
         .child(label)
 }
@@ -236,7 +257,7 @@ impl Shell {
         let text = cx.read_from_clipboard().and_then(|item| item.text());
         match self.files.shelf.paste(text.as_deref()) {
             None => self.say("Nothing picked up yet. Ctrl C or Ctrl X picks files up", cx),
-            Some(Paste::Foreign(paths)) => match dnd::rule(&paths, &folder, true, false, false) {
+            Some(Paste::Foreign(paths)) => match dnd::paste_rule(&paths, &folder, false) {
                 Ok(how) => {
                     self.transfer(paths, folder, how, None, Answers::new(), window, cx);
                 }
@@ -245,7 +266,7 @@ impl Shell {
             Some(Paste::Shelf(held)) => {
                 let moving = held.mode == Mode::Move;
                 let paths: Vec<PathBuf> = held.items.iter().map(|item| item.path.clone()).collect();
-                match dnd::rule(&paths, &folder, false, !moving, moving) {
+                match dnd::paste_rule(&paths, &folder, moving) {
                     Ok(how) => {
                         // Not to be moved twice while the first move runs.
                         let cut = moving.then(|| {
@@ -273,7 +294,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let verb = match how {
-            How::Copy => "Copying",
+            How::Copy | How::Paste => "Copying",
             How::Move => "Moving",
             How::Drag => "Bringing",
         };
@@ -323,11 +344,13 @@ impl Shell {
         };
         let visit = self.tabs.active().visit();
         let name_it = rename.then(Instant::now);
+        let picked = self.picked_names();
         self.files.jobs.add(lane, name, move |control| Finished {
             done: work(&history, control),
             cut,
             visit,
             name_it,
+            picked,
         });
         if !std::mem::replace(&mut self.files.polling, true) {
             self.poll(window, cx);
@@ -381,6 +404,7 @@ impl Shell {
             cut,
             visit,
             name_it,
+            picked,
         } = step;
         self.files.shelf.gone(&done.gone);
         self.forget(&done.touched, window, cx);
@@ -399,6 +423,20 @@ impl Shell {
                 path,
                 // Typing must not be taken by a field that opens late.
                 rename: name_it.is_some_and(|asked| asked.elapsed() < SHOWN_AFTER),
+            });
+        }
+        let here = self.tabs.active().path();
+        let names: HashSet<OsString> = done
+            .copies
+            .iter()
+            .filter(|path| path.parent() == Some(here))
+            .filter_map(|path| Some(path.file_name()?.to_os_string()))
+            .collect();
+        if !names.is_empty() {
+            self.files.copies = Some(Copies {
+                visit,
+                names,
+                picked,
             });
         }
         // Who waited to close must still be told what went wrong.
@@ -435,6 +473,7 @@ impl Shell {
             self.files.over = None;
             self.files.over_list = None;
         }
+        self.select_copies(cx);
         let Some(select) = &self.files.select else {
             return;
         };
@@ -459,6 +498,23 @@ impl Shell {
         }
     }
 
+    fn picked_names(&self) -> Picked {
+        self.tabs.active().snapshot().map(|(_, names)| names)
+    }
+
+    fn select_copies(&mut self, cx: &mut Context<Self>) {
+        let Some(copies) = self.files.copies.take() else {
+            return;
+        };
+        if copies.visit != self.tabs.active().visit() || copies.picked != self.picked_names() {
+            return;
+        }
+        match self.tabs.select_named(&copies.names) {
+            Some(ix) => self.show_row(ix, cx),
+            None => self.files.copies = Some(copies),
+        }
+    }
+
     /// F2: the name of the row the keyboard is on, without its extension
     /// selected.
     pub(super) fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -473,11 +529,14 @@ impl Shell {
         let Some(row) = row.filter(|row| tab.is_picked(row.file_name())) else {
             return;
         };
-        let old = row.file_name().to_os_string();
+        let (old, is_dir) = (row.file_name().to_os_string(), row.is_dir);
+        // The field is in the list.
+        self.leave_wide(cx);
+        let tab = self.tabs.active();
         let text = old.to_string_lossy();
         let mut line = Line::default();
         line.set(&text);
-        let stem = naming::stem(line.text(), row.is_dir);
+        let stem = naming::stem(line.text(), is_dir);
         line.select(line.to_utf16(0..stem));
         self.files.rename = Some(Rename {
             visit: tab.visit(),
@@ -597,7 +656,13 @@ impl Shell {
             .filter(|rename| rename.old == name && rename.dir == self.tabs.active().path())?;
         let line = &rename.line;
         let (text, selection) = (line.text(), line.selection());
-        let caret = || div().w(px(1.)).h(px(18.)).flex_shrink_0().bg(rgb(ACCENT));
+        let caret = || {
+            div()
+                .w(px(1.))
+                .h(px(18.))
+                .flex_shrink_0()
+                .bg(rgb(theme::now().accent))
+        };
         let part = |text: &str| div().flex_shrink_0().child(text.to_string());
         let at_start = line.cursor() == selection.start;
         Some(
@@ -609,13 +674,13 @@ impl Shell {
                 .flex()
                 .items_center()
                 .px(px(3.))
-                .bg(rgb(BACKGROUND))
-                .text_color(rgb(TEXT))
+                .bg(rgb(theme::now().background))
+                .text_color(rgb(theme::now().text))
                 // A long name keeps the caret in sight.
                 .when(line.cursor() > 40, |d| d.justify_end())
                 .child(part(&text[..selection.start]))
                 .when(at_start, |d| d.child(caret()))
-                .child(part(&text[selection.clone()]).bg(rgb(SELECTED)))
+                .child(part(&text[selection.clone()]).bg(rgb(theme::now().selected)))
                 .when(!at_start, |d| d.child(caret()))
                 .child(part(&text[selection.end..])),
         )
@@ -626,6 +691,7 @@ impl Shell {
         if !self.may_edit() {
             return;
         }
+        self.leave_wide(cx);
         let folder = self.tabs.active().path().to_path_buf();
         let lane = jobs::drive_of(&folder, &self.files.mounts);
         let title = "Making a folder".to_string();
@@ -773,8 +839,10 @@ impl Shell {
         let (rows_at, outside_at) = (folder.clone(), folder);
         element
             .when(!list, |d| {
-                d.drag_over::<RowDrag>(|style, _, _, _| style.bg(rgb(SELECTED)))
-                    .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(SELECTED)))
+                d.drag_over::<RowDrag>(|style, _, _, _| style.bg(rgb(theme::now().selected)))
+                    .drag_over::<ExternalPaths>(|style, _, _, _| {
+                        style.bg(rgb(theme::now().selected))
+                    })
             })
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<RowDrag>, _, cx| {
@@ -832,7 +900,7 @@ impl Shell {
                 let verb = match how {
                     How::Move => "Move",
                     How::Drag if same => "Move",
-                    How::Copy | How::Drag => "Copy",
+                    How::Copy | How::Drag | How::Paste => "Copy",
                 };
                 let to = folder_name(folder).replace(char::is_control, " ");
                 format!("{verb} {} to {to}", count_of(sources))
@@ -847,8 +915,8 @@ impl Shell {
                 .top(at.y + px(28.))
                 .px(px(10.))
                 .py(px(4.))
-                .bg(rgb(TEXT))
-                .text_color(rgb(BACKGROUND))
+                .bg(rgb(theme::now().text))
+                .text_color(rgb(theme::now().background))
                 .font_weight(gpui::FontWeight::BOLD)
                 .whitespace_nowrap()
                 .child(text),
@@ -884,7 +952,7 @@ impl Shell {
                 .pl(px(ROW_LEFT))
                 .pr(px(ROW_RIGHT))
                 .py(px(10.))
-                .bg(rgb(RAISED))
+                .bg(rgb(theme::now().raised))
                 .child(div().flex().flex_shrink_0().gap(px(2.)).children(minis))
                 .child(div().flex_1().min_w_0().truncate().child(count))
                 .child(button("put-back", "Put back", false).on_click(cx.listener(
@@ -895,7 +963,7 @@ impl Shell {
                 )))
                 .child(
                     button("drop-here", label, can)
-                        .when(!can, |d| d.text_color(rgb(DIM)))
+                        .when(!can, |d| d.text_color(rgb(theme::now().dim)))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.paste(window, cx);
                         })),
@@ -946,7 +1014,7 @@ impl Shell {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_color(rgb(DIM))
+                        .text_color(rgb(theme::now().dim))
                         .child(facts),
                 )
                 .child(
@@ -1057,7 +1125,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(16.))
-                        .bg(rgb(RAISED))
+                        .bg(rgb(theme::now().raised))
                         .child(text)
                         .child(buttons),
                 ),

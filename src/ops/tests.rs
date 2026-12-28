@@ -779,8 +779,12 @@ fn only_ops_the_caches_and_tests_change_files() {
         "setxattr",
     ];
     // Spine's own files.
-    const CACHES: [&str; 2] = ["preview_cache.rs", "index/store.rs"];
-    const ALLOWED: [(&str, &str); 6] = [
+    const CACHES: [&str; 3] = ["preview_cache.rs", "index/store.rs", "log_file.rs"];
+    const ALLOWED: [(&str, &str); 9] = [
+        // Spine's own file that keeps the theme, in its state folder.
+        ("theme.rs", "DirBuilder::"),
+        ("theme.rs", "fs::write"),
+        ("theme.rs", "fs::rename"),
         // The sample folder of `--sample`, which it made itself.
         ("dnd.rs", "fs::write"),
         ("dnd.rs", "remove_dir"),

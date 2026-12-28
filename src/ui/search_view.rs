@@ -15,8 +15,8 @@ use gpui::{
 };
 
 use super::{
-    ACCENT, COLUMN, DIM, DragName, MINI, Mini, ON_ACCENT, PLACE_COLUMN, RAISED, ROW_GAP, ROW_LEFT,
-    ROW_RIGHT, ROW_TEXT, SELECTED, SIZE_COLUMN, Shell, TEXT, cell, folder_name, line_width,
+    COLUMN, DragName, MINI, Mini, PLACE_COLUMN, ROW_GAP, ROW_LEFT, ROW_RIGHT, ROW_TEXT,
+    SIZE_COLUMN, Shell, cell, folder_name, line_width,
 };
 use crate::bench::Answered;
 use crate::index::library::{self, Library};
@@ -24,7 +24,7 @@ use crate::listing::{self, Date, Stat};
 use crate::mosaic::{self, Content, Wanted};
 use crate::search::{self, Found, Hit, Line, Live};
 use crate::tabs::ROW_HEIGHT;
-use crate::{open, reader, title};
+use crate::{open, reader, theme, title};
 
 /// How often the results are asked for again while the index is being built.
 const AGAIN: Duration = Duration::from_secs(1);
@@ -69,6 +69,7 @@ impl Shell {
             self.search.line.select_all();
         }
         self.searching = true;
+        self.leave_wide(cx);
         cx.notify();
     }
 
@@ -127,7 +128,7 @@ impl Shell {
     ) {
         let before = self.search.line.text().to_string();
         change(&mut self.search.line);
-        let text = self.search.line.text();
+        let text = self.search.line.text().to_string();
         if !self.searching {
             // A space alone starts nothing.
             if text.trim().is_empty() && self.search.line.marked().is_none() {
@@ -135,6 +136,8 @@ impl Shell {
                 return;
             }
             self.searching = true;
+            // The results need the list.
+            self.leave_wide(cx);
         }
         if text != before {
             if text.is_empty() {
@@ -549,15 +552,19 @@ impl Shell {
                     marked: line.marked(),
                 },
                 title::FieldColors {
-                    text: TEXT,
-                    hint: DIM,
-                    caret: ACCENT,
-                    selection: SELECTED,
+                    text: theme::now().text,
+                    hint: theme::now().dim,
+                    caret: theme::now().accent,
+                    selection: theme::now().selected,
                 },
             ))
         } else {
             let name = folder_name(self.tabs.active().path()).into();
-            div().child(title::title(name, self.title_cache.clone(), TEXT))
+            div().child(title::title(
+                name,
+                self.title_cache.clone(),
+                theme::now().text,
+            ))
         };
         shown
             .relative()
@@ -586,7 +593,7 @@ impl Shell {
             .flex()
             .gap(px(ROW_GAP))
             .text_size(px(13.))
-            .text_color(rgb(DIM))
+            .text_color(rgb(theme::now().dim))
             .child(
                 div()
                     .flex_1()
@@ -622,14 +629,14 @@ impl Shell {
         let note = |text: String| {
             div()
                 .px(px(ROW_LEFT))
-                .text_color(rgb(TEXT))
+                .text_color(rgb(theme::now().text))
                 .truncate()
                 .child(text)
         };
         div()
             .flex_shrink_0()
             .text_size(px(13.))
-            .text_color(rgb(DIM))
+            .text_color(rgb(theme::now().dim))
             .children([guess, indexing, walking].into_iter().flatten().map(note))
             // No names over an empty list.
             .children((!self.search.hits().is_empty()).then(|| {
@@ -654,7 +661,7 @@ impl Shell {
             .flex_col()
             .items_start()
             .gap(px(12.))
-            .text_color(rgb(DIM));
+            .text_color(rgb(theme::now().dim));
         if !self.search.ready() || self.live.is_some() {
             return note;
         }
@@ -670,9 +677,12 @@ impl Shell {
                     .id("walk-skipped")
                     .px(px(14.))
                     .py(px(8.))
-                    .bg(rgb(TEXT))
-                    .text_color(rgb(super::BACKGROUND))
-                    .hover(|d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
+                    .bg(rgb(theme::now().text))
+                    .text_color(rgb(theme::now().background))
+                    .hover(|d| {
+                        d.bg(rgb(theme::now().accent))
+                            .text_color(rgb(theme::now().on_accent))
+                    })
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -785,7 +795,14 @@ impl Shell {
         let underline = HighlightStyle {
             underline: Some(UnderlineStyle {
                 thickness: px(2.),
-                color: Some(rgb(if selected { ON_ACCENT } else { ACCENT }).into()),
+                color: Some(
+                    rgb(if selected {
+                        theme::now().on_accent
+                    } else {
+                        theme::now().accent
+                    })
+                    .into(),
+                ),
                 wavy: false,
             }),
             ..Default::default()
@@ -814,8 +831,11 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(ROW_GAP))
-            .when(selected, |d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
-            .when(!selected, |d| d.hover(|d| d.bg(rgb(RAISED))))
+            .when(selected, |d| {
+                d.bg(rgb(theme::now().accent))
+                    .text_color(rgb(theme::now().on_accent))
+            })
+            .when(!selected, |d| d.hover(|d| d.bg(rgb(theme::now().raised))))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -855,7 +875,7 @@ impl Shell {
                     .text_size(px(PLACE_TEXT))
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .when(!selected, |d| d.text_color(rgb(DIM)))
+                    .when(!selected, |d| d.text_color(rgb(theme::now().dim)))
                     .tooltip(move |_, cx| cx.new(|_| DragName(full.clone())).into())
                     .child(place),
             )
