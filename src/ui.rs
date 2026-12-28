@@ -710,6 +710,7 @@ impl Shell {
         shell.read_cut_off(cx);
         shell.start_reads(window, cx);
         shell.follow_places(cx);
+        shell.follow_clipboard(window, cx);
         shell.find_monospace(cx);
         shell
     }

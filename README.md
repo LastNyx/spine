@@ -109,7 +109,7 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Ctrl+T, Ctrl+W, Ctrl+Tab | new tab, close, switch |
 | Middle click on a folder | open in a new tab |
 | Ctrl+H, F5 | hidden files, read again |
-| Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste; a copy pasted in its own folder is named "name (2).ext" |
+| Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste; a copy pasted in its own folder is named "name (2).ext"; also to and from other file managers |
 | F2, Ctrl+Shift+N | rename, new folder |
 | Delete | move to the Trash |
 | Ctrl+Z, Ctrl+Shift+Z | undo, redo |
@@ -120,6 +120,7 @@ Each tab keeps its own history, selection and scroll position.
 
 - Files are untrusted. `pdftoppm`, `ffmpeg` and `bsdtar` run in a `bubblewrap` sandbox with no network, a memory and time limit, and read access to the one file they are asked about.
 - Programs and scripts are not run when you open them.
+- A list of files from another program's clipboard is pasted only if every entry is a plain file on this PC. It is moved only if the list is marked as cut; in doubt it is copied. What is on the clipboard is never logged.
 - Network and FUSE folders are never read for a preview you did not ask for.
 - Besides the files you tell it to change, Spine writes to `~/.cache/spine` (small previews and the search index, readable by you alone), to `~/.local/state/spine/journal` (a record of each step, removed after 30 days once there is nothing left to tell), to `~/.local/state/spine/theme` (one word, `light` or `dark`, as last chosen with the button below the places) and to `~/.local/state/spine/log` (errors, crashes and steps of the last 10 runs, never sent anywhere).
 - If Spine ends in the middle of a step (a crash, a power cut), the next start says which step was cut off, how far it came, where the item it stopped at is now, and which temporary files were left. Nothing is finished, undone or removed by itself. Network and FUSE folders are not looked at.
@@ -129,7 +130,7 @@ A test kills the program at random moments during copies, moves, merges and undo
 
 ## Not there yet
 
-Pasting files copied in another file manager, network folders, icon view, packages.
+Sharing copied or cut files with other programs on X11 or on a desktop without `ext_data_control_v1`, network folders, icon view, packages.
 
 ## How it is made
 

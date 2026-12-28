@@ -1,6 +1,7 @@
 mod archive;
 mod bench;
 mod clash;
+mod clipboard;
 mod dnd;
 mod frame;
 mod history;
