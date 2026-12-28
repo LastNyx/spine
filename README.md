@@ -100,9 +100,7 @@ Run it again after a new build to update; a Spine that is open goes on until you
 
 ## New versions
 
-No release address or signing key is built in yet. Until both are, Spine asks for nothing and shows nothing of what follows.
-
-With them, a minute after the start and at most once a day, Spine asks the release address for two small files: the manifest of the newest release (version, file name, size and SHA-256) and its signature. It sends the plain request and nothing else: no id and no file names. As with any request, the server sees your IP address. It downloads with `/usr/bin/curl`, over https only, and without `curl` it does not look. **Look for new versions**, at the bottom of the places column, turns this off.
+Looking for new versions is on. A minute after the start and at most once a day, Spine asks the newest release of this repository on GitHub, at `https://github.com/LastNyx/spine/releases/latest/download`, for two small files: its manifest (version, file name, size and SHA-256) and the signature of it. It sends the plain request and nothing else: no id and no file names. As with any request, the server, and any server GitHub redirects to, sees your IP address. It downloads with `/usr/bin/curl`, over https only, and without `curl` it does not look. **Look for new versions**, at the bottom of the places column, turns this off. While there is no release to find, Spine shows nothing, writes a line to the program log and asks again a day later.
 
 A newer version is only told of when the manifest is signed with the key built into Spine. **What is new** opens its release page and **Later** hides it for a week. Nothing is installed until you press **Install**: Spine then downloads the archive, compares it with the manifest, starts the new program once with `--version`, and puts it in the place of the old one, which stays beside it as `spine.previous`. If anything does not match, nothing changes and the program log says why. Start Spine again to use the new version.
 
