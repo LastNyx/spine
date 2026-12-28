@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -159,9 +159,15 @@ impl Journal {
 /// Tab-separated, with paths encoded so that they hold neither tab nor newline.
 fn line(done: bool, change: &Change) -> String {
     let none = Path::new("");
+    // The last field: the mode, or the old and the new one.
     let mode = match change {
-        Change::RemovedDir { mode, .. } => *mode,
-        _ => 0,
+        Change::RemovedDir { mode, .. } => format!("{mode:o}"),
+        Change::Mode { from, to, .. } => format!("{from:o},{to:o}"),
+        Change::CreatedDir { .. }
+        | Change::Created { .. }
+        | Change::Moved { .. }
+        | Change::RemovedSource { .. }
+        | Change::Trashed { .. } => "0".into(),
     };
     let (kind, path, other, info, id) = match change {
         Change::CreatedDir { path, id } => ("mkdir", path, none, none, *id),
@@ -177,9 +183,10 @@ fn line(done: bool, change: &Change) -> String {
             info,
             id,
         } => ("trashed", path, from.as_path(), info.as_path(), *id),
+        Change::Mode { path, id, .. } => ("mode", path, none, none, *id),
     };
     format!(
-        "{}\t{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{mode:o}\n",
+        "{}\t{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{mode}\n",
         if done { "after" } else { "before" },
         encode(path),
         encode(other),
@@ -252,6 +259,15 @@ fn parse(line: &[u8]) -> Option<Record> {
             info,
             id,
         },
+        b"mode" => {
+            let (from, to) = text(mode)?.split_once(',')?;
+            Change::Mode {
+                path,
+                id,
+                from: u32::from_str_radix(from, 8).ok()?,
+                to: u32::from_str_radix(to, 8).ok()?,
+            }
+        }
         _ => return None,
     };
     let done = match when {
@@ -347,7 +363,11 @@ impl Read {
                 }
                 Change::RemovedDir { copy, .. } => Some(copy.as_path()),
                 Change::Trashed { .. } if transfer => None,
-                change => Some(change.path()),
+                change @ (Change::CreatedDir { .. }
+                | Change::Created { .. }
+                | Change::Moved { .. }
+                | Change::Trashed { .. }
+                | Change::Mode { .. }) => Some(change.path()),
             })
             .collect();
         items.len()
@@ -456,6 +476,7 @@ impl Unfinished {
             Some("trash") => "Move to the Trash from",
             Some("put back") => "Put back into",
             Some("undo") => "Undo in",
+            Some("permissions") => "Permissions in",
             _ => "A step in",
         };
         let folder = match &self.folder {
@@ -505,6 +526,35 @@ fn same_item(was: Identity, now: Identity) -> Option<bool> {
     (was.device == now.device || (was.size, was.mtime) == (now.size, now.mtime)).then_some(true)
 }
 
+/// Says which mode the item of a change of permissions has now.
+fn stopped_mode(
+    how: &str,
+    path: &Path,
+    id: Identity,
+    (from, to): (u32, u32),
+    mounts: &[(PathBuf, bool)],
+) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let start = format!("Stopped {how} {}", name.to_string_lossy());
+    if remote(path, mounts) {
+        let path = path.display();
+        return format!("{start}: not checked, it is on a network drive: {path}");
+    }
+    let now = fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| same_item(id, Identity::of(meta)) == Some(true))
+        .map(|meta| meta.mode() & 0o7777);
+    match now {
+        Some(now) if now == to => format!("{start}: its permissions are the new ones ({now:o})"),
+        Some(now) if now == from => format!("{start}: its permissions are the old ones ({now:o})"),
+        Some(now) => format!("{start}: its permissions are {now:o} now"),
+        None => format!(
+            "{start}: it is not known whether {} is the item",
+            path.display()
+        ),
+    }
+}
+
 /// Says where the item of the change, or of the copy begun, is now.
 fn stopped(read: &Read, mounts: &[(PathBuf, bool)]) -> Option<String> {
     let last = read.records.last();
@@ -529,6 +579,10 @@ fn stopped(read: &Read, mounts: &[(PathBuf, bool)]) -> Option<String> {
                 }
                 Change::Trashed { from, path, id, .. } => {
                     (how, Some(from), Some(path), true, Some(*id))
+                }
+                // It does not go anywhere: what counts is the mode it has.
+                Change::Mode { path, id, from, to } => {
+                    return Some(stopped_mode(how, path, *id, (*from, *to), mounts));
                 }
             }
         }
@@ -764,7 +818,9 @@ pub fn prune(folder: &Path, now: SystemTime) {
 fn named(change: &Change) -> Vec<&Path> {
     let path = change.path();
     match change {
-        Change::CreatedDir { .. } | Change::Created { from: None, .. } => vec![path],
+        Change::CreatedDir { .. } | Change::Created { from: None, .. } | Change::Mode { .. } => {
+            vec![path]
+        }
         Change::Created {
             from: Some(from), ..
         }

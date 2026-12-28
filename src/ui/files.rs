@@ -17,6 +17,7 @@ use gpui::{
 
 use super::{Mini, ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, folder_name, item_count};
 use crate::clash::Answers;
+use crate::clipboard::{Clipboard, Content as Found, Event};
 use crate::history::Strip;
 use crate::jobs::{self, Done, How, Jobs};
 use crate::listing::{self, Row};
@@ -37,6 +38,7 @@ const TICK: Duration = Duration::from_millis(100);
 const SHOWN_AFTER: Duration = Duration::from_secs(1);
 /// Miniatures the shelf shows.
 const FAN: usize = 5;
+const NOTHING: &str = "Nothing picked up yet. Ctrl C or Ctrl X picks files up";
 
 /// What a finished step brings back.
 struct Finished {
@@ -106,6 +108,10 @@ enum Closing {
 
 pub(super) struct Files {
     pub(super) shelf: Shelf,
+    /// Files to and from other programs.
+    clipboard: Option<Clipboard>,
+    /// The visit and folder of a paste that waits for the clipboard.
+    pasting: Option<(u64, PathBuf)>,
     jobs: Jobs<Finished>,
     history: Option<Arc<Mutex<History>>>,
     /// The mount points, to tell the line under a drag which drive is which.
@@ -126,6 +132,8 @@ impl Default for Files {
     fn default() -> Self {
         Files {
             shelf: Shelf::default(),
+            clipboard: None,
+            pasting: None,
             jobs: Jobs::default(),
             history: Journal::folder()
                 .ok()
@@ -221,7 +229,7 @@ impl Shell {
     }
 
     /// The selected files, in the order shown.
-    fn selected_files(&self) -> Vec<Item> {
+    pub(super) fn selected_files(&self) -> Vec<Item> {
         let tab = self.tabs.active();
         let Some(Ok(rows)) = tab.rows() else {
             return Vec::new();
@@ -241,12 +249,63 @@ impl Shell {
             return;
         }
         let items = self.selected_files();
+        let paths: Vec<PathBuf> = items.iter().map(|item| item.path.clone()).collect();
         match self.files.shelf.hold(items, mode) {
-            // Text is all GPUI 0.3.0 can put on a Linux clipboard.
-            Some(list) => cx.write_to_clipboard(ClipboardItem::new_string(list)),
+            Some(list) => {
+                let ours = self.files.clipboard.as_mut().filter(|it| it.on());
+                // Without data control, text is all GPUI 0.3.0 can put there.
+                if !ours.is_some_and(|clipboard| clipboard.put(&paths, mode)) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(list));
+                }
+            }
             None => self.say("Select files or folders first", cx),
         }
         cx.notify();
+    }
+
+    /// Connects to the clipboard and hears what it says.
+    pub(super) fn follow_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(clipboard) = Clipboard::start() else {
+            return;
+        };
+        let events = clipboard.events();
+        self.files.clipboard = Some(clipboard);
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let event = events.next().await;
+                let last = event == Event::Off;
+                let told = this.update_in(cx, |this, window, cx| {
+                    this.heard(event, window, cx);
+                });
+                if last || told.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn heard(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Taken { after } => {
+                let clipboard = self.files.clipboard.as_ref();
+                if clipboard.is_some_and(|clipboard| clipboard.newest(after)) {
+                    self.files.shelf.lose();
+                    cx.notify();
+                }
+            }
+            Event::Read(found) => {
+                // Dropped if the view has moved on.
+                let visit = self.tabs.active().visit();
+                if let Some((asked, folder)) = self.files.pasting.take()
+                    && asked == visit
+                    && self.may_edit()
+                {
+                    self.paste_found(found, folder, window, cx);
+                }
+            }
+            Event::Off => self.files.pasting = None,
+        }
     }
 
     pub(super) fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -254,32 +313,94 @@ impl Shell {
             return;
         }
         let folder = self.tabs.active().path().to_path_buf();
-        let text = cx.read_from_clipboard().and_then(|item| item.text());
-        match self.files.shelf.paste(text.as_deref()) {
-            None => self.say("Nothing picked up yet. Ctrl C or Ctrl X picks files up", cx),
-            Some(Paste::Foreign(paths)) => match dnd::paste_rule(&paths, &folder, false) {
-                Ok(how) => {
-                    self.transfer(paths, folder, how, None, Answers::new(), window, cx);
-                }
-                Err(why) => self.say(refusal(why), cx),
-            },
-            Some(Paste::Shelf(held)) => {
-                let moving = held.mode == Mode::Move;
-                let paths: Vec<PathBuf> = held.items.iter().map(|item| item.path.clone()).collect();
-                match dnd::paste_rule(&paths, &folder, moving) {
-                    Ok(how) => {
-                        // Not to be moved twice while the first move runs.
-                        let cut = moving.then(|| {
-                            self.files.shelf.taken();
-                            held
-                        });
-                        self.transfer(paths, folder, how, cut, Answers::new(), window, cx);
-                    }
-                    Err(why) => self.say(refusal(why), cx),
-                }
+        if let Some(clipboard) = self.files.clipboard.as_ref().filter(|it| it.on()) {
+            // One paste at a time: it is answered within seconds.
+            if self.files.pasting.is_some() {
+                return;
+            }
+            if clipboard.read() {
+                self.files.pasting = Some((self.tabs.active().visit(), folder));
+                return;
             }
         }
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        match self.files.shelf.paste(text.as_deref()) {
+            None => self.say(NOTHING, cx),
+            Some(Paste::Foreign(paths)) => self.paste_copies(paths, folder, window, cx),
+            Some(Paste::Shelf(held)) => self.paste_held(held, folder, window, cx),
+        }
         cx.notify();
+    }
+
+    fn paste_found(
+        &mut self,
+        found: Found,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match found {
+            Found::Shelf => match self.files.shelf.held().cloned() {
+                Some(held) => self.paste_held(held, folder, window, cx),
+                None => self.say(NOTHING, cx),
+            },
+            Found::Files {
+                paths,
+                mode: Mode::Copy,
+                ..
+            } => self.paste_copies(paths, folder, window, cx),
+            Found::Files {
+                paths,
+                mode: Mode::Move,
+                id,
+            } => match dnd::paste_rule(&paths, &folder, true) {
+                Ok(how) => match self.files.shelf.foreign_move(id, &paths) {
+                    Some(cut) => {
+                        self.transfer(paths, folder, how, Some(cut), Answers::new(), window, cx);
+                    }
+                    None => self.say("These files are already being moved", cx),
+                },
+                Err(why) => self.say(refusal(why), cx),
+            },
+            Found::Refused(refused) => self.say(refused.message(), cx),
+            Found::Late => self.say("The other program did not give its files", cx),
+        }
+        cx.notify();
+    }
+
+    fn paste_copies(
+        &mut self,
+        paths: Vec<PathBuf>,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match dnd::paste_rule(&paths, &folder, false) {
+            Ok(how) => self.transfer(paths, folder, how, None, Answers::new(), window, cx),
+            Err(why) => self.say(refusal(why), cx),
+        }
+    }
+
+    fn paste_held(
+        &mut self,
+        held: Held,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let moving = held.mode == Mode::Move;
+        let paths: Vec<PathBuf> = held.items.iter().map(|item| item.path.clone()).collect();
+        match dnd::paste_rule(&paths, &folder, moving) {
+            Ok(how) => {
+                // Not to be moved twice while the first move runs.
+                let cut = moving.then(|| {
+                    self.files.shelf.taken();
+                    held
+                });
+                self.transfer(paths, folder, how, cut, Answers::new(), window, cx);
+            }
+            Err(why) => self.say(refusal(why), cx),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -370,6 +491,7 @@ impl Shell {
                     }
                     if changed {
                         this.panels.stale = true;
+                        this.panels.properties_stale();
                         this.read_trash(cx);
                     }
                     this.sync_strip();
@@ -410,6 +532,13 @@ impl Shell {
         self.forget(&done.touched, window, cx);
         // A move that waits for answers keeps the shelf until it has them.
         let cut = match (cut, done.ask.is_some()) {
+            (Some(held), false) if held.from.is_some() => {
+                let id = self.files.shelf.foreign_over(&held, !done.gone.is_empty());
+                if let (Some(id), Some(clipboard)) = (id, &self.files.clipboard) {
+                    clipboard.clear(id);
+                }
+                None
+            }
             (Some(mut held), false) => {
                 held.items.retain(|item| done.left.contains(&item.path));
                 self.files.shelf.give_back(held);
