@@ -23,6 +23,7 @@ mod selection;
 mod shelf;
 mod stage;
 mod tabs;
+mod theme;
 mod title;
 mod ui;
 mod video;
@@ -287,6 +288,7 @@ fn main() {
     if let Some(sample) = &sample {
         args.path = sample.dir().to_path_buf();
     }
+    theme::load();
     application().run(move |cx: &mut App| {
         cx.text_system()
             .add_fonts(vec![

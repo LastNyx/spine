@@ -14,10 +14,7 @@ use gpui::{
 use image::Frame;
 
 use super::files::button;
-use super::{
-    ACCENT, BACKGROUND, DIM, FRAME, ON_ACCENT, RAISED, ROW_GAP, ROW_LEFT, ROW_RIGHT, SELECTED,
-    Shell, Shown, TEXT, folder_name, item_count, picture_view,
-};
+use super::{ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, Shown, folder_name, item_count, picture_view};
 use crate::clash::{self, Ask, Duel, From, Newer, Weight};
 use crate::history::Strip;
 use crate::jobs::{self, How, To};
@@ -26,7 +23,7 @@ use crate::ops::journal::{self, Journal, Unfinished};
 use crate::ops::plan::{Choice, Kind, Mode};
 use crate::ops::trash::{Item, Listing, Trash};
 use crate::shelf::Held;
-use crate::{preview, stage};
+use crate::{preview, stage, theme};
 
 /// The size previews of a clash are decoded to.
 const PREVIEW: (u32, u32) = (480, 320);
@@ -382,13 +379,13 @@ impl Shell {
                                 .gap(px(ROW_GAP))
                                 .pl(px(ROW_LEFT))
                                 .pr(px(ROW_RIGHT))
-                                .when(ix == duel.at(), |d| d.bg(rgb(SELECTED)))
+                                .when(ix == duel.at(), |d| d.bg(rgb(theme::now().selected)))
                                 .child(div().flex_1().min_w_0().truncate().child(plain(&name)))
                                 .child(
                                     div()
                                         .flex_shrink_0()
                                         .text_size(px(13.))
-                                        .text_color(rgb(DIM))
+                                        .text_color(rgb(theme::now().dim))
                                         .child(said_of(duel.pick(ix))),
                                 )
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -443,14 +440,19 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .child(div().truncate().text_color(rgb(DIM)).child(into))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_color(rgb(theme::now().dim))
+                                .child(into),
+                        )
                         .child(
                             div()
                                 .text_size(px(28.))
                                 .font_weight(FontWeight::BOLD)
                                 .child(title),
                         )
-                        .child(div().text_color(rgb(DIM)).child(
+                        .child(div().text_color(rgb(theme::now().dim)).child(
                             "Pick which version stays. A replaced file goes to the Trash. \
                              A file you don't take stays where it was.",
                         )),
@@ -505,7 +507,7 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .text_size(px(28.))
-                    .text_color(rgb(DIM))
+                    .text_color(rgb(theme::now().dim))
                     .child(match look {
                         Look::Coming => "Reading…".to_string(),
                         _ => held_by(side.kind, weight),
@@ -515,7 +517,7 @@ impl Shell {
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .bg(rgb(RAISED))
+                .bg(rgb(theme::now().raised))
                 .child(
                     div()
                         .flex_1()
@@ -534,13 +536,17 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .bg(rgb(if chosen { ACCENT } else { FRAME }))
-                        .text_color(rgb(if chosen {
-                            ON_ACCENT
-                        } else if may {
-                            TEXT
+                        .bg(rgb(if chosen {
+                            theme::now().accent
                         } else {
-                            DIM
+                            theme::now().frame
+                        }))
+                        .text_color(rgb(if chosen {
+                            theme::now().on_accent
+                        } else if may {
+                            theme::now().text
+                        } else {
+                            theme::now().dim
                         }))
                         .child(
                             div()
@@ -640,7 +646,7 @@ impl Shell {
                     div()
                         .flex_shrink_0()
                         .px(px(6.))
-                        .text_color(rgb(DIM))
+                        .text_color(rgb(theme::now().dim))
                         .child("Undone"),
                 );
             }
@@ -655,10 +661,13 @@ impl Shell {
                     .py(px(3.))
                     .whitespace_nowrap()
                     .when(entry.current, |d| {
-                        d.font_weight(FontWeight::BOLD).bg(rgb(FRAME))
+                        d.font_weight(FontWeight::BOLD).bg(rgb(theme::now().frame))
                     })
-                    .when(entry.undone, |d| d.text_color(rgb(DIM)).opacity(0.6))
-                    .hover(|d| d.bg(rgb(SELECTED)))
+                    .when(entry.undone, |d| {
+                        d.text_color(rgb(theme::now().dim))
+                            .opacity(theme::now().undone)
+                    })
+                    .hover(|d| d.bg(rgb(theme::now().selected)))
                     .child(entry.label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.travel(To::At(to), None, Default::default(), window, cx);
@@ -671,7 +680,7 @@ impl Shell {
                 .w_full()
                 .flex()
                 .flex_col()
-                .bg(rgb(RAISED))
+                .bg(rgb(theme::now().raised))
                 .text_size(px(13.))
                 .children(steps)
                 .when(!strip.is_empty(), |d| {
@@ -853,8 +862,8 @@ impl Shell {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .bg(rgb(TEXT))
-                .text_color(rgb(BACKGROUND))
+                .bg(rgb(theme::now().text))
+                .text_color(rgb(theme::now().background))
                 .children(cut_off)
                 .children(reports),
         )
@@ -991,7 +1000,7 @@ impl Shell {
         let note = |text: String| {
             div()
                 .px(px(ROW_LEFT))
-                .text_color(rgb(DIM))
+                .text_color(rgb(theme::now().dim))
                 .child(text)
                 .into_any_element()
         };
@@ -1046,7 +1055,7 @@ impl Shell {
                         .pr(px(ROW_RIGHT))
                         .pb(px(6.))
                         .text_size(px(12.))
-                        .text_color(rgb(DIM))
+                        .text_color(rgb(theme::now().dim))
                         .child(div().flex_1().child("Name"))
                         .child(column(140., "Was in"))
                         .child(column(82., "Deleted")),
@@ -1086,7 +1095,7 @@ impl Shell {
                 .flex_shrink_0()
                 .truncate()
                 .text_size(px(13.))
-                .text_color(rgb(DIM))
+                .text_color(rgb(theme::now().dim))
                 .child(text)
         };
         Some(
@@ -1099,7 +1108,7 @@ impl Shell {
                 .gap(px(ROW_GAP))
                 .pl(px(ROW_LEFT))
                 .pr(px(ROW_RIGHT))
-                .when(picked, |d| d.bg(rgb(SELECTED)))
+                .when(picked, |d| d.bg(rgb(theme::now().selected)))
                 .child(div().flex_1().min_w_0().truncate().child(name))
                 .child(column(140., plain(&was_in)))
                 .child(column(82., deleted_when(&item.deleted, now)))
@@ -1149,8 +1158,8 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .overflow_hidden()
-                .bg(rgb(RAISED))
-                .text_color(rgb(DIM))
+                .bg(rgb(theme::now().raised))
+                .text_color(rgb(theme::now().dim))
                 .children(facts),
         )
     }

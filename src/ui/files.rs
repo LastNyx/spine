@@ -15,10 +15,7 @@ use gpui::{
     Pixels, Point, SharedString, Stateful, Window, div, prelude::*, px, rgb,
 };
 
-use super::{
-    ACCENT, BACKGROUND, DIM, FRAME, Mini, ON_ACCENT, RAISED, ROW_GAP, ROW_LEFT, ROW_RIGHT,
-    SELECTED, Shell, TEXT, folder_name, item_count,
-};
+use super::{Mini, ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, folder_name, item_count};
 use crate::clash::Answers;
 use crate::history::Strip;
 use crate::jobs::{self, Done, How, Jobs};
@@ -31,6 +28,7 @@ use crate::ops::trash::Trash;
 use crate::ops::undo::History;
 use crate::search::Line;
 use crate::shelf::{Held, Item, Paste, Shelf};
+use crate::theme;
 use crate::{dnd, naming, places};
 
 /// How often running steps are looked at.
@@ -202,8 +200,16 @@ pub(super) fn button(
         .py(px(4.))
         .text_size(px(13.))
         .font_weight(gpui::FontWeight::BOLD)
-        .bg(rgb(if on { ACCENT } else { FRAME }))
-        .text_color(rgb(if on { ON_ACCENT } else { TEXT }))
+        .bg(rgb(if on {
+            theme::now().accent
+        } else {
+            theme::now().frame
+        }))
+        .text_color(rgb(if on {
+            theme::now().on_accent
+        } else {
+            theme::now().text
+        }))
         .hover(|d| d.opacity(0.85))
         .child(label)
 }
@@ -650,7 +656,13 @@ impl Shell {
             .filter(|rename| rename.old == name && rename.dir == self.tabs.active().path())?;
         let line = &rename.line;
         let (text, selection) = (line.text(), line.selection());
-        let caret = || div().w(px(1.)).h(px(18.)).flex_shrink_0().bg(rgb(ACCENT));
+        let caret = || {
+            div()
+                .w(px(1.))
+                .h(px(18.))
+                .flex_shrink_0()
+                .bg(rgb(theme::now().accent))
+        };
         let part = |text: &str| div().flex_shrink_0().child(text.to_string());
         let at_start = line.cursor() == selection.start;
         Some(
@@ -662,13 +674,13 @@ impl Shell {
                 .flex()
                 .items_center()
                 .px(px(3.))
-                .bg(rgb(BACKGROUND))
-                .text_color(rgb(TEXT))
+                .bg(rgb(theme::now().background))
+                .text_color(rgb(theme::now().text))
                 // A long name keeps the caret in sight.
                 .when(line.cursor() > 40, |d| d.justify_end())
                 .child(part(&text[..selection.start]))
                 .when(at_start, |d| d.child(caret()))
-                .child(part(&text[selection.clone()]).bg(rgb(SELECTED)))
+                .child(part(&text[selection.clone()]).bg(rgb(theme::now().selected)))
                 .when(!at_start, |d| d.child(caret()))
                 .child(part(&text[selection.end..])),
         )
@@ -827,8 +839,10 @@ impl Shell {
         let (rows_at, outside_at) = (folder.clone(), folder);
         element
             .when(!list, |d| {
-                d.drag_over::<RowDrag>(|style, _, _, _| style.bg(rgb(SELECTED)))
-                    .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(SELECTED)))
+                d.drag_over::<RowDrag>(|style, _, _, _| style.bg(rgb(theme::now().selected)))
+                    .drag_over::<ExternalPaths>(|style, _, _, _| {
+                        style.bg(rgb(theme::now().selected))
+                    })
             })
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<RowDrag>, _, cx| {
@@ -901,8 +915,8 @@ impl Shell {
                 .top(at.y + px(28.))
                 .px(px(10.))
                 .py(px(4.))
-                .bg(rgb(TEXT))
-                .text_color(rgb(BACKGROUND))
+                .bg(rgb(theme::now().text))
+                .text_color(rgb(theme::now().background))
                 .font_weight(gpui::FontWeight::BOLD)
                 .whitespace_nowrap()
                 .child(text),
@@ -938,7 +952,7 @@ impl Shell {
                 .pl(px(ROW_LEFT))
                 .pr(px(ROW_RIGHT))
                 .py(px(10.))
-                .bg(rgb(RAISED))
+                .bg(rgb(theme::now().raised))
                 .child(div().flex().flex_shrink_0().gap(px(2.)).children(minis))
                 .child(div().flex_1().min_w_0().truncate().child(count))
                 .child(button("put-back", "Put back", false).on_click(cx.listener(
@@ -949,7 +963,7 @@ impl Shell {
                 )))
                 .child(
                     button("drop-here", label, can)
-                        .when(!can, |d| d.text_color(rgb(DIM)))
+                        .when(!can, |d| d.text_color(rgb(theme::now().dim)))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.paste(window, cx);
                         })),
@@ -1000,7 +1014,7 @@ impl Shell {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_color(rgb(DIM))
+                        .text_color(rgb(theme::now().dim))
                         .child(facts),
                 )
                 .child(
@@ -1111,7 +1125,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(16.))
-                        .bg(rgb(RAISED))
+                        .bg(rgb(theme::now().raised))
                         .child(text)
                         .child(buttons),
                 ),
