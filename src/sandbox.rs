@@ -3,6 +3,7 @@
 //! and limits on memory, processor time, run time and output. No shell. It
 //! blocks, so call it off the UI thread. No GPUI types.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::path::Path;
@@ -25,6 +26,10 @@ const CPU_SECONDS: u32 = 10;
 const LOOK: Duration = Duration::from_millis(20);
 /// What is kept of what the program complains.
 const COMPLAINT: usize = 4 << 10;
+/// Characters of a complaint that go to the log.
+const LOGGED: usize = 500;
+/// Complaints remembered so as not to log them again.
+const TOLD: usize = 64;
 
 /// Tells a run whether its request is still wanted.
 #[derive(Clone, Default)]
@@ -130,6 +135,44 @@ impl Drop for Slot {
     }
 }
 
+/// The line for the log about a failed `program`, if it was not told before: a
+/// missing library must not pass for a broken file.
+fn news(
+    told: &mut BTreeSet<String>,
+    program: &str,
+    complaint: &str,
+    input: &Path,
+) -> Option<String> {
+    let complaint = complaint.replace(&*input.to_string_lossy(), "the file");
+    let lines: Vec<&str> = complaint
+        .split(char::is_control)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    // Addresses differ from run to run.
+    let mut parts = lines.join("; ");
+    let mut from = 0;
+    while let Some(at) = parts[from..].find("0x").map(|at| from + at + 2) {
+        let digits = parts[at..]
+            .find(|c: char| !c.is_ascii_hexdigit())
+            .unwrap_or(parts.len() - at);
+        parts.replace_range(at..at + digits, "…");
+        from = at;
+    }
+    let said: String = parts.chars().take(LOGGED).collect();
+    let line = format!("{program} failed: {said}");
+    if told.contains(&line) {
+        return None;
+    }
+    if told.len() >= TOLD {
+        told.clear();
+    }
+    told.insert(line.clone());
+    Some(line)
+}
+
+static TOLD_LINES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
 /// Killed and reaped however the run ends, with its whole process group:
 /// while `bwrap` is still setting up, `--die-with-parent` does not hold yet.
 struct Running {
@@ -207,6 +250,8 @@ fn collect<A: AsRef<OsStr>>(
         .args(["--setenv", "HOME", "/tmp"])
         .args(["--ro-bind", "/usr", "/usr"])
         .args(["--ro-bind-try", "/etc/fonts", "/etc/fonts"])
+        // Where Debian and Ubuntu point some libraries through.
+        .args(["--ro-bind-try", "/etc/alternatives", "/etc/alternatives"])
         .args(["--symlink", "usr/lib", "/lib"])
         .args(["--symlink", "usr/lib64", "/lib64"])
         .args(["--symlink", "usr/bin", "/bin"])
@@ -286,13 +331,21 @@ fn collect<A: AsRef<OsStr>>(
     loop {
         if let Some(status) = child.child.try_wait().map_err(failed)? {
             child.reaped = true;
-            return if status.success() {
-                Ok(())
+            if status.success() {
+                return Ok(());
+            }
+            let complaint = String::from_utf8_lossy(&complaint).trim().to_string();
+            let ended = status.to_string();
+            let said = if complaint.is_empty() {
+                &ended
             } else {
-                Err(Error::Failed(
-                    String::from_utf8_lossy(&complaint).trim().to_string(),
-                ))
+                &complaint
             };
+            let mut told = TOLD_LINES.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(line) = news(&mut told, program, said, &input) {
+                log::warn!("{line}");
+            }
+            return Err(Error::Failed(complaint));
         }
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -345,6 +398,61 @@ mod tests {
             call("ls", &[INPUT], temp.dir(), Limits::default()),
             Err(Error::Failed(_))
         ));
+    }
+
+    #[test]
+    fn of_etc_only_the_fonts_and_the_alternatives_are_seen() {
+        let (_temp, input) = sample();
+        let list = |folder| call("ls", &["-A", folder], &input, Limits::default()).unwrap();
+        let there: String = ["alternatives", "fonts"]
+            .into_iter()
+            .filter(|name| Path::new("/etc").join(name).exists())
+            .map(|name| format!("{name}\n"))
+            .collect();
+        assert_eq!(String::from_utf8(list("/etc")).unwrap(), there);
+        // Not on every system.
+        if let Ok(links) = fs::read_dir("/etc/alternatives") {
+            let seen = String::from_utf8(list("/etc/alternatives")).unwrap();
+            assert_eq!(seen.lines().count(), links.count());
+        }
+    }
+
+    #[test]
+    fn a_complaint_is_told_once_in_one_line_without_the_path_of_the_file() {
+        let mut told = BTreeSet::new();
+        let input = Path::new("/home/someone/a film.mp4");
+        let said = "bwrap: Can't find source path /home/someone/a film.mp4\n\n  gone\r\n";
+        let line = "ffprobe failed: bwrap: Can't find source path the file; gone";
+        assert_eq!(
+            news(&mut told, "ffprobe", said, input).as_deref(),
+            Some(line)
+        );
+        assert_eq!(news(&mut told, "ffprobe", said, input), None);
+        // The same words from another program are news.
+        assert!(news(&mut told, "ffmpeg", said, input).is_some());
+        // An address differs each run and does not make it news.
+        let at = |address| format!("[mov @ {address}] moov atom not found");
+        let first = news(&mut told, "ffprobe", &at("0x55d0c1a2"), input);
+        assert_eq!(
+            first.as_deref(),
+            Some("ffprobe failed: [mov @ 0x…] moov atom not found")
+        );
+        assert_eq!(news(&mut told, "ffprobe", &at("0x7f00ffee"), input), None);
+    }
+
+    #[test]
+    fn what_is_told_stays_small() {
+        let mut told = BTreeSet::new();
+        let input = Path::new("/home/someone/file");
+        let long = "é".repeat(COMPLAINT);
+        let line = news(&mut told, "ffprobe", &long, input).unwrap();
+        assert!(line.chars().count() < 600);
+        for number in 0..2 * TOLD {
+            news(&mut told, "ffprobe", &format!("number {number}"), input);
+        }
+        assert!(told.len() <= TOLD);
+        // Full or not, something new is still told.
+        assert!(news(&mut told, "ffmpeg", "libblas.so.3: missing", input).is_some());
     }
 
     #[test]

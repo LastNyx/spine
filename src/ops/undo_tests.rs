@@ -125,6 +125,7 @@ impl World {
         let report = self.history.redo(redo, &self.trash, &control).unwrap();
         let out = &report.outcome;
         assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(out.problems.is_empty(), "{:?}", out.problems);
         asked
     }
 }
