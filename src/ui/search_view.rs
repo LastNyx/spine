@@ -978,6 +978,10 @@ impl EntityInputHandler for Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // No typing goes anywhere while these fill the column.
+        if self.choosing() || self.in_trash() {
+            return;
+        }
         if self.files.rename.is_some() {
             return self.edit_name(window, cx, |line| line.replace(range, text));
         }
@@ -992,6 +996,9 @@ impl EntityInputHandler for Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.choosing() || self.in_trash() {
+            return;
+        }
         if self.files.rename.is_some() {
             return self.edit_name(window, cx, |line| line.mark(range, text, selected));
         }

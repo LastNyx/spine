@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::clash::{Answers, Ask, From};
+use crate::history::label;
 use crate::naming;
-use crate::ops::plan::{Mode, plan};
-use crate::ops::run::run;
-use crate::ops::trash::Trash;
-use crate::ops::undo::History;
-use crate::ops::{Control, Error, Outcome, Problem, ProblemKind, Progress};
+use crate::ops::plan::{Clash, Mode, plan};
+use crate::ops::run::{Report, run};
+use crate::ops::trash::{Item, Trash};
+use crate::ops::undo::{History, Undone, Why};
+use crate::ops::{Change, Control, Error, Outcome, Problem, ProblemKind, Progress};
 
 /// Where a running step is, for the line that shows it.
 #[derive(Debug)]
@@ -198,15 +200,28 @@ pub enum How {
 }
 
 /// What a step left to be told and shown.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct Done {
+    /// What did not go as asked, a line each, with the names.
     pub said: Option<String>,
+    /// Clashes to be answered; nothing was changed for them.
+    pub ask: Option<Box<Ask>>,
     /// Files that are no longer where they were.
     pub gone: Vec<PathBuf>,
     /// Sources of a move that are still there.
     pub left: Vec<PathBuf>,
     /// A file to select once it is listed.
     pub made: Option<PathBuf>,
+}
+
+impl Done {
+    /// Nothing was done, and why.
+    pub fn told(why: impl Into<String>) -> Done {
+        Done {
+            said: Some(why.into()),
+            ..Done::default()
+        }
+    }
 }
 
 /// The longest of the `mounts` that holds `path`.
@@ -252,21 +267,41 @@ fn trouble(problem: &Problem) -> String {
     format!("{} {what}", name_of(&problem.path))
 }
 
-/// The error and the first of the problems, with how many more there are.
-fn said(outcome: &Outcome, first: Option<String>) -> Option<String> {
+/// The error, then `first`, then every problem, a line each.
+fn said(outcome: &Outcome, first: Vec<String>) -> Option<String> {
+    let mut all = lines(outcome);
+    let problems = all.split_off(usize::from(outcome.error.is_some()));
+    all.extend(first);
+    all.extend(problems);
+    (!all.is_empty()).then(|| all.join("\n"))
+}
+
+/// The error and the problems of an outcome, a line each.
+fn lines(outcome: &Outcome) -> Vec<String> {
     let error = outcome.error.as_ref().map(|error| match error {
         Error::Cancelled => "Cancelled; what was done stays".into(),
         error => error.to_string(),
     });
-    let problem = outcome
-        .problems
-        .first()
-        .map(|problem| match outcome.problems.len() - 1 {
-            0 => trouble(problem),
-            more => format!("{}, and {more} more like it", trouble(problem)),
-        });
-    let all: Vec<String> = [error, first, problem].into_iter().flatten().collect();
-    (!all.is_empty()).then(|| all.join(". "))
+    error
+        .into_iter()
+        .chain(outcome.problems.iter().map(trouble))
+        .collect()
+}
+
+fn left_alone(clashes: &[Clash]) -> Vec<String> {
+    clashes
+        .iter()
+        .map(|clash| {
+            let name = name_of(&clash.target);
+            format!("{name} is already there and was left as it is")
+        })
+        .collect()
+}
+
+fn ran(report: &Report) -> Vec<String> {
+    let mut all = lines(&report.outcome);
+    all.extend(left_alone(&report.clashes));
+    all
 }
 
 fn still_there(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -277,13 +312,16 @@ fn gone_from(paths: &[PathBuf]) -> Vec<PathBuf> {
     paths.iter().filter(|path| !there(path)).cloned().collect()
 }
 
-/// Copies or moves `sources` into `folder`. A name that is there stays.
+/// Copies or moves `sources` into `folder`. While a clash has no answer that
+/// still holds, nothing at all is done and the clashes are asked about.
+#[allow(clippy::too_many_arguments)]
 pub fn transfer(
     history: &Mutex<History>,
     sources: &[PathBuf],
     folder: &Path,
     how: How,
     mounts: &[PathBuf],
+    answers: &Answers,
     trash: &Trash,
     control: &Control,
 ) -> Done {
@@ -317,22 +355,40 @@ pub fn transfer(
         Ok(plan) => plan,
         Err(error) => return failed(error),
     };
+    let answered = |clash: &Clash| {
+        answers
+            .get(&clash.source)
+            .filter(|answer| answer.holds(clash))
+    };
+    if plan.clashes.iter().any(|clash| answered(clash).is_none()) {
+        let from = From::Transfer {
+            sources: sources.to_vec(),
+            folder: folder.into(),
+            mode,
+        };
+        return Done {
+            ask: Some(Box::new(Ask::new(from, plan.clashes, answers.clone()))),
+            left: if moving {
+                still_there(sources)
+            } else {
+                Vec::new()
+            },
+            ..Done::default()
+        };
+    }
+    let choices: HashMap<_, _> = plan
+        .clashes
+        .iter()
+        .filter_map(|clash| Some((clash.source.clone(), answered(clash)?.choice)))
+        .collect();
     let started = lock(history).start();
     let journal = match started {
         Ok(journal) => journal,
         Err(error) => return failed(error),
     };
-    // Every clash is left alone until there is a way to choose.
-    let choices = HashMap::new();
     let report = run(&plan, &choices, trash, journal, control);
     lock(history).record(&plan, &choices, &report);
-    let clashes = report.clashes.first().map(|clash| {
-        let name = name_of(&clash.target);
-        match report.clashes.len() - 1 {
-            0 => format!("{name} is already there and was left as it is"),
-            more => format!("{name} and {more} more are already there and were left as they are"),
-        }
-    });
+    let clashes = left_alone(&report.clashes);
     Done {
         said: said(&report.outcome, clashes),
         gone: if moving {
@@ -347,6 +403,128 @@ pub fn transfer(
         },
         // Nothing is selected later, under the hands of who went on working.
         made: None,
+        ask: None,
+    }
+}
+
+/// Where to go in the history.
+#[derive(Clone, Copy, Debug)]
+pub enum To {
+    Undo,
+    Redo,
+    /// So many steps done.
+    At(usize),
+}
+
+fn left_behind(undone: &Undone) -> Vec<String> {
+    let mut all = lines(&undone.outcome);
+    all.extend(undone.left.iter().map(|left| {
+        let name = name_of(&left.path);
+        match &left.why {
+            Why::Changed => format!("{name} changed since and was left as it is"),
+            Why::Missing => format!("{name} is not there any more"),
+            Why::Taken => format!("{name} stays: where it was is in use"),
+            Why::NotEmpty => format!("{name} stays: it holds something now"),
+            Why::Failed(why) => format!("{name} stays: {why}"),
+        }
+    }));
+    all
+}
+
+/// Undoes or does again until `to`, and stops at the first step that does not
+/// go as asked. A step done again that meets a clash without an answer is
+/// asked about first.
+pub fn travel(
+    history: &Mutex<History>,
+    to: To,
+    answers: &Answers,
+    trash: &Trash,
+    control: &Control,
+) -> Done {
+    let mut history = lock(history);
+    let target = match to {
+        To::Undo => history.position().saturating_sub(1),
+        To::Redo => history.position() + 1,
+        To::At(position) => position,
+    };
+    let target = target.min(history.steps().len());
+    let mut told = Vec::new();
+    while history.position() > target {
+        let Some(undone) = history.undo(trash, control) else {
+            break;
+        };
+        told.extend(left_behind(&undone));
+        if !undone.complete() || !told.is_empty() {
+            break;
+        }
+    }
+    while history.position() < target && told.is_empty() {
+        let position = history.position();
+        let what = label(&history.steps()[position].action);
+        let mut redo = match history.prepare_redo(control) {
+            Some(Ok(redo)) => redo,
+            Some(Err(error)) => {
+                told.push(format!("Not done again: {what}: {error}"));
+                break;
+            }
+            None => break,
+        };
+        let mut unanswered = false;
+        for clash in &redo.ask {
+            match answers.get(&clash.source).filter(|a| a.holds(clash)) {
+                Some(answer) => {
+                    redo.choices.insert(clash.source.clone(), answer.choice);
+                }
+                None => unanswered = true,
+            }
+        }
+        if unanswered {
+            let from = From::Redo { position, target };
+            return Done {
+                ask: Some(Box::new(Ask::new(from, redo.ask, answers.clone()))),
+                ..Done::default()
+            };
+        }
+        let Some(report) = history.redo(redo, trash, control) else {
+            break;
+        };
+        told.extend(ran(&report));
+        if history.position() == position {
+            if told.is_empty() {
+                told.push(format!("Nothing changed, so not done again: {what}"));
+            }
+            break;
+        }
+    }
+    Done {
+        said: (!told.is_empty()).then(|| told.join("\n")),
+        ..Done::default()
+    }
+}
+
+/// Puts items of the Trash back, as one step.
+pub fn put_back(
+    history: &Mutex<History>,
+    items: &[Item],
+    trash: &Trash,
+    control: &Control,
+) -> Done {
+    let out = lock(history).restore(items, trash, control);
+    // A name that was taken meanwhile gets a number, which is to be told.
+    let renamed = out.changes.iter().filter_map(|change| {
+        let Change::Moved { from, path, .. } = change else {
+            return None;
+        };
+        let item = items.iter().find(|item| item.file == *from)?;
+        (item.original != *path).then(|| {
+            let (was, now) = (name_of(&item.original), name_of(path));
+            format!("{was} was put back as {now}: the name was taken")
+        })
+    });
+    let renamed = renamed.collect();
+    Done {
+        said: said(&out, renamed),
+        ..Done::default()
     }
 }
 
@@ -363,12 +541,12 @@ pub fn rename(history: &Mutex<History>, from: &Path, name: &str, control: &Contr
     let out = lock(history).rename(from, OsStr::new(name), control);
     if out.changes.is_empty() {
         return Done {
-            said: said(&out, None),
+            said: said(&out, Vec::new()),
             ..Done::default()
         };
     }
     Done {
-        said: said(&out, None),
+        said: said(&out, Vec::new()),
         gone: vec![from.into()],
         made: Some(from.with_file_name(name)),
         ..Done::default()
@@ -384,7 +562,7 @@ pub fn new_folder(history: &Mutex<History>, folder: &Path, control: &Control) ->
             continue;
         }
         return Done {
-            said: said(&out, None),
+            said: said(&out, Vec::new()),
             made: (!out.changes.is_empty()).then_some(path),
             ..Done::default()
         };
@@ -400,7 +578,7 @@ pub fn trash(
 ) -> Done {
     let out = lock(history).trash(paths, trash, control);
     Done {
-        said: said(&out, None),
+        said: said(&out, Vec::new()),
         gone: gone_from(paths),
         ..Done::default()
     }
@@ -409,6 +587,8 @@ pub fn trash(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clash::Duel;
+    use crate::ops::plan::Choice;
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::sync::mpsc;
@@ -521,26 +701,190 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_move_leaves_a_name_that_is_there_and_says_so() {
-        let t = Temp::new();
-        let (a, b) = (t.file("from/a", "new a"), t.file("from/b", "new b"));
-        t.file("to/b", "old b");
-        let done = transfer(
-            &t.history(),
-            &[a.clone(), b.clone()],
+    /// Every entry below `path` with what it holds.
+    fn tree(path: &Path) -> Vec<(PathBuf, String)> {
+        let mut all = Vec::new();
+        for entry in fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                all.push((path.clone(), String::new()));
+                all.extend(tree(&path));
+            } else {
+                all.push((path.clone(), fs::read_to_string(&path).unwrap()));
+            }
+        }
+        all.sort();
+        all
+    }
+
+    fn move_with(t: &Temp, history: &Mutex<History>, answers: &Answers) -> Done {
+        transfer(
+            history,
+            &[t.at("from/a"), t.at("from/b")],
             &t.at("to"),
             How::Move,
             &[],
+            answers,
             &t.trash(),
             &Control::default(),
+        )
+    }
+
+    #[test]
+    fn a_clash_is_asked_about_and_until_then_nothing_changes() {
+        let t = Temp::new();
+        t.file("from/a", "new a");
+        t.file("from/b", "new b");
+        t.file("to/b", "old b");
+        let before = tree(&t.0);
+        let history = t.history();
+        let done = move_with(&t, &history, &Answers::new());
+        let duel = Duel::new(*done.ask.unwrap());
+        assert_eq!(duel.left(), 1);
+        assert_eq!(done.left.len(), 2);
+        // Escape: the question is dropped, with or without choices made.
+        drop(duel);
+        assert_eq!(tree(&t.0), before);
+        assert!(history.lock().unwrap().steps().is_empty());
+    }
+
+    #[test]
+    fn answered_clashes_run_and_a_version_that_changed_is_asked_again() {
+        let t = Temp::new();
+        t.file("from/a", "new a");
+        t.file("from/b", "new b");
+        t.file("to/b", "old b");
+        let history = t.history();
+        let mut duel = Duel::new(*move_with(&t, &history, &Answers::new()).ask.unwrap());
+        assert!(duel.choose(Choice::Take));
+        let answers = duel.answers().unwrap();
+        t.file("to/b", "written meanwhile");
+        let again = move_with(&t, &history, &answers);
+        assert_eq!(Duel::new(*again.ask.unwrap()).left(), 1);
+        assert!(t.at("from/a").exists());
+
+        let mut duel = Duel::new(*move_with(&t, &history, &answers).ask.unwrap());
+        duel.choose(Choice::Take);
+        let done = move_with(&t, &history, &duel.answers().unwrap());
+        assert_eq!((done.said, done.left), (None, Vec::new()));
+        assert_eq!(fs::read_to_string(t.at("to/b")).unwrap(), "new b");
+        assert_eq!(history.lock().unwrap().steps().len(), 1);
+    }
+
+    #[test]
+    fn travel_goes_to_a_position_and_back_and_asks_for_new_clashes() {
+        let t = Temp::new();
+        let a = t.file("from/a", "new a");
+        fs::create_dir(t.at("to")).unwrap();
+        let history = t.history();
+        let control = Control::default();
+        let trash = t.trash();
+        new_folder(&history, &t.0, &control);
+        transfer(
+            &history,
+            std::slice::from_ref(&a),
+            &t.at("to"),
+            How::Copy,
+            &[],
+            &Answers::new(),
+            &trash,
+            &control,
         );
-        assert_eq!(done.gone, [a]);
-        assert_eq!(done.left, std::slice::from_ref(&b));
-        assert!(done.said.unwrap().contains("already"));
-        assert_eq!(fs::read_to_string(t.at("to/a")).unwrap(), "new a");
-        assert_eq!(fs::read_to_string(t.at("to/b")).unwrap(), "old b");
-        assert_eq!(fs::read_to_string(b).unwrap(), "new b");
+        let go = |to, answers: &Answers| travel(&history, to, answers, &trash, &control);
+        assert_eq!(go(To::At(0), &Answers::new()).said, None);
+        assert!(!t.at("to/a").exists() && !t.at("New folder").exists());
+        t.file("to/a", "in the way");
+        let done = go(To::At(2), &Answers::new());
+        assert_eq!(history.lock().unwrap().position(), 1);
+        let ask = *done.ask.unwrap();
+        assert!(matches!(
+            ask.from,
+            From::Redo {
+                position: 1,
+                target: 2
+            }
+        ));
+        let mut duel = Duel::new(ask);
+        duel.choose(Choice::Both);
+        let done = go(To::At(2), &duel.answers().unwrap());
+        assert_eq!((done.said, done.ask.is_none()), (None, true));
+        assert_eq!(fs::read_to_string(t.at("to/a (2)")).unwrap(), "new a");
+        assert_eq!(history.lock().unwrap().position(), 2);
+    }
+
+    #[test]
+    fn an_undo_names_every_file_it_leaves() {
+        let t = Temp::new();
+        let names = ["a", "b", "c"];
+        let sources: Vec<_> = names.iter().map(|n| t.file(n, n)).collect();
+        fs::create_dir(t.at("to")).unwrap();
+        let history = t.history();
+        let (control, trash) = (Control::default(), t.trash());
+        transfer(
+            &history,
+            &sources,
+            &t.at("to"),
+            How::Copy,
+            &[],
+            &Answers::new(),
+            &trash,
+            &control,
+        );
+        for name in names {
+            t.file(&format!("to/{name}"), "edited since");
+        }
+        let done = travel(&history, To::Undo, &Answers::new(), &trash, &control);
+        let said = done.said.unwrap();
+        assert_eq!(said.lines().count(), 3);
+        for name in names {
+            assert!(said.contains(&format!("{name} changed since")), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_put_back_is_a_step_that_undoes_to_a_listed_trash_item() {
+        let t = Temp::new();
+        let a = t.file("in/a", "a");
+        let history = t.history();
+        let (control, trashed) = (Control::default(), t.trash());
+        trash(&history, std::slice::from_ref(&a), &trashed, &control);
+        let items = trashed.list().items;
+        assert_eq!(put_back(&history, &items, &trashed, &control).said, None);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a");
+        let go = |to| travel(&history, to, &Answers::new(), &trashed, &control);
+        // A cancelled undo leaves the step done, to be undone later.
+        let cancelled = Control::default();
+        cancelled.cancel();
+        travel(&history, To::Undo, &Answers::new(), &trashed, &cancelled);
+        assert!(a.exists());
+        assert_eq!(history.lock().unwrap().position(), 2);
+        for _ in 0..2 {
+            assert_eq!(go(To::Undo).said, None);
+            assert!(!a.exists());
+            // In the Trash again, where it can be seen.
+            let listed = trashed.list().items;
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].original, a);
+            assert_eq!(go(To::Redo).said, None);
+            assert!(a.exists() && trashed.list().items.is_empty());
+        }
+        // Back past the put back and the step that trashed it.
+        assert_eq!(go(To::At(0)).said, None);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a");
+        assert!(trashed.list().items.is_empty());
+    }
+
+    #[test]
+    fn a_put_back_beside_a_taken_name_says_which() {
+        let t = Temp::new();
+        let a = t.file("a", "a");
+        let history = t.history();
+        let (control, trashed) = (Control::default(), t.trash());
+        trash(&history, std::slice::from_ref(&a), &trashed, &control);
+        t.file("a", "another");
+        let done = put_back(&history, &trashed.list().items, &trashed, &control);
+        assert!(done.said.unwrap().contains("put back as a (2)"));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "another");
     }
 
     #[test]
@@ -558,6 +902,7 @@ mod tests {
                 &t.at("to"),
                 How::Drag,
                 mounts,
+                &Answers::new(),
                 &t.trash(),
                 &Control::default(),
             )
@@ -583,6 +928,7 @@ mod tests {
             &t.at("to"),
             How::Move,
             &[],
+            &Answers::new(),
             &t.trash(),
             &control,
         );

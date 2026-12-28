@@ -1,6 +1,7 @@
 //! The window's views.
 
 mod files;
+mod panels;
 mod search_view;
 
 use std::cell::RefCell;
@@ -25,6 +26,7 @@ use crate::bench::{
     open_bench_frame, search_bench_frame, select_bench_frame, stage_bench_frame,
 };
 use crate::index::library::Service;
+use crate::jobs::To;
 use crate::listing::{Date, Key, Row, Stat};
 use crate::mosaic::{self, Choosing, Content, Face, Folder, Made, Previews, Scan, Tile, Wanted};
 use crate::ops::plan::Mode;
@@ -37,6 +39,7 @@ use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
 use crate::{Args, archive, dnd, frame, listing, open, preview, stage, title, video, watch};
 use files::{Files, RowDrag};
+use panels::Panels;
 use search_view::How;
 
 const BACKGROUND: u32 = 0x0a0a0b;
@@ -402,6 +405,8 @@ enum Command {
     Rename,
     NewFolder,
     Trash,
+    Undo,
+    Redo,
 }
 
 impl Command {
@@ -416,6 +421,8 @@ impl Command {
                 | Command::Rename
                 | Command::NewFolder
                 | Command::Trash
+                | Command::Undo
+                | Command::Redo
         )
     }
 }
@@ -428,6 +435,8 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
         (true, false, "x") if !shift => Command::Cut,
         (true, false, "v") if !shift => Command::Paste,
         (true, false, "n") if shift => Command::NewFolder,
+        (true, false, "z") if shift => Command::Redo,
+        (true, false, "z") => Command::Undo,
         (false, false, "f2") if !shift => Command::Rename,
         // With shift it would ask for a delete for good, which there is not.
         (false, false, "delete") if !shift => Command::Trash,
@@ -472,6 +481,8 @@ pub struct Shell {
     focus: FocusHandle,
     /// The shelf, the rename field and the running steps.
     files: Files,
+    /// The strip, the reports, the clash choosing and the Trash view.
+    panels: Panels,
     pub(crate) stage: Stage<Shown>,
     travel: Travel,
     /// The wheel over a PDF on the stage.
@@ -584,6 +595,7 @@ impl Shell {
             shown: None,
             focus,
             files: Files::default(),
+            panels: Panels::default(),
             stage: Stage::default(),
             travel: Travel::default(),
             wheel: Wheel::default(),
@@ -814,7 +826,8 @@ impl Shell {
 
     /// The column of places, the one holding the open folder in bold.
     fn places_column(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let current = places::current(&self.places, self.tabs.active().path());
+        let current =
+            places::current(&self.places, self.tabs.active().path()).filter(|_| !self.in_trash());
         let first_drive = self.places.iter().position(|place| place.drive);
         let mut column = div()
             .id("places")
@@ -879,7 +892,24 @@ impl Shell {
                 }));
             column = column.child(self.drop_target(row, target, false, cx));
         }
-        column
+        let in_trash = self.in_trash();
+        column.child(
+            div()
+                .id("trash-place")
+                .min_h(px(28.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .mt(px(16.))
+                .text_color(rgb(if in_trash { TEXT } else { DIM }))
+                .when(in_trash, |d| d.font_weight(FontWeight::BOLD))
+                .hover(|d| d.text_color(rgb(TEXT)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.open_trash(window, cx)),
+                )
+                .child("Trash"),
+        )
     }
 
     /// Reads, off the UI thread, every folder the tabs have asked for, and then
@@ -2338,6 +2368,7 @@ impl Shell {
         change: impl FnOnce(&mut Tabs),
     ) {
         self.leave_search();
+        self.leave_trash();
         self.end_rename(window, cx);
         self.save_scroll();
         change(&mut self.tabs);
@@ -2445,13 +2476,20 @@ impl Shell {
             Command::ToggleHidden => self.change(window, cx, Tabs::toggle_hidden),
             // The tab's own task does the reading.
             Command::Reload => self.tabs.reload(),
-            Command::Search => self.open_search(cx),
+            Command::Search => {
+                self.leave_trash();
+                self.open_search(cx);
+            }
             Command::Copy => self.pick_up(Mode::Copy, cx),
             Command::Cut => self.pick_up(Mode::Move, cx),
             Command::Paste => self.paste(window, cx),
             Command::Rename => self.start_rename(window, cx),
             Command::NewFolder => self.make_folder(window, cx),
             Command::Trash => self.trash_selection(window, cx),
+            // While a name is searched for, these are not about files.
+            Command::Undo | Command::Redo if self.searching => {}
+            Command::Undo => self.travel(To::Undo, None, Default::default(), window, cx),
+            Command::Redo => self.travel(To::Redo, None, Default::default(), window, cx),
         }
     }
 
@@ -2463,6 +2501,15 @@ impl Shell {
             if key == "escape" {
                 self.stay_open(cx);
             }
+            cx.stop_propagation();
+            return;
+        }
+        if self.choosing() {
+            self.duel_key(key, held, event.is_held, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.in_trash() && self.trash_key(key, held, cx) {
             cx.stop_propagation();
             return;
         }
@@ -2967,6 +3014,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.restore_scroll();
         self.sync_files(window, cx);
+        self.sync_looks(window, cx);
         // A folder that was left gets no more small versions made.
         self.warm.open(self.tabs.active().visit());
         self.sync_stage(window, cx);
@@ -3021,7 +3069,7 @@ impl Render for Shell {
             this.run(Command::Forward, window, cx);
         });
         let column = div().id("column").flex_1().min_h_0().child(list);
-        let column = if results || self.generated.is_some() {
+        let column = if results || self.generated.is_some() || self.in_trash() {
             column
         } else {
             let folder = self.tabs.active().path().to_path_buf();
@@ -3062,18 +3110,26 @@ impl Render for Shell {
                             .flex_shrink_0()
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .pt(px(20.))
-                                    .pl(px(ROW_LEFT))
-                                    .pr(px(ROW_RIGHT))
-                                    .child(crumbs)
-                                    .child(title),
-                            )
-                            .child(columns)
-                            .child(column)
-                            .children(self.steps_view(cx))
-                            .children(self.shelf_view(cx))
+                            .map(|d| {
+                                if let Some(duel) = self.duel_column(cx) {
+                                    d.child(div().flex_1().min_h_0().child(duel))
+                                } else if let Some(trash) = self.trash_column(cx) {
+                                    d.child(div().flex_1().min_h_0().child(trash))
+                                } else {
+                                    d.child(
+                                        div()
+                                            .pt(px(20.))
+                                            .pl(px(ROW_LEFT))
+                                            .pr(px(ROW_RIGHT))
+                                            .child(crumbs)
+                                            .child(title),
+                                    )
+                                    .child(columns)
+                                    .child(column)
+                                }
+                            })
+                            .children(self.reports_view(cx))
+                            .children(self.shelf_view(cx).filter(|_| !self.choosing()))
                             .children(self.message.clone().map(|message| {
                                 div()
                                     .flex_shrink_0()
@@ -3085,8 +3141,17 @@ impl Render for Shell {
                                     .child(message)
                             })),
                     )
-                    .child(self.stage_area(window, cx)),
+                    .map(|d| {
+                        if let Some(duel) = self.duel_stage(window, cx) {
+                            d.child(duel)
+                        } else if let Some(trash) = self.trash_stage() {
+                            d.child(trash)
+                        } else {
+                            d.child(self.stage_area(window, cx))
+                        }
+                    }),
             )
+            .children(self.strip_view(cx))
             .children(self.drag_line(window))
             .children(self.close_question(cx))
             // Last, so that it lies over everything.

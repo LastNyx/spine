@@ -1,7 +1,9 @@
 mod archive;
 mod bench;
+mod clash;
 mod dnd;
 mod frame;
+mod history;
 mod index;
 mod jobs;
 mod listing;

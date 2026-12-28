@@ -18,6 +18,8 @@ use super::{
     ACCENT, BACKGROUND, DIM, FRAME, Mini, ON_ACCENT, RAISED, ROW_GAP, ROW_LEFT, ROW_RIGHT,
     SELECTED, Shell, TEXT, folder_name, item_count,
 };
+use crate::clash::Answers;
+use crate::history::Strip;
 use crate::jobs::{self, Done, How, Jobs};
 use crate::listing::{self, Row};
 use crate::mosaic::Content;
@@ -128,6 +130,27 @@ impl Default for Files {
     }
 }
 
+impl Files {
+    /// The steps as the strip shows them; `None` while a step holds them.
+    pub(super) fn strip(&self) -> Option<Strip> {
+        let history = self.history.as_ref()?;
+        match history.try_lock() {
+            Ok(history) => Some(Strip::of(&history)),
+            Err(std::sync::TryLockError::Poisoned(held)) => Some(Strip::of(&held.into_inner())),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// No step runs, waits or is still to be told.
+    pub(super) fn idle(&self) -> bool {
+        self.jobs.idle()
+    }
+
+    pub(super) fn mounts(&self) -> &[PathBuf] {
+        &self.mounts
+    }
+}
+
 /// The mount points. Not for the UI thread.
 fn mounts() -> Vec<PathBuf> {
     let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
@@ -152,7 +175,11 @@ fn refusal(refusal: dnd::Refusal) -> &'static str {
     }
 }
 
-fn button(id: impl Into<SharedString>, label: &'static str, on: bool) -> Stateful<gpui::Div> {
+pub(super) fn button(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    on: bool,
+) -> Stateful<gpui::Div> {
     div()
         .id(gpui::ElementId::Name(id.into()))
         .flex_shrink_0()
@@ -169,7 +196,7 @@ fn button(id: impl Into<SharedString>, label: &'static str, on: bool) -> Statefu
 impl Shell {
     /// Whether the list shows real files of one folder.
     fn may_edit(&self) -> bool {
-        !self.searching && self.generated.is_none()
+        !self.searching && self.generated.is_none() && !self.in_trash() && !self.choosing()
     }
 
     /// The selected files, in the order shown.
@@ -210,7 +237,9 @@ impl Shell {
         match self.files.shelf.paste(text.as_deref()) {
             None => self.say("Nothing picked up yet. Ctrl C or Ctrl X picks files up", cx),
             Some(Paste::Foreign(paths)) => match dnd::rule(&paths, &folder, true, false, false) {
-                Ok(how) => self.transfer(paths, folder, how, None, window, cx),
+                Ok(how) => {
+                    self.transfer(paths, folder, how, None, Answers::new(), window, cx);
+                }
                 Err(why) => self.say(refusal(why), cx),
             },
             Some(Paste::Shelf(held)) => {
@@ -223,7 +252,7 @@ impl Shell {
                             self.files.shelf.taken();
                             held
                         });
-                        self.transfer(paths, folder, how, cut, window, cx);
+                        self.transfer(paths, folder, how, cut, Answers::new(), window, cx);
                     }
                     Err(why) => self.say(refusal(why), cx),
                 }
@@ -232,12 +261,14 @@ impl Shell {
         cx.notify();
     }
 
-    fn transfer(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn transfer(
         &mut self,
         sources: Vec<PathBuf>,
         folder: PathBuf,
         how: How,
         cut: Option<Held>,
+        answers: Answers,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -257,7 +288,10 @@ impl Shell {
             cx,
             move |history, control| match Trash::from_env() {
                 Ok(trash) => {
-                    jobs::transfer(history, &sources, &folder, how, &mounts(), &trash, control)
+                    let mounts = mounts();
+                    jobs::transfer(
+                        history, &sources, &folder, how, &mounts, &answers, &trash, control,
+                    )
                 }
                 Err(error) => Done {
                     said: Some(format!("The Trash is not there: {error}")),
@@ -270,7 +304,7 @@ impl Shell {
 
     /// Does `work` off the UI thread, after the steps before it on `lane`.
     #[allow(clippy::too_many_arguments)]
-    fn queue(
+    pub(super) fn queue(
         &mut self,
         lane: PathBuf,
         name: String,
@@ -309,8 +343,13 @@ impl Shell {
                     let finished = this.files.jobs.take_done();
                     let changed = !finished.is_empty();
                     for step in finished {
-                        this.finished(step, cx);
+                        this.finished(step, window, cx);
                     }
+                    if changed {
+                        this.panels.stale = true;
+                        this.read_trash(cx);
+                    }
+                    this.sync_strip();
                     let slow = this.files.jobs.running();
                     if changed || slow.iter().any(|step| step.running >= SHOWN_AFTER) {
                         cx.notify();
@@ -336,7 +375,7 @@ impl Shell {
         .detach();
     }
 
-    fn finished(&mut self, step: Finished, cx: &mut Context<Self>) {
+    fn finished(&mut self, step: Finished, window: &mut Window, cx: &mut Context<Self>) {
         let Finished {
             done,
             cut,
@@ -344,10 +383,15 @@ impl Shell {
             name_it,
         } = step;
         self.files.shelf.gone(&done.gone);
-        if let Some(mut held) = cut {
-            held.items.retain(|item| done.left.contains(&item.path));
-            self.files.shelf.give_back(held);
-        }
+        // A move that waits for answers keeps the shelf until it has them.
+        let cut = match (cut, done.ask.is_some()) {
+            (Some(mut held), false) => {
+                held.items.retain(|item| done.left.contains(&item.path));
+                self.files.shelf.give_back(held);
+                None
+            }
+            (cut, _) => cut,
+        };
         if let Some(path) = done.made {
             self.files.select = Some(Select {
                 visit,
@@ -357,11 +401,14 @@ impl Shell {
             });
         }
         // Who waited to close must still be told what went wrong.
-        if done.said.is_some() && self.files.closing == Closing::Waiting {
+        let open = done.said.is_some() || done.ask.is_some();
+        if open && self.files.closing == Closing::Waiting {
             self.files.closing = Closing::No;
         }
-        if let Some(said) = done.said {
-            self.say(&said, cx);
+        // Stays until dismissed: never only a message that fades.
+        self.panels.reports.extend(done.said);
+        if let Some(ask) = done.ask {
+            self.ask(ask, cut, window, cx);
         }
         cx.notify();
     }
@@ -663,12 +710,16 @@ impl Shell {
     ) {
         self.files.over = None;
         self.files.over_list = None;
-        if self.generated.is_some() || sources.is_empty() {
+        let onto_hidden =
+            (self.in_trash() || self.choosing()) && folder == self.tabs.active().path();
+        if self.generated.is_some() || onto_hidden || sources.is_empty() {
             return;
         }
         let keys = window.modifiers();
         match dnd::rule(&sources, &folder, outside, keys.control, keys.shift) {
-            Ok(how) => self.transfer(sources, folder, how, None, window, cx),
+            Ok(how) => {
+                self.transfer(sources, folder, how, None, Answers::new(), window, cx);
+            }
             // Let go where it was picked up: nothing to tell.
             Err(dnd::Refusal::AlreadyThere | dnd::Refusal::Itself) => {}
             Err(why) => self.say(refusal(why), cx),
@@ -886,16 +937,16 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap(px(ROW_GAP))
-                .pl(px(ROW_LEFT))
-                .pr(px(ROW_RIGHT))
-                .py(px(6.))
-                .text_size(px(13.))
+                .px(px(ROW_LEFT))
+                .py(px(4.))
+                .child(div().min_w_0().truncate().child(step.name))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(div().truncate().child(step.name))
-                        .child(div().truncate().text_color(rgb(DIM)).child(facts)),
+                        .truncate()
+                        .text_color(rgb(DIM))
+                        .child(facts),
                 )
                 .child(
                     button(format!("pause-{id}"), pause, false).on_click(cx.listener(

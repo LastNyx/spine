@@ -666,7 +666,7 @@ fn make_parents(item: &Item, out: &mut Outcome) -> Result<(), Error> {
     Ok(())
 }
 
-fn put_back(item: &Item, control: &Control, out: &mut Outcome) -> Result<(), Error> {
+pub(super) fn put_back(item: &Item, control: &Control, out: &mut Outcome) -> Result<(), Error> {
     control.checkpoint()?;
     control.expect(1, 0);
     let meta = lstat(&item.file)?;

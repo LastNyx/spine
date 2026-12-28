@@ -1,0 +1,1071 @@
+//! What the window shows about steps: the clash choosing, the history strip,
+//! the reports and the Trash. No disk is read or written on the UI thread.
+
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gpui::{
+    ClickEvent, Context, FontWeight, Modifiers, RenderImage, ScrollHandle, ScrollStrategy,
+    SharedString, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
+};
+use image::Frame;
+
+use super::files::button;
+use super::{
+    ACCENT, BACKGROUND, DIM, FRAME, ON_ACCENT, RAISED, ROW_GAP, ROW_LEFT, ROW_RIGHT, SELECTED,
+    Shell, Shown, TEXT, folder_name, item_count, picture_view,
+};
+use crate::clash::{self, Ask, Duel, From, Newer, Weight};
+use crate::history::Strip;
+use crate::jobs::{self, How, To};
+use crate::listing::{self, Date};
+use crate::ops::plan::{Choice, Kind, Mode};
+use crate::ops::trash::{Item, Listing, Trash};
+use crate::shelf::Held;
+use crate::{preview, stage};
+
+/// The size previews of a clash are decoded to.
+const PREVIEW: (u32, u32) = (480, 320);
+const TEXT_LINES: usize = 10;
+
+/// What one version of a clash looks like.
+pub(super) enum Look {
+    Coming,
+    Picture(Shown),
+    Text(Vec<String>),
+    /// Its size says what there is to say.
+    Plain,
+}
+
+/// A clash being chosen about.
+pub(super) struct Choosing {
+    duel: Duel,
+    /// The shelf a move was made from, given back if nothing is done.
+    cut: Option<Held>,
+    /// The clash the looks are of, and the one here and the new one.
+    looked: Option<usize>,
+    looks: [Look; 2],
+}
+
+#[derive(Default)]
+pub(super) struct TrashView {
+    /// `None` until read.
+    listing: Option<Result<Arc<Listing>, String>>,
+    picked: HashSet<usize>,
+    cursor: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Panels {
+    pub(super) strip: Strip,
+    /// The history moved on since `strip` was taken.
+    pub(super) stale: bool,
+    pub(super) reports: Vec<String>,
+    choosing: Option<Choosing>,
+    /// Clashes of other steps, to be asked after this one.
+    asks: VecDeque<(Box<Ask>, Option<Held>)>,
+    trash: Option<TrashView>,
+    /// Reads of the Trash started, so that only the latest is shown.
+    reads: u64,
+    looks_asked: u64,
+    strip_scroll: ScrollHandle,
+    duel_scroll: UniformListScrollHandle,
+    trash_scroll: UniformListScrollHandle,
+}
+
+fn now() -> Option<Date> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    Date::local(now.as_secs() as i64)
+}
+
+/// The day and the time, for telling two versions apart.
+fn stamp(then: Date, now: Option<Date>) -> String {
+    let time = format!("{:02}:{:02}", then.hour, then.minute);
+    match now.map(|now| listing::format_date(then, now)) {
+        Some(day) if day != time => format!("{day}, {time}"),
+        _ => time,
+    }
+}
+
+/// `DeletionDate` as the date columns show it, or as written.
+fn deleted_when(written: &str, now: Option<Date>) -> String {
+    let number = |at: std::ops::Range<usize>| written.get(at)?.parse::<u32>().ok();
+    let date = (|| {
+        Some(Date {
+            year: number(0..4)? as i32,
+            month: number(5..7)?,
+            day: number(8..10)?,
+            hour: number(11..13)?,
+            minute: number(14..16)?,
+        })
+    })();
+    match (date, now) {
+        (Some(date), Some(now)) => listing::format_date(date, now),
+        _ => written.into(),
+    }
+}
+
+fn plain(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
+fn held_by(kind: Kind, weight: Weight) -> String {
+    let size = listing::format_size(weight.bytes);
+    match kind {
+        Kind::Folder => format!("Folder, {}, {size}", item_count(weight.items as usize)),
+        Kind::Link => "Link".into(),
+        _ => size,
+    }
+}
+
+fn said_of(choice: Option<Choice>) -> &'static str {
+    match choice {
+        None => "Not decided",
+        Some(Choice::Keep) => "Keeping the one here",
+        Some(Choice::Take) => "Taking the new one",
+        Some(Choice::Both) => "Keeping both",
+    }
+}
+
+/// Blocks: not for the UI thread.
+fn look_at(path: &Path, kind: Kind, cache: &Path) -> Look {
+    if kind != Kind::File {
+        return Look::Plain;
+    }
+    if stage::has_picture(path) {
+        return match preview::thumb(path, PREVIEW, cache) {
+            Ok(pixels) => {
+                let image = RenderImage::new(vec![Frame::new(pixels)]);
+                Look::Picture((Arc::new(image), false))
+            }
+            Err(_) => Look::Plain,
+        };
+    }
+    preview::read_text(path).map_or(Look::Plain, |mut lines| {
+        lines.truncate(TEXT_LINES);
+        Look::Text(lines)
+    })
+}
+
+impl Shell {
+    pub(super) fn choosing(&self) -> bool {
+        self.panels.choosing.is_some()
+    }
+
+    pub(super) fn in_trash(&self) -> bool {
+        self.panels.trash.is_some()
+    }
+
+    /// Takes a question of a step: it is asked now, or after the one on show.
+    pub(super) fn ask(
+        &mut self,
+        ask: Box<Ask>,
+        cut: Option<Held>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.panels.asks.push_back((ask, cut));
+        self.next_ask(window, cx);
+    }
+
+    fn next_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panels.choosing.is_some() {
+            return;
+        }
+        let Some((ask, cut)) = self.panels.asks.pop_front() else {
+            return;
+        };
+        self.end_rename(window, cx);
+        self.panels.choosing = Some(Choosing {
+            duel: Duel::new(*ask),
+            cut,
+            looked: None,
+            looks: [Look::Plain, Look::Plain],
+        });
+        self.panels.duel_scroll = UniformListScrollHandle::new();
+        cx.notify();
+    }
+
+    fn drop_looks(looks: [Look; 2], window: &mut Window, cx: &mut Context<Self>) {
+        for look in looks {
+            if let Look::Picture((image, _)) = look {
+                cx.drop_image(image, Some(window));
+            }
+        }
+    }
+
+    /// Before a frame: reads the two versions of the clash looked at.
+    pub(super) fn sync_looks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cache = self.cache_home.clone();
+        let Some(choosing) = &mut self.panels.choosing else {
+            return;
+        };
+        let at = choosing.duel.at();
+        if choosing.looked == Some(at) {
+            return;
+        }
+        let Some(clash) = choosing.duel.ask.clashes.get(at) else {
+            return;
+        };
+        choosing.looked = Some(at);
+        let old = (clash.target.clone(), clash.old.kind);
+        let new = (clash.source.clone(), clash.new.kind);
+        let before = std::mem::replace(&mut choosing.looks, [Look::Coming, Look::Coming]);
+        self.panels.looks_asked += 1;
+        let asked = self.panels.looks_asked;
+        Self::drop_looks(before, window, cx);
+        let read = cx.background_spawn(async move {
+            [
+                look_at(&old.0, old.1, &cache),
+                look_at(&new.0, new.1, &cache),
+            ]
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let looks = read.await;
+            this.update_in(cx, |this, window, cx| {
+                match &mut this.panels.choosing {
+                    Some(choosing) if this.panels.looks_asked == asked => {
+                        choosing.looks = looks;
+                    }
+                    // The view has moved on.
+                    _ => Self::drop_looks(looks, window, cx),
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    fn duel(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Duel)) {
+        if let Some(choosing) = &mut self.panels.choosing {
+            change(&mut choosing.duel);
+            let at = choosing.duel.at();
+            self.panels
+                .duel_scroll
+                .scroll_to_item(at, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    /// Escape: nothing is done.
+    fn cancel_choosing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(choosing) = self.panels.choosing.take() else {
+            return;
+        };
+        if let Some(held) = choosing.cut {
+            self.files.shelf.give_back(held);
+        }
+        Self::drop_looks(choosing.looks, window, cx);
+        self.next_ask(window, cx);
+        cx.notify();
+    }
+
+    /// Enter: runs the step, once every clash has a choice.
+    fn finish_choosing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(answers) = self.panels.choosing.as_ref().and_then(|c| c.duel.answers()) else {
+            return;
+        };
+        let redo = self
+            .panels
+            .choosing
+            .as_ref()
+            .is_some_and(|c| matches!(c.duel.ask.from, From::Redo { .. }));
+        // A redo cannot start beside another step: the choices stay until then.
+        if redo && !self.files.idle() {
+            return self.say("Wait until the files are done", cx);
+        }
+        let Some(choosing) = self.panels.choosing.take() else {
+            return;
+        };
+        Self::drop_looks(choosing.looks, window, cx);
+        match choosing.duel.ask.from {
+            From::Transfer {
+                sources,
+                folder,
+                mode,
+            } => {
+                let how = match mode {
+                    Mode::Copy => How::Copy,
+                    Mode::Move => How::Move,
+                };
+                self.transfer(sources, folder, how, choosing.cut, answers, window, cx);
+            }
+            From::Redo { position, target } => {
+                self.travel(To::At(target), Some(position), answers, window, cx);
+            }
+        }
+        self.next_ask(window, cx);
+        cx.notify();
+    }
+
+    /// A key while clashes are chosen about. Every key is taken.
+    pub(super) fn duel_key(
+        &mut self,
+        key: &str,
+        held: Modifiers,
+        repeated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if held.control || held.alt || held.platform {
+            return;
+        }
+        match key {
+            "up" => self.duel(cx, |duel| duel.step(-1)),
+            "down" => self.duel(cx, |duel| duel.step(1)),
+            // A held key must not answer one clash after another.
+            _ if repeated => {}
+            "1" => self.choose_version(Choice::Keep, cx),
+            "2" => self.choose_version(Choice::Take, cx),
+            "3" => self.choose_version(Choice::Both, cx),
+            "enter" => self.finish_choosing(window, cx),
+            "escape" => self.cancel_choosing(window, cx),
+            _ => {}
+        }
+    }
+
+    fn choose_version(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        self.duel(cx, |duel| {
+            duel.choose(choice);
+        });
+    }
+
+    /// The file column while clashes are chosen about.
+    pub(super) fn duel_column(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let choosing = self.panels.choosing.as_ref()?;
+        let duel = &choosing.duel;
+        let count = duel.ask.clashes.len();
+        let title = match count {
+            1 => "1 clash".to_string(),
+            count => format!("{count} clashes"),
+        };
+        let (into, run) = match &duel.ask.from {
+            From::Transfer { folder, mode, .. } => (
+                format!("Into {}", plain(&folder.to_string_lossy())),
+                match mode {
+                    Mode::Copy => "Copy now",
+                    Mode::Move => "Move now",
+                },
+            ),
+            From::Redo { .. } => ("Doing a step again".into(), "Do it now"),
+        };
+        let rows = uniform_list(
+            "clashes",
+            count,
+            cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, cx| {
+                let Some(choosing) = &this.panels.choosing else {
+                    return Vec::new();
+                };
+                let duel = &choosing.duel;
+                range
+                    .filter_map(|ix| {
+                        let clash = duel.ask.clashes.get(ix)?;
+                        let name = clash.target.file_name().unwrap_or_default();
+                        // Which of several files of one name it is.
+                        let above = clash.target.parent().map(folder_name).unwrap_or_default();
+                        let name = format!("{above} / {}", name.to_string_lossy());
+                        Some(
+                            div()
+                                .id(("clash", ix))
+                                .h(px(30.))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(ROW_GAP))
+                                .pl(px(ROW_LEFT))
+                                .pr(px(ROW_RIGHT))
+                                .when(ix == duel.at(), |d| d.bg(rgb(SELECTED)))
+                                .child(div().flex_1().min_w_0().truncate().child(plain(&name)))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(13.))
+                                        .text_color(rgb(DIM))
+                                        .child(said_of(duel.pick(ix))),
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.duel(cx, |duel| duel.select(ix));
+                                })),
+                        )
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.panels.duel_scroll)
+        .size_full();
+        let left = duel.left();
+        let buttons = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .px(px(ROW_LEFT))
+            .py(px(10.))
+            .child(if left > 0 {
+                div().child(format!("{left} left to decide"))
+            } else {
+                div().child(button("run-choices", run, true).on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.finish_choosing(window, cx)
+                    }),
+                ))
+            })
+            .child(
+                button("newest", "Newest for all", false).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.duel(cx, Duel::newest_for_all);
+                    },
+                )),
+            )
+            .child(button("cancel-choosing", "Cancel", false).on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.cancel_choosing(window, cx)),
+            ));
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .pt(px(20.))
+                        .px(px(ROW_LEFT))
+                        .pb(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(div().truncate().text_color(rgb(DIM)).child(into))
+                        .child(
+                            div()
+                                .text_size(px(28.))
+                                .font_weight(FontWeight::BOLD)
+                                .child(title),
+                        )
+                        .child(div().text_color(rgb(DIM)).child(
+                            "Pick which version stays. A replaced file goes to the Trash. \
+                             A file you don't take stays where it was.",
+                        )),
+                )
+                .child(div().flex_1().min_h_0().child(rows))
+                .child(buttons),
+        )
+    }
+
+    /// Both versions of the clash looked at, one above the other.
+    pub(super) fn duel_stage(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let choosing = self.panels.choosing.as_ref()?;
+        let duel = &choosing.duel;
+        let at = duel.at();
+        let clash = duel.ask.clashes.get(at)?;
+        let (old, new) = duel.ask.weights.get(at).copied()?;
+        let pick = duel.pick(at);
+        let now = now();
+        let newer = clash::newer(clash);
+        let side = |ix: usize, choice: Choice, cx: &mut Context<Self>| {
+            let (path, side, weight, title, key) = if ix == 0 {
+                (&clash.target, clash.old, old, "Keep this", "1")
+            } else {
+                (&clash.source, clash.new, new, "Take this", "2")
+            };
+            let folder = path.parent().map(folder_name).unwrap_or_default();
+            let place = if ix == 0 {
+                format!("Already in {}", plain(&folder))
+            } else {
+                format!("Coming from {}", plain(&folder))
+            };
+            let date = Date::local(side.id.mtime.0).map(|date| stamp(date, now));
+            let latest = matches!((ix, newer), (0, Some(Newer::Old)) | (1, Some(Newer::New)));
+            let chosen = pick == Some(choice);
+            let may = clash.allows(choice);
+            let shown = match &choosing.looks[ix] {
+                Look::Picture(picture) => picture_view(picture, window.scale_factor()),
+                Look::Text(lines) => div()
+                    .size_full()
+                    .p(px(16.))
+                    .overflow_hidden()
+                    .font_family(self.mono.clone())
+                    .text_size(px(13.))
+                    .children(
+                        lines
+                            .iter()
+                            .map(|line| div().h(px(20.)).whitespace_nowrap().child(line.clone())),
+                    ),
+                look => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(28.))
+                    .text_color(rgb(DIM))
+                    .child(match look {
+                        Look::Coming => "Reading…".to_string(),
+                        _ => held_by(side.kind, weight),
+                    }),
+            };
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .bg(rgb(RAISED))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(shown),
+                )
+                .child(
+                    div()
+                        .id(("version", ix))
+                        .w(px(232.))
+                        .flex_shrink_0()
+                        .h_full()
+                        .p(px(16.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .bg(rgb(if chosen { ACCENT } else { FRAME }))
+                        .text_color(rgb(if chosen {
+                            ON_ACCENT
+                        } else if may {
+                            TEXT
+                        } else {
+                            DIM
+                        }))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .child(format!("{key}  {title}")),
+                        )
+                        .child(div().truncate().child(place))
+                        .child(held_by(side.kind, weight))
+                        .children(date)
+                        .when(latest, |d| {
+                            d.child(div().font_weight(FontWeight::BOLD).child("Newer"))
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.choose_version(choice, cx);
+                        })),
+                )
+        };
+        let name = plain(&clash.target.file_name()?.to_string_lossy());
+        let here = side(0, Choice::Keep, cx);
+        let coming = side(1, Choice::Take, cx);
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(here)
+                .child(coming)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(ROW_GAP))
+                        .p(px(12.))
+                        .child(div().flex_1().min_w_0().truncate().child(format!(
+                            "{name}  {} of {}",
+                            at + 1,
+                            duel.ask.clashes.len()
+                        )))
+                        .child(
+                            button(
+                                "both",
+                                "3  Keep both, rename the new one",
+                                pick == Some(Choice::Both),
+                            )
+                            .on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    this.choose_version(Choice::Both, cx);
+                                },
+                            )),
+                        ),
+                ),
+        )
+    }
+
+    /// Takes the steps as they are now, unless a step holds them.
+    pub(super) fn sync_strip(&mut self) {
+        if !self.panels.stale {
+            return;
+        }
+        let Some(strip) = self.files.strip() else {
+            return;
+        };
+        if strip != self.panels.strip {
+            self.panels.strip = strip;
+            self.panels
+                .strip_scroll
+                .scroll_to_item(self.panels.strip.shown());
+        }
+        self.panels.stale = false;
+    }
+
+    /// The strip at the bottom: the running steps, then one entry per step.
+    pub(super) fn strip_view(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let steps = self.steps_view(cx);
+        let strip = &self.panels.strip;
+        if steps.is_empty() && strip.is_empty() {
+            return None;
+        }
+        let mut entries = div()
+            .id("strip")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .overflow_x_scroll()
+            .track_scroll(&self.panels.strip_scroll);
+        let mut undone = false;
+        for (ix, entry) in strip.entries().enumerate() {
+            if entry.undone && !std::mem::replace(&mut undone, true) {
+                entries = entries.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .text_color(rgb(DIM))
+                        .child("Undone"),
+                );
+            }
+            let to = entry.to;
+            entries = entries.child(
+                div()
+                    .id(("step", ix))
+                    .flex_shrink_0()
+                    .max_w(px(260.))
+                    .truncate()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .whitespace_nowrap()
+                    .when(entry.current, |d| {
+                        d.font_weight(FontWeight::BOLD).bg(rgb(FRAME))
+                    })
+                    .when(entry.undone, |d| d.text_color(rgb(DIM)).opacity(0.6))
+                    .hover(|d| d.bg(rgb(SELECTED)))
+                    .child(entry.label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.travel(To::At(to), None, Default::default(), window, cx);
+                    })),
+            );
+        }
+        Some(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .bg(rgb(RAISED))
+                .text_size(px(13.))
+                .children(steps)
+                .when(!strip.is_empty(), |d| {
+                    d.child(div().h(px(34.)).flex().px(px(ROW_LEFT)).child(entries))
+                }),
+        )
+    }
+
+    /// Ctrl+Z, Ctrl+Shift+Z and a click in the strip.
+    pub(super) fn travel(
+        &mut self,
+        to: To,
+        from: Option<usize>,
+        answers: clash::Answers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.choosing() {
+            return self.say("Decide the clashes first, or cancel", cx);
+        }
+        // A step still running is not yet in the history.
+        if !self.files.idle() {
+            return self.say("Wait until the files are done", cx);
+        }
+        match to {
+            To::Undo if !self.panels.strip.can_undo() => {
+                return self.say("Nothing to undo", cx);
+            }
+            To::Redo if !self.panels.strip.can_redo() => {
+                return self.say("Nothing to redo", cx);
+            }
+            _ => {}
+        }
+        let title = match to {
+            To::Undo => "Undoing",
+            To::Redo => "Doing again",
+            To::At(_) => "Going through the history",
+        };
+        self.queue(
+            "/".into(),
+            title.into(),
+            None,
+            false,
+            window,
+            cx,
+            move |history, control| {
+                let moved = from.is_some_and(|from| {
+                    history
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .position()
+                        != from
+                });
+                if moved {
+                    return jobs::Done::told("The history has moved on; nothing was done");
+                }
+                match Trash::from_env() {
+                    Ok(trash) => jobs::travel(history, to, &answers, &trash, control),
+                    Err(error) => jobs::Done::told(format!("The Trash is not there: {error}")),
+                }
+            },
+        );
+    }
+
+    /// The reports of what did not go as asked, until dismissed.
+    pub(super) fn reports_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        if self.panels.reports.is_empty() {
+            return None;
+        }
+        let reports = self.panels.reports.iter().enumerate().map(|(ix, report)| {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_start()
+                .gap(px(ROW_GAP))
+                .px(px(ROW_LEFT))
+                .py(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_weight(FontWeight::BOLD)
+                        .children(report.lines().map(|line| div().child(plain(line)))),
+                )
+                .child(
+                    button(format!("dismiss-{ix}"), "Dismiss", false).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            if ix < this.panels.reports.len() {
+                                this.panels.reports.remove(ix);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                )
+        });
+        Some(
+            div()
+                .id("reports")
+                .flex_shrink_0()
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .bg(rgb(TEXT))
+                .text_color(rgb(BACKGROUND))
+                .children(reports),
+        )
+    }
+
+    pub(super) fn open_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_search();
+        self.end_rename(window, cx);
+        self.panels.trash = Some(TrashView::default());
+        self.panels.trash_scroll = UniformListScrollHandle::new();
+        self.read_trash(cx);
+        cx.notify();
+    }
+
+    pub(super) fn leave_trash(&mut self) {
+        self.panels.trash = None;
+    }
+
+    /// Reads the Trash off the UI thread, while it is on show.
+    pub(super) fn read_trash(&mut self, cx: &mut Context<Self>) {
+        if self.panels.trash.is_none() {
+            return;
+        }
+        self.panels.reads += 1;
+        let asked = self.panels.reads;
+        let read = cx.background_spawn(async {
+            Trash::from_env()
+                .map(|trash| Arc::new(trash.list()))
+                .map_err(|error| format!("The Trash is not there: {error}"))
+        });
+        cx.spawn(async move |this, cx| {
+            let listing = read.await;
+            this.update(cx, |this, cx| {
+                let latest = this.panels.reads == asked;
+                if let Some(view) = this.panels.trash.as_mut().filter(|_| latest) {
+                    // Rows may stand for other items now.
+                    view.picked.clear();
+                    let count = listing.as_ref().map_or(0, |l| l.items.len());
+                    view.cursor = view.cursor.min(count.saturating_sub(1));
+                    view.listing = Some(listing);
+                    cx.notify();
+                }
+            })
+        })
+        .detach();
+    }
+
+    fn trash_items(&self) -> &[Item] {
+        match self.panels.trash.as_ref().and_then(|v| v.listing.as_ref()) {
+            Some(Ok(listing)) => &listing.items,
+            _ => &[],
+        }
+    }
+
+    fn trash_cursor(&mut self, by: isize, cx: &mut Context<Self>) {
+        let last = self.trash_items().len().saturating_sub(1);
+        if let Some(view) = &mut self.panels.trash {
+            view.cursor = view.cursor.saturating_add_signed(by).min(last);
+            view.picked = HashSet::from([view.cursor]);
+            let cursor = view.cursor;
+            self.panels
+                .trash_scroll
+                .scroll_to_item(cursor, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    /// A key while the Trash is shown. False for keys that do what they
+    /// always do.
+    pub(super) fn trash_key(&mut self, key: &str, held: Modifiers, cx: &mut Context<Self>) -> bool {
+        if held.control && key == "a" {
+            let count = self.trash_items().len();
+            if let Some(view) = &mut self.panels.trash {
+                view.picked = (0..count).collect();
+                cx.notify();
+            }
+            return true;
+        }
+        if held.control || held.alt || held.platform {
+            return false;
+        }
+        match key {
+            "up" => self.trash_cursor(-1, cx),
+            "down" => self.trash_cursor(1, cx),
+            "home" => self.trash_cursor(isize::MIN, cx),
+            "end" => self.trash_cursor(isize::MAX, cx),
+            "escape" => {
+                self.leave_trash();
+                cx.notify();
+            }
+            "f5" => self.read_trash(cx),
+            // Nothing else: no key here may act on the folder behind.
+            _ => {}
+        }
+        true
+    }
+
+    fn put_back_picked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &self.panels.trash else {
+            return;
+        };
+        let all = self.trash_items();
+        let items: Vec<Item> = (0..all.len())
+            .filter(|ix| view.picked.contains(ix))
+            .map(|ix| all[ix].clone())
+            .collect();
+        let Some(first) = items.first() else {
+            return self.say("Select what to put back first", cx);
+        };
+        let lane = jobs::drive_of(&first.original, self.files.mounts());
+        let title = format!("Putting back {}", item_count(items.len()));
+        // Not to be put back twice while this runs.
+        if let Some(view) = &mut self.panels.trash {
+            view.picked.clear();
+        }
+        self.queue(
+            lane,
+            title,
+            None,
+            false,
+            window,
+            cx,
+            move |history, control| match Trash::from_env() {
+                Ok(trash) => jobs::put_back(history, &items, &trash, control),
+                Err(error) => jobs::Done::told(format!("The Trash is not there: {error}")),
+            },
+        );
+    }
+
+    /// The file column while the Trash is shown.
+    pub(super) fn trash_column(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let view = self.panels.trash.as_ref()?;
+        let note = |text: String| {
+            div()
+                .px(px(ROW_LEFT))
+                .text_color(rgb(DIM))
+                .child(text)
+                .into_any_element()
+        };
+        let list = match &view.listing {
+            None => note("Reading…".into()),
+            Some(Err(error)) => note(error.clone()),
+            Some(Ok(listing)) if listing.items.is_empty() => note("Empty".into()),
+            Some(Ok(listing)) => uniform_list(
+                "trash",
+                listing.items.len(),
+                cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, cx| {
+                    let now = now();
+                    range
+                        .filter_map(|ix| this.trash_row(ix, now, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.panels.trash_scroll)
+            .size_full()
+            .into_any_element(),
+        };
+        let unreadable = match &view.listing {
+            Some(Ok(listing)) if !listing.unreadable.is_empty() => Some(format!(
+                "{} in the Trash could not be read",
+                item_count(listing.unreadable.len())
+            )),
+            _ => None,
+        };
+        let column =
+            |width: f32, name: &'static str| div().w(px(width)).flex_shrink_0().child(name);
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .pt(px(20.))
+                        .px(px(ROW_LEFT))
+                        .pb(px(12.))
+                        .text_size(px(28.))
+                        .font_weight(FontWeight::BOLD)
+                        .child("Trash"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .gap(px(ROW_GAP))
+                        .pl(px(ROW_LEFT))
+                        .pr(px(ROW_RIGHT))
+                        .pb(px(6.))
+                        .text_size(px(12.))
+                        .text_color(rgb(DIM))
+                        .child(div().flex_1().child("Name"))
+                        .child(column(140., "Was in"))
+                        .child(column(82., "Deleted")),
+                )
+                .child(div().flex_1().min_h_0().child(list))
+                .children(unreadable.map(note))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .px(px(ROW_LEFT))
+                        .py(px(10.))
+                        .child(
+                            button("restore", "Put back", !view.picked.is_empty()).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.put_back_picked(window, cx);
+                                }),
+                            ),
+                        ),
+                ),
+        )
+    }
+
+    fn trash_row(
+        &self,
+        ix: usize,
+        now: Option<Date>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let item = self.trash_items().get(ix)?;
+        let picked = self.panels.trash.as_ref()?.picked.contains(&ix);
+        let name: SharedString = plain(&folder_name(&item.original)).into();
+        let was_in = item.original.parent().map(folder_name).unwrap_or_default();
+        let column = |width: f32, text: String| {
+            div()
+                .w(px(width))
+                .flex_shrink_0()
+                .truncate()
+                .text_size(px(13.))
+                .text_color(rgb(DIM))
+                .child(text)
+        };
+        Some(
+            div()
+                .id(("trashed", ix))
+                .h(px(30.))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(ROW_GAP))
+                .pl(px(ROW_LEFT))
+                .pr(px(ROW_RIGHT))
+                .when(picked, |d| d.bg(rgb(SELECTED)))
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .child(column(140., plain(&was_in)))
+                .child(column(82., deleted_when(&item.deleted, now)))
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    let keys = event.modifiers();
+                    if let Some(view) = &mut this.panels.trash {
+                        if keys.control {
+                            if !view.picked.remove(&ix) {
+                                view.picked.insert(ix);
+                            }
+                        } else if keys.shift {
+                            let (a, b) = (view.cursor.min(ix), view.cursor.max(ix));
+                            view.picked = (a..=b).collect();
+                        } else {
+                            view.picked = HashSet::from([ix]);
+                        }
+                        if !keys.shift {
+                            view.cursor = ix;
+                        }
+                        cx.notify();
+                    }
+                })),
+        )
+    }
+
+    /// Beside the Trash: where the item looked at was, in full.
+    pub(super) fn trash_stage(&self) -> Option<gpui::Div> {
+        let view = self.panels.trash.as_ref()?;
+        let item = self.trash_items().get(view.cursor);
+        let facts = item.map(|item| {
+            let was: PathBuf = item.original.clone();
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.))
+                .child(div().text_size(px(28.)).child(plain(&folder_name(&was))))
+                .child(plain(&was.to_string_lossy()))
+                .child(plain(&item.deleted.replace('T', " ")))
+        });
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .bg(rgb(RAISED))
+                .text_color(rgb(DIM))
+                .children(facts),
+        )
+    }
+}

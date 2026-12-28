@@ -23,7 +23,7 @@ use super::fs::{
 use super::journal::Journal;
 use super::plan::{Choice, Clash, Kind, Mode, Plan, Side, plan};
 use super::run::{Report, run};
-use super::trash::{Trash, take_out};
+use super::trash::{Item, Trash, put_back, take_out};
 use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
 
 /// Why a change was not taken back.
@@ -513,6 +513,10 @@ pub enum Action {
     Trash {
         paths: Vec<PathBuf>,
     },
+    /// Put back from the Trash: each with where it is there and where it was.
+    Restore {
+        items: Vec<(PathBuf, PathBuf)>,
+    },
 }
 
 #[derive(Debug)]
@@ -677,6 +681,33 @@ impl History {
                 }
                 first.map_or(Ok(()), Err)
             }
+            Action::Restore { items } => trash.map_or(Ok(()), |trash| {
+                // Listed again: the Trash may have changed since it was seen.
+                let listed = trash.list().items;
+                let mut first = None;
+                for (file, original) in items {
+                    let found = listed
+                        .iter()
+                        .find(|item| item.file == *file && item.original == *original);
+                    let done = match found {
+                        Some(item) => put_back(item, control, &mut out),
+                        None => Err(failed("put back", original)(io::Error::other(
+                            "it is not in the Trash any more",
+                        ))),
+                    };
+                    match done {
+                        Ok(()) => {}
+                        Err(Error::Cancelled) => {
+                            first = Some(Error::Cancelled);
+                            break;
+                        }
+                        Err(error) => {
+                            first.get_or_insert(error);
+                        }
+                    }
+                }
+                first.map_or(Ok(()), Err)
+            }),
         };
         out.error = done.err();
         out
@@ -728,6 +759,9 @@ impl History {
                 return Some(undone);
             }
         };
+        if matches!(self.steps[at].action, Action::Restore { .. }) {
+            return Some(self.trash_again(at, trash, journal, control));
+        }
         let mut undone = undo(&self.steps[at].changes, trash, Some(journal), control);
         for step in &mut self.steps[..at] {
             step.changes
@@ -740,6 +774,111 @@ impl History {
             self.steps[at].changes = std::mem::take(&mut undone.remaining);
         }
         Some(undone)
+    }
+
+    /// Puts items of the Trash back where they were, as a new step.
+    pub fn restore(&mut self, items: &[Item], trash: &Trash, control: &Control) -> Outcome {
+        let items = items
+            .iter()
+            .map(|item| (item.file.clone(), item.original.clone()))
+            .collect();
+        self.step(Action::Restore { items }, Some(trash), control)
+    }
+
+    /// The undo of a put back: each goes to the Trash anew, with a new
+    /// `.trashinfo`. Moving it back to its old place there would leave a file
+    /// that no Trash shows.
+    fn trash_again(
+        &mut self,
+        at: usize,
+        trash: &Trash,
+        journal: Arc<Journal>,
+        control: &Control,
+    ) -> Undone {
+        let changes = self.steps[at].changes.clone();
+        let mut undone = Undone {
+            outcome: Outcome {
+                journal: Some(journal.clone()),
+                ..Outcome::default()
+            },
+            ..Undone::default()
+        };
+        control.expect(changes.len() as u64, 0);
+        let mut folders = Vec::new();
+        for (index, change) in changes.iter().enumerate().rev() {
+            let Change::Moved { from, path, id } = change else {
+                folders.push(change.clone());
+                continue;
+            };
+            if let Err(error) = control.checkpoint() {
+                undone.outcome.error = Some(error);
+                undone.remaining = changes[..=index].to_vec();
+                break;
+            }
+            if let Err(why) = same(path, *id) {
+                undone.left.push(Left {
+                    path: path.clone(),
+                    why,
+                });
+                continue;
+            }
+            if let Err(error) = trash.trash_into(path, control, &mut undone.outcome) {
+                // Not dealt with: it stays for the next undo.
+                if matches!(error, Error::Cancelled) {
+                    undone.outcome.error = Some(error);
+                    undone.remaining = changes[..=index].to_vec();
+                    break;
+                }
+                undone.left.push(Left {
+                    path: path.clone(),
+                    why: Why::Failed(error.to_string()),
+                });
+                continue;
+            }
+            if let Some(Change::Trashed {
+                path: file,
+                info: written,
+                ..
+            }) = undone.outcome.changes.last()
+            {
+                // Earlier steps know it by its old place in the Trash.
+                for step in &mut self.steps[..at] {
+                    for change in &mut step.changes {
+                        if let Change::Trashed {
+                            path: then,
+                            info,
+                            id: known,
+                            ..
+                        } = change
+                            && then == from
+                            && known == id
+                        {
+                            *then = file.clone();
+                            *info = written.clone();
+                        }
+                    }
+                }
+                if let Action::Restore { items } = &mut self.steps[at].action {
+                    for item in items.iter_mut().filter(|item| item.0 == *from) {
+                        *item = (file.clone(), path.clone());
+                    }
+                }
+            }
+            control.add_item();
+        }
+        if undone.outcome.error.is_none() {
+            // The folders made for them go, if nothing else is in them now.
+            folders.reverse();
+            let cleared = undo(&folders, trash, Some(journal), control);
+            undone.left.extend(cleared.left);
+            undone.outcome.changes.extend(cleared.outcome.changes);
+            undone.outcome.problems.extend(cleared.outcome.problems);
+            undone.outcome.error = cleared.outcome.error;
+            self.position = at;
+        } else {
+            self.steps[at].changes = std::mem::take(&mut undone.remaining);
+        }
+        undone
     }
 
     /// Undoes the steps after `position`, the newest first, and stops at the
