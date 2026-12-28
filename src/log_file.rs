@@ -495,9 +495,12 @@ fn note_unended(path: &Path, name: &str, sink: &Sink) -> Option<()> {
     if ended || length == 0 {
         return Some(());
     }
-    let said = format!("the run of {name} did not end normally");
+    let said = format!("the run of {name} was stopped or crashed");
     sink.usual(&formatted("WARN", &said)).ok()?;
-    let mut mark = formatted(END, "a later run noted that this one did not end normally");
+    let mut mark = formatted(
+        END,
+        "a later run noted that this one was stopped or crashed",
+    );
     if tail.last() != Some(&b'\n') {
         mark.insert(0, '\n');
     }
@@ -570,7 +573,7 @@ pub(crate) mod tests {
         program
     }
 
-    const UNENDED: &str = "did not end normally";
+    const UNENDED: &str = "was stopped or crashed";
 
     #[test]
     fn log_child_process() {

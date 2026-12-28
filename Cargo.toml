@@ -19,8 +19,18 @@ resvg = { version = "0.49", default-features = false, features = ["text", "syste
 rustix = { version = "1", default-features = false, features = ["std", "fs", "event", "process"] }
 skrifa = "0.40"
 
-# A backtrace in the log has files and lines.
-[profile.release]
+# A backtrace in the log has files and lines, for Spine and GPUI only: the line
+# tables of every crate make the binary five times as large.
+[profile.release.package.spine]
+debug = "line-tables-only"
+
+[profile.release.package.gpui]
+debug = "line-tables-only"
+
+[profile.release.package.gpui_platform]
+debug = "line-tables-only"
+
+[profile.release.package.gpui_platform_linux]
 debug = "line-tables-only"
 
 [profile.dev.package."*"]

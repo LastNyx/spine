@@ -781,7 +781,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// The notices of cut-off steps, drawn as the reports are.
+    /// The notices of cut-off steps, in the place of the reports.
     fn cut_off_notices(&self, cx: &mut Context<Self>) -> Vec<gpui::Div> {
         let notice = |(ix, step): (usize, &Unfinished)| {
             let open = step.folder.clone().map(|folder| {
@@ -796,28 +796,26 @@ impl Shell {
                     },
                 ))
             });
+            let dismiss = button(format!("cut-off-dismiss-{ix}"), "Dismiss", false).on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.dismiss_cut_off(ix, cx);
+                }),
+            );
+            // The buttons are below, so that the paths have the full width.
             div()
                 .flex_shrink_0()
                 .flex()
-                .items_start()
+                .flex_col()
                 .gap(px(ROW_GAP))
                 .px(px(ROW_LEFT))
                 .py(px(10.))
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
                         .font_weight(FontWeight::BOLD)
                         .children(step.lines().iter().map(|line| div().child(plain(line)))),
                 )
-                .children(open)
-                .child(
-                    button(format!("cut-off-dismiss-{ix}"), "Dismiss", false).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.dismiss_cut_off(ix, cx);
-                        }),
-                    ),
-                )
+                .child(div().flex().gap(px(ROW_GAP)).children(open).child(dismiss))
         };
         self.panels.cut_off.iter().enumerate().map(notice).collect()
     }

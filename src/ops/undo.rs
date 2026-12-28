@@ -634,6 +634,7 @@ impl History {
     }
 
     /// Runs a copy or move as a new step.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn transfer(
         &mut self,
         plan: &Plan,
@@ -930,6 +931,7 @@ impl History {
 
     /// Undoes the steps after `position`, the newest first, and stops at the
     /// first that could not be undone completely.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn back_to(&mut self, position: usize, trash: &Trash, control: &Control) -> Vec<Undone> {
         let mut all = Vec::new();
         while self.position > position {

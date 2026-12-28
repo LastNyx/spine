@@ -389,6 +389,12 @@ pub fn at_start(folder: &Path) -> Vec<Unfinished> {
     found
 }
 
+/// "1 change", "2 changes".
+fn counted(count: usize, noun: &str) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{s}")
+}
+
 /// What the log is told of one step: a line at its start, one for each problem
 /// and error, and one at its end.
 struct Logged {
@@ -410,7 +416,8 @@ impl Logged {
         let journals: Vec<String> = journal.map(name_of).into_iter().collect();
         let into = into.map_or("-".into(), |into| into.display().to_string());
         let named = journals.first().map_or("-", String::as_str);
-        log::info!("step {kind}: started, {sources} sources, into {into}, journal {named}");
+        let sources = counted(sources, "source");
+        log::info!("step {kind}: started, {sources}, into {into}, journal {named}");
         Logged {
             kind,
             since: Instant::now(),
@@ -470,11 +477,11 @@ impl Logged {
             self.journals.join(" ")
         };
         log::info!(
-            "step {}: {}, {} changes, {} problems, {} ms, journal {journals}",
+            "step {}: {}, {}, {}, {} ms, journal {journals}",
             self.kind,
             self.result,
-            self.changes,
-            self.problems,
+            counted(self.changes, "change"),
+            counted(self.problems, "problem"),
             self.since.elapsed().as_millis(),
         );
     }
@@ -911,17 +918,17 @@ mod tests {
             .filter_map(|line| Some(line.split_once("] step ")?.1))
             .collect();
         let to = t.at("to").display().to_string();
-        let started = format!("copy: started, 1 sources, into {to}, journal 0");
+        let started = format!("copy: started, 1 source, into {to}, journal 0");
         assert!(steps[0].starts_with(&started), "{text}");
         let ends: Vec<&str> = steps
             .iter()
-            .filter(|step| step.contains(" changes, "))
+            .filter(|step| step.contains(" change"))
             .copied()
             .collect();
         let expected = [
-            "copy: done, 1 changes, 0 problems, ",
+            "copy: done, 1 change, 0 problems, ",
             "undo: done, ",
-            "rename: done, 1 changes, 0 problems, ",
+            "rename: done, 1 change, 0 problems, ",
             "rename: failed, 0 changes, 0 problems, ",
             "copy: cancelled, 0 changes, 0 problems, ",
         ];
@@ -937,6 +944,13 @@ mod tests {
         assert!(text.lines().all(|line| line.starts_with("20")), "{text}");
         let errors = |line: &&str| line.contains(" ERROR ") && line.contains("rename: error: ");
         assert_eq!(text.lines().filter(errors).count(), 1, "{text}");
+    }
+
+    #[test]
+    fn log_counts_of_one_are_singular() {
+        assert_eq!(counted(0, "source"), "0 sources");
+        assert_eq!(counted(1, "source"), "1 source");
+        assert_eq!(counted(2, "change"), "2 changes");
     }
 
     #[test]
