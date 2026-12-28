@@ -18,7 +18,7 @@ use crate::ops::plan::{Choice, Clash, Mode, plan};
 use crate::ops::run::{Report, run};
 use crate::ops::trash::{Item, Trash};
 use crate::ops::undo::{History, Undone, Why};
-use crate::ops::{Change, Control, Error, Outcome, Problem, ProblemKind, Progress};
+use crate::ops::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind, Progress};
 
 /// Where a running step is, for the line that shows it.
 #[derive(Debug)]
@@ -271,7 +271,11 @@ fn made_in(folder: &Path, changes: &[Change]) -> Vec<PathBuf> {
         .iter()
         .filter_map(|change| match change {
             Change::Created { path, .. } | Change::CreatedDir { path, .. } => Some(path),
-            _ => None,
+            Change::Moved { .. }
+            | Change::RemovedSource { .. }
+            | Change::RemovedDir { .. }
+            | Change::Trashed { .. }
+            | Change::Mode { .. } => None,
         })
         .filter(|path| path.parent() == Some(folder))
         .cloned()
@@ -302,6 +306,7 @@ fn trouble(problem: &Problem) -> String {
         ProblemKind::LeftInTrash { file, reason } => {
             format!("is in the Trash at {}: {reason}", file.display())
         }
+        ProblemKind::ModeKept(why) => format!("keeps its permissions: {why}"),
     };
     format!("{} {what}", name_of(&problem.path))
 }
@@ -828,6 +833,27 @@ pub fn new_folder(history: &Mutex<History>, folder: &Path, control: &Control) ->
         };
     }
     Done::default()
+}
+
+/// Switches permission bits on and off, as one step.
+pub fn permissions(
+    history: &Mutex<History>,
+    items: Vec<(PathBuf, Identity)>,
+    add: u32,
+    remove: u32,
+    control: &Control,
+) -> Done {
+    let mut step = Logged::start("permissions", items.len(), None, None);
+    let out = step.held(history, |history| {
+        history.permissions(items, add, remove, control)
+    });
+    step.outcome(&out);
+    step.end();
+    Done {
+        said: said(&out, Vec::new()),
+        touched: touched(&out.changes),
+        ..Done::default()
+    }
 }
 
 pub fn trash(

@@ -44,6 +44,10 @@ pub fn label(action: &Action) -> String {
             let originals: Vec<PathBuf> = items.iter().map(|item| item.1.clone()).collect();
             format!("Put back {}", several(&originals))
         }
+        Action::Permissions { items, .. } => {
+            let paths: Vec<PathBuf> = items.iter().map(|item| item.0.clone()).collect();
+            format!("Changed permissions of {}", several(&paths))
+        }
     }
 }
 

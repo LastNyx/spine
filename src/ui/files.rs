@@ -229,7 +229,7 @@ impl Shell {
     }
 
     /// The selected files, in the order shown.
-    fn selected_files(&self) -> Vec<Item> {
+    pub(super) fn selected_files(&self) -> Vec<Item> {
         let tab = self.tabs.active();
         let Some(Ok(rows)) = tab.rows() else {
             return Vec::new();
@@ -491,6 +491,7 @@ impl Shell {
                     }
                     if changed {
                         this.panels.stale = true;
+                        this.panels.properties_stale();
                         this.read_trash(cx);
                     }
                     this.sync_strip();

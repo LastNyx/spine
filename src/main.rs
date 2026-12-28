@@ -17,6 +17,7 @@ mod pdf;
 mod places;
 mod preview;
 mod preview_cache;
+mod props;
 mod reader;
 mod sandbox;
 mod search;

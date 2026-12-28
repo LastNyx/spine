@@ -7,6 +7,8 @@ pub mod journal;
 #[cfg(test)]
 mod merge_tests;
 pub mod plan;
+#[cfg(test)]
+mod props_tests;
 pub mod run;
 #[cfg(test)]
 mod tests;
@@ -121,7 +123,7 @@ pub struct Identity {
 }
 
 impl Identity {
-    fn of(meta: &std::fs::Metadata) -> Identity {
+    pub(crate) fn of(meta: &std::fs::Metadata) -> Identity {
         Identity {
             device: meta.dev(),
             inode: meta.ino(),
@@ -176,13 +178,20 @@ pub enum Change {
         info: PathBuf,
         id: Identity,
     },
+    /// The permission bits of the file at `path`, set-id and sticky too.
+    Mode {
+        path: PathBuf,
+        id: Identity,
+        from: u32,
+        to: u32,
+    },
 }
 
 impl Change {
     /// Every path the change was made to or read from.
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         let other = match self {
-            Change::CreatedDir { .. } => None,
+            Change::CreatedDir { .. } | Change::Mode { .. } => None,
             Change::Created { from, .. } => from.as_deref(),
             Change::Moved { from, .. } | Change::Trashed { from, .. } => Some(from.as_path()),
             Change::RemovedSource { copy, .. } | Change::RemovedDir { copy, .. } => {
@@ -200,7 +209,8 @@ impl Change {
             | Change::Moved { path, .. }
             | Change::RemovedSource { path, .. }
             | Change::RemovedDir { path, .. }
-            | Change::Trashed { path, .. } => path,
+            | Change::Trashed { path, .. }
+            | Change::Mode { path, .. } => path,
         }
     }
 }
@@ -229,6 +239,8 @@ pub enum ProblemKind {
     /// It made way, the new one did not arrive and it could not be put back:
     /// it is at `file` in a Trash folder.
     LeftInTrash { file: PathBuf, reason: String },
+    /// Its permissions were not changed.
+    ModeKept(String),
 }
 
 /// Why a step ended early.
