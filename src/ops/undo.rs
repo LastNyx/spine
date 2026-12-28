@@ -525,6 +525,13 @@ pub struct Step {
     changes: Vec<Change>,
 }
 
+impl Step {
+    /// Every path the step has changed.
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.changes.iter().flat_map(Change::paths)
+    }
+}
+
 /// A step about to be run again.
 #[derive(Debug)]
 pub struct Redo {

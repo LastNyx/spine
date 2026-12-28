@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::clash::{Answers, Ask, From};
 use crate::history::label;
+use crate::mosaic::Touched;
 use crate::naming;
 use crate::ops::plan::{Clash, Mode, plan};
 use crate::ops::run::{Report, run};
@@ -212,6 +213,8 @@ pub struct Done {
     pub left: Vec<PathBuf>,
     /// A file to select once it is listed.
     pub made: Option<PathBuf>,
+    /// What was changed on disk, also by a step that was cancelled.
+    pub touched: Touched,
 }
 
 impl Done {
@@ -222,6 +225,10 @@ impl Done {
             ..Done::default()
         }
     }
+}
+
+fn touched(changes: &[Change]) -> Touched {
+    Touched::of(changes.iter().flat_map(Change::paths))
 }
 
 /// The longest of the `mounts` that holds `path`.
@@ -391,6 +398,7 @@ pub fn transfer(
     let clashes = left_alone(&report.clashes);
     Done {
         said: said(&report.outcome, clashes),
+        touched: touched(&report.outcome.changes),
         gone: if moving {
             gone_from(sources)
         } else {
@@ -449,10 +457,14 @@ pub fn travel(
     };
     let target = target.min(history.steps().len());
     let mut told = Vec::new();
+    let mut changed = Touched::default();
     while history.position() > target {
+        // Taken before: an undo that is cancelled keeps only the rest.
+        changed.add(history.steps()[history.position() - 1].paths());
         let Some(undone) = history.undo(trash, control) else {
             break;
         };
+        changed.add(undone.outcome.changes.iter().flat_map(Change::paths));
         told.extend(left_behind(&undone));
         if !undone.complete() || !told.is_empty() {
             break;
@@ -482,12 +494,14 @@ pub fn travel(
             let from = From::Redo { position, target };
             return Done {
                 ask: Some(Box::new(Ask::new(from, redo.ask, answers.clone()))),
+                touched: changed,
                 ..Done::default()
             };
         }
         let Some(report) = history.redo(redo, trash, control) else {
             break;
         };
+        changed.add(report.outcome.changes.iter().flat_map(Change::paths));
         told.extend(ran(&report));
         if history.position() == position {
             if told.is_empty() {
@@ -498,6 +512,7 @@ pub fn travel(
     }
     Done {
         said: (!told.is_empty()).then(|| told.join("\n")),
+        touched: changed,
         ..Done::default()
     }
 }
@@ -524,6 +539,7 @@ pub fn put_back(
     let renamed = renamed.collect();
     Done {
         said: said(&out, renamed),
+        touched: touched(&out.changes),
         ..Done::default()
     }
 }
@@ -547,6 +563,7 @@ pub fn rename(history: &Mutex<History>, from: &Path, name: &str, control: &Contr
     }
     Done {
         said: said(&out, Vec::new()),
+        touched: touched(&out.changes),
         gone: vec![from.into()],
         made: Some(from.with_file_name(name)),
         ..Done::default()
@@ -563,6 +580,7 @@ pub fn new_folder(history: &Mutex<History>, folder: &Path, control: &Control) ->
         }
         return Done {
             said: said(&out, Vec::new()),
+            touched: touched(&out.changes),
             made: (!out.changes.is_empty()).then_some(path),
             ..Done::default()
         };
@@ -579,6 +597,7 @@ pub fn trash(
     let out = lock(history).trash(paths, trash, control);
     Done {
         said: said(&out, Vec::new()),
+        touched: touched(&out.changes),
         gone: gone_from(paths),
         ..Done::default()
     }
@@ -968,5 +987,37 @@ mod tests {
         assert_eq!(done.gone, std::slice::from_ref(&a));
         assert!(!a.exists());
         assert_eq!(history.lock().unwrap().steps().len(), 3);
+    }
+
+    #[test]
+    fn stale_a_step_its_undo_and_redo_tell_what_they_touched() {
+        let t = Temp::new();
+        t.file("from/a/in/new", "new");
+        fs::create_dir(t.at("to")).unwrap();
+        let history = t.history();
+        let (trash, control) = (t.trash(), Control::default());
+        let done = transfer(
+            &history,
+            &[t.at("from/a")],
+            &t.at("to"),
+            How::Move,
+            &[],
+            &Answers::new(),
+            &trash,
+            &control,
+        );
+        let both = |done: &Done| {
+            let near = |path: &str| done.touched.near(&t.at(path));
+            near("from/a") && near("to/a") && !near("elsewhere")
+        };
+        assert!(both(&done), "{:?}", done.touched);
+        for to in [To::Undo, To::Redo] {
+            let done = travel(&history, to, &Answers::new(), &trash, &control);
+            assert!(both(&done), "{to:?}: {:?}", done.touched);
+        }
+        let made = new_folder(&history, &t.0, &control);
+        assert!(made.touched.near(&t.at("New folder")));
+        let undone = travel(&history, To::Undo, &Answers::new(), &trash, &control);
+        assert!(undone.touched.near(&t.at("New folder")));
     }
 }

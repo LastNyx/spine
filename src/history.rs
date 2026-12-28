@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use crate::ops::plan::Mode;
 use crate::ops::undo::{Action, History};
 
+/// The name in quotes, so that it is not read as part of the sentence.
 fn name_of(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .replace(char::is_control, " ")
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = name.to_string_lossy().replace(char::is_control, " ");
+    format!("\"{name}\"")
 }
 
 fn several(paths: &[PathBuf]) -> String {
@@ -157,28 +157,28 @@ mod tests {
         };
         assert_eq!(
             label(&transfer(&["/h/a.txt"], Mode::Copy)),
-            "Copied a.txt to Docs"
+            "Copied \"a.txt\" to \"Docs\""
         );
         assert_eq!(
             label(&transfer(&["/h/a", "/h/b"], Mode::Move)),
-            "Moved 2 items to Docs"
+            "Moved 2 items to \"Docs\""
         );
         let rename = Action::Rename {
             from: to("/h/a"),
             to: to("/h/b"),
         };
-        assert_eq!(label(&rename), "Renamed a to b");
+        assert_eq!(label(&rename), "Renamed \"a\" to \"b\"");
         let made = Action::NewFolder {
             path: to("/h/New folder"),
         };
-        assert_eq!(label(&made), "Made New folder");
+        assert_eq!(label(&made), "Made \"New folder\"");
         let trashed = Action::Trash {
             paths: vec![to("/h/a\nb")],
         };
-        assert_eq!(label(&trashed), "Trashed a b");
+        assert_eq!(label(&trashed), "Trashed \"a b\"");
         let back = Action::Restore {
             items: vec![(to("/t/files/a"), to("/h/a"))],
         };
-        assert_eq!(label(&back), "Put back a");
+        assert_eq!(label(&back), "Put back \"a\"");
     }
 }

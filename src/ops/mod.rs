@@ -175,6 +175,19 @@ pub enum Change {
 }
 
 impl Change {
+    /// Every path the change was made to or read from.
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        let other = match self {
+            Change::CreatedDir { .. } => None,
+            Change::Created { from, .. } => from.as_deref(),
+            Change::Moved { from, .. } | Change::Trashed { from, .. } => Some(from.as_path()),
+            Change::RemovedSource { copy, .. } | Change::RemovedDir { copy, .. } => {
+                Some(copy.as_path())
+            }
+        };
+        std::iter::once(self.path()).chain(other)
+    }
+
     /// Where the change was made.
     pub fn path(&self) -> &Path {
         match self {

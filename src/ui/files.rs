@@ -383,6 +383,7 @@ impl Shell {
             name_it,
         } = step;
         self.files.shelf.gone(&done.gone);
+        self.forget(&done.touched, window, cx);
         // A move that waits for answers keeps the shelf until it has them.
         let cut = match (cut, done.ask.is_some()) {
             (Some(mut held), false) => {

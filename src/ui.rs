@@ -28,11 +28,13 @@ use crate::bench::{
 use crate::index::library::Service;
 use crate::jobs::To;
 use crate::listing::{Date, Key, Row, Stat};
-use crate::mosaic::{self, Choosing, Content, Face, Folder, Made, Previews, Scan, Tile, Wanted};
+use crate::mosaic::{
+    self, Choosing, Content, Face, Folder, Made, Previews, Scan, Tile, Touched, Wanted,
+};
 use crate::ops::plan::Mode;
 use crate::places::{self, Asking, Place};
 use crate::preview_cache::{self, Store, Warm};
-use crate::reader::{Reader, Update};
+use crate::reader::{Reader, Ticket, Update};
 use crate::search::{self, Engine, Queries, Search};
 use crate::stage::{Found, Job, Quality, Song, Stage, Steps, Target, Text, Travel, View, Wheel};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
@@ -360,6 +362,17 @@ fn folder_name(path: &Path) -> String {
         .into_owned()
 }
 
+/// The opacity of a row and of its miniature. A cut row is faint; a selected
+/// one keeps its colours, so that it stays readable, and its miniature alone
+/// tells of the cut.
+fn cut_fade(cut: bool, picked: bool) -> (f32, f32) {
+    match (cut, picked) {
+        (false, _) => (1.0, 1.0),
+        (true, false) => (0.5, 1.0),
+        (true, true) => (1.0, 0.4),
+    }
+}
+
 /// Every parent of `path`, the root first.
 fn crumbs(path: &Path) -> Vec<(PathBuf, String)> {
     let mut crumbs: Vec<_> = path
@@ -524,6 +537,8 @@ pub struct Shell {
     scan_wanted: Option<mosaic::Key>,
     /// The scan last finished.
     scanned: Option<mosaic::Key>,
+    /// The watch on the selected folder the stage shows.
+    staged: Option<(PathBuf, Arc<Ticket>)>,
     scanning: bool,
     /// The folder on the stage and what it holds; `None` inside if it may not
     /// be looked into.
@@ -620,6 +635,7 @@ impl Shell {
             mosaic_on: false,
             scan_wanted: None,
             scanned: None,
+            staged: None,
             scanning: false,
             mosaic: None,
             tiles: Vec::new(),
@@ -1225,6 +1241,91 @@ impl Shell {
         true
     }
 
+    /// Watches the selected folder on the stage for as long as it is shown.
+    /// The open folder has its watch already.
+    fn watch_staged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self.scan_wanted.as_ref();
+        let wanted = wanted
+            .filter(|key| key.selected.is_some())
+            .map(mosaic::Key::path);
+        if self.staged.as_ref().map(|(path, _)| path) == wanted.as_ref() {
+            return;
+        }
+        if let Some((_, ticket)) = self.staged.take() {
+            ticket.stop();
+        }
+        let Some(path) = wanted else {
+            return;
+        };
+        let ticket = Arc::<Ticket>::default();
+        self.staged = Some((path.clone(), ticket.clone()));
+        let watches = self.watches.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let (folder, told) = (path.clone(), ticket.clone());
+            let set = cx.background_spawn(async move {
+                // Nothing in a network or FUSE mount is read unasked.
+                (!mosaic::is_remote(&folder)).then(|| Follow::new(watches, folder, told))
+            });
+            let Some(mut follow) = set.await else {
+                return;
+            };
+            loop {
+                ticket.changes.ready().await;
+                cx.background_executor().timer(watch::WINDOW).await;
+                let folder = path.clone();
+                let collect = cx.background_spawn(async move {
+                    let touched = follow.collect().map(|change| change.touched(&folder));
+                    (follow, touched)
+                });
+                let (back, touched) = collect.await;
+                follow = back;
+                let Some(touched) = touched else {
+                    break;
+                };
+                let applied =
+                    this.update_in(cx, |this, window, cx| this.forget(&touched, window, cx));
+                if applied.is_err() {
+                    break;
+                }
+            }
+            // Dropping the watch waits for the watcher's thread.
+            cx.background_spawn(async move { drop(follow) }).await;
+        })
+        .detach();
+    }
+
+    /// Has all that is shown of touched paths, and of the folders above and
+    /// below them, read again.
+    pub(super) fn forget(
+        &mut self,
+        touched: &Touched,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if touched.is_empty() {
+            return;
+        }
+        let rows = self.row_previews.forget(touched);
+        for (image, _) in self.previews.forget(touched).into_iter().chain(rows) {
+            cx.drop_image(image, Some(window));
+        }
+        // Its pictures are freed before the next frame.
+        self.stage.forget(touched);
+        if let Some((base, Some(folder))) = &mut self.mosaic
+            && folder.picked
+            && folder.forget(base, touched)
+        {
+            self.to_look = true;
+            self.fills += 1;
+        }
+        let near = |key: &mosaic::Key| touched.near(&key.path());
+        if self.scan_wanted.as_ref().is_some_and(near) || self.scanned.as_ref().is_some_and(near) {
+            // A new revision: the folder is counted again.
+            self.changes += 1;
+        }
+        cx.notify();
+    }
+
     /// Points the mosaic at the open or selected folder, lays it out and asks
     /// for the previews of its tiles.
     fn sync_mosaic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1236,6 +1337,7 @@ impl Shell {
         }
         // A held arrow key passes folders by; they are not all read.
         if !self.stepping {
+            self.watch_staged(window, cx);
             self.scan(window, cx);
             self.look(window, cx);
         }
@@ -2612,7 +2714,7 @@ impl Shell {
         });
         let path = self.tabs.active().path().join(row.file_name());
         let field = self.rename_field(row.file_name());
-        let cut = self.files.shelf.is_cut(&path);
+        let (row_fade, mini_fade) = cut_fade(self.files.shelf.is_cut(&path), picked);
         // Made-up rows have no files behind them, and a field is not dragged.
         let drag = (self.generated.is_none() && field.is_none()).then(|| RowDrag {
             path: path.clone(),
@@ -2647,7 +2749,7 @@ impl Shell {
             .when(selected, |d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
             .when(picked && !selected, |d| d.bg(rgb(SELECTED)))
             .when(!picked, |d| d.hover(|d| d.bg(rgb(RAISED))))
-            .when(cut, |d| d.opacity(0.5))
+            .opacity(row_fade)
             // One of several is picked alone only if it was not dragged.
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 let keys = event.modifiers();
@@ -2705,7 +2807,7 @@ impl Shell {
                     }
                 }),
             )
-            .child(mini)
+            .child(mini.opacity(mini_fade))
             .child(field.unwrap_or_else(|| {
                 div()
                     .flex_1()
@@ -3291,5 +3393,30 @@ mod tests {
             .collect();
         assert_eq!(shown, [("/", "/"), ("/a", "a"), ("/a/b", "b")]);
         assert!(super::crumbs(Path::new("/")).is_empty());
+    }
+
+    #[test]
+    fn stale_a_cut_row_that_is_selected_stays_readable() {
+        let light = |colour: u32| {
+            let part = |shift: u32| {
+                let part = ((colour >> shift) & 0xff) as f32 / 255.0;
+                if part <= 0.04045 {
+                    part / 12.92
+                } else {
+                    ((part + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
+        };
+        let contrast = |a: u32, b: u32| {
+            let (a, b) = (light(a) + 0.05, light(b) + 0.05);
+            a.max(b) / a.min(b)
+        };
+        // The row keeps its colours, the cursor's and a selected one's.
+        assert_eq!(cut_fade(true, true).0, 1.0);
+        assert!(contrast(ON_ACCENT, ACCENT) >= 4.5);
+        assert!(contrast(TEXT, SELECTED) >= 4.5);
+        // And still tells that it is cut.
+        assert!(cut_fade(true, true).1 < 1.0 && cut_fade(true, false).0 < 1.0);
     }
 }
