@@ -63,7 +63,7 @@ The insides of hidden folders, `node_modules`, `.git`, caches, build folders and
 
 On an 8-thread laptop with Intel UHD 630 graphics, on 28 December 2026, release build.
 
-| | |
+| What | Result |
 |---|---|
 | Folder with 100,000 files, first rows | 114 to 153 ms |
 | The same folder, all rows | 208 to 278 ms |
@@ -83,8 +83,9 @@ There are no packages yet. You need Rust through [rustup](https://rustup.rs), a 
 
 ```sh
 # Arch, CachyOS
-sudo pacman -S --needed base-devel libxkbcommon libxkbcommon-x11 libxcb wayland fontconfig vulkan-icd-loader \
-  bubblewrap poppler ffmpeg libarchive
+sudo pacman -S --needed base-devel libxkbcommon libxkbcommon-x11 \
+  libxcb wayland fontconfig vulkan-icd-loader
+sudo pacman -S --needed bubblewrap poppler ffmpeg libarchive
 
 git clone https://github.com/LastNyx/spine
 cd spine
@@ -92,13 +93,13 @@ cargo build --release
 ./target/release/spine
 ```
 
-The second line of packages is optional. Without `bubblewrap` there are no PDF, video, archive or sound previews, because Spine only runs those tools inside a sandbox.
+The second `pacman` line is optional. Without `bubblewrap` there are no PDF, video, archive or sound previews, because Spine only runs those tools inside a sandbox.
 
 Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual display. Other desktops and distributions have not been tried.
 
 ## Keys
 
-| | |
+| Key | Does |
 |---|---|
 | Any letter, Ctrl+F | search |
 | Up, Down, Enter | move, open |
