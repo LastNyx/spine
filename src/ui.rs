@@ -696,6 +696,7 @@ impl Shell {
             args.bench_scroll || args.bench_stage || args.bench_open || args.bench_select;
         if !measuring && !args.sample && args.rows.is_none() {
             shell.start_index();
+            shell.follow_updates(cx);
         }
         if args.bench_open {
             open_bench_frame(cx.entity(), OpenBench::starting_now(), window);
@@ -972,8 +973,36 @@ impl Shell {
                 )
                 .child("Trash"),
         );
+        let updates = &self.panels.updates;
+        let look = updates.source.as_ref().map(|_| {
+            div()
+                .id("look-for-versions")
+                .min_h(px(28.))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .text_color(rgb(theme::now().dim))
+                .hover(|d| d.text_color(rgb(theme::now().text)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.switch_updates(cx)),
+                )
+                .child("Look for new versions")
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .child(if updates.off { "Off" } else { "On" }),
+                )
+        });
         // At the bottom, or below the places where they fill the column.
-        column.child(div().mt_auto().pt(px(16.)).flex_shrink_0().child(switch))
+        column.child(
+            div()
+                .mt_auto()
+                .pt(px(16.))
+                .flex_shrink_0()
+                .children(look)
+                .child(switch),
+        )
     }
 
     /// Draws everything in the other theme and keeps that choice.

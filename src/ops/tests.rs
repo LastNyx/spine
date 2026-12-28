@@ -780,7 +780,18 @@ fn only_ops_the_caches_and_tests_change_files() {
     ];
     // Spine's own files.
     const CACHES: [&str; 3] = ["preview_cache.rs", "index/store.rs", "log_file.rs"];
-    const ALLOWED: [(&str, &str); 9] = [
+    const ALLOWED: [(&str, &str); 18] = [
+        // Spine's own program, the one kept before it, the folder beside them
+        // in which a new one is checked, and the updater's state files.
+        ("update.rs", "DirBuilder::"),
+        ("update.rs", "File::create"),
+        ("update.rs", "File::options"),
+        ("update.rs", "fs::copy"),
+        ("update.rs", "fs::rename"),
+        ("update.rs", "fs::write"),
+        ("update.rs", "hard_link"),
+        ("update.rs", "remove_dir"),
+        ("update.rs", "set_permissions"),
         // Spine's own file that keeps the theme, in its state folder.
         ("theme.rs", "DirBuilder::"),
         ("theme.rs", "fs::write"),

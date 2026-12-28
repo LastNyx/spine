@@ -28,6 +28,7 @@ mod tabs;
 mod theme;
 mod title;
 mod ui;
+mod update;
 mod video;
 mod watch;
 
@@ -44,7 +45,7 @@ use gpui_platform::application;
 use crate::index::query::Searcher;
 use crate::ui::Shell;
 
-const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage [--cold] (with --sample)]\n       spine --bench-open PATH\n       spine --bench-select PATH\n       spine --bench-search \"words\"\n       spine --index-build ROOT\n       spine --index-query ROOT \"words\"\n       spine --index-stats";
+const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage [--cold] (with --sample)]\n       spine --bench-open PATH\n       spine --bench-select PATH\n       spine --bench-search \"words\"\n       spine --index-build ROOT\n       spine --index-query ROOT \"words\"\n       spine --index-stats\n       spine --version\n       spine --previous";
 
 /// Runs of the query that `--index-query` takes the median of.
 const QUERY_RUNS: usize = 20;
@@ -135,6 +136,28 @@ fn index_stats(out: &mut impl Write) -> std::io::Result<()> {
         out,
         "index-stats entries={entries} bytes={bytes} peak_bytes={peak}"
     )
+}
+
+/// `--previous`, which opens no window.
+fn go_back() {
+    let done = match std::env::current_exe() {
+        Ok(running) => update::go_back(&running).map_err(|failure| failure.logged()),
+        Err(error) => {
+            log::warn!("update: {error}");
+            Err("this program cannot be found")
+        }
+    };
+    match done {
+        Ok(()) => {
+            let said = "The Spine before is back. Start Spine again to use it.";
+            // A closed stdout is no reason to panic.
+            let _ = writeln!(std::io::stdout(), "{said}");
+        }
+        Err(plain) => {
+            eprintln!("spine: {plain}");
+            std::process::exit(1);
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -228,6 +251,18 @@ fn parse_args(
 fn main() {
     log_file::install();
     let line: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // What an update asks of a new program before it takes the old one's place.
+    if line == ["--version"] {
+        let version = env!("CARGO_PKG_VERSION");
+        if writeln!(std::io::stdout(), "spine {version}").is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if line == ["--previous"] {
+        go_back();
+        return;
+    }
     // The child of `tests/torture.rs`.
     #[cfg(debug_assertions)]
     if let [flag, root, rest @ ..] = &line[..]

@@ -23,6 +23,7 @@ use crate::ops::journal::{self, Journal, Unfinished};
 use crate::ops::plan::{Choice, Kind, Mode};
 use crate::ops::trash::{Item, Listing, Trash};
 use crate::shelf::Held;
+use crate::update::{self, Kept, Offer, Program, Source};
 use crate::{preview, props, stage, theme};
 
 /// The size previews of a clash are decoded to.
@@ -56,6 +57,34 @@ pub(super) struct TrashView {
     listing: Option<Result<Arc<Listing>, String>>,
     picked: HashSet<usize>,
     cursor: usize,
+}
+
+/// The first look for a new version, after the start.
+const FIRST_LOOK: Duration = Duration::from_secs(60);
+/// How often it is asked whether a day has passed.
+const LOOK_AGAIN: Duration = Duration::from_secs(60 * 60);
+
+/// What the window knows about new versions.
+#[derive(Default)]
+pub(super) struct Updates {
+    /// `None` without an address, a key or curl; then nothing is shown.
+    pub(super) source: Option<Arc<Source>>,
+    /// "Look for new versions" is switched off.
+    pub(super) off: bool,
+    offer: Option<Offer>,
+    /// The program that can be replaced; without one there is only the notice.
+    program: Option<Program>,
+    /// What "Install" is doing or has done.
+    result: Option<SharedString>,
+    working: bool,
+    /// A new version is in place, so no more is offered in this run.
+    installed: bool,
+}
+
+fn seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// The properties panel, while it is open.
@@ -108,6 +137,7 @@ pub(super) struct Panels {
     properties: Option<Properties>,
     /// Selections the panel was opened on.
     selections: u64,
+    pub(super) updates: Updates,
     pub(super) strip: Strip,
     /// The history moved on since `strip` was taken.
     pub(super) stale: bool,
@@ -1093,9 +1123,207 @@ impl Shell {
         self.panels.cut_off.iter().enumerate().map(notice).collect()
     }
 
+    /// Looks for new versions from a minute after the start on.
+    pub(super) fn follow_updates(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = Source::built_in() else {
+            return;
+        };
+        if !source.can_ask() {
+            log::warn!("update: curl is missing, so new versions are not looked for");
+            return;
+        }
+        self.panels.updates.source = Some(Arc::new(source));
+        let start = cx.background_spawn(async {
+            let running = std::env::current_exe().ok();
+            let program = running.and_then(|path| Program::installed(&path));
+            let off = update::state_folder().is_some_and(|state| Kept::load(&state).off);
+            (program, off)
+        });
+        cx.spawn(async move |this, cx| {
+            let (program, off) = start.await;
+            let kept = this.update(cx, |this, cx| {
+                this.panels.updates.program = program;
+                this.panels.updates.off = off;
+                cx.notify();
+            });
+            if kept.is_err() {
+                return;
+            }
+            cx.background_executor().timer(FIRST_LOOK).await;
+            while this.update(cx, |this, cx| this.look_for_update(cx)).is_ok() {
+                cx.background_executor().timer(LOOK_AGAIN).await;
+            }
+        })
+        .detach();
+    }
+
+    fn look_for_update(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self.panels.updates.source.clone() else {
+            return;
+        };
+        let look = cx.background_spawn(async move {
+            let state = update::state_folder()?;
+            update::check(&source, &state, env!("CARGO_PKG_VERSION"), seconds())
+        });
+        cx.spawn(async move |this, cx| {
+            let offer = look.await;
+            let _ = this.update(cx, |this, cx| {
+                this.panels.updates.offer = offer;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The switch "Look for new versions".
+    pub(super) fn switch_updates(&mut self, cx: &mut Context<Self>) {
+        let off = !self.panels.updates.off;
+        self.panels.updates.off = off;
+        let keep = cx.background_spawn(async move {
+            if let Some(state) = update::state_folder() {
+                Kept::switch(&state, off);
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            keep.await;
+            if !off {
+                let _ = this.update(cx, |this, cx| this.look_for_update(cx));
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn put_off_update(&mut self, cx: &mut Context<Self>) {
+        let Some(offer) = self.panels.updates.offer.take() else {
+            return;
+        };
+        cx.background_spawn(async move {
+            if let Some(state) = update::state_folder() {
+                Kept::put_off(&state, offer.version, seconds());
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_release_page(&mut self, cx: &mut Context<Self>) {
+        let updates = &self.panels.updates;
+        let (Some(source), Some(offer)) = (&updates.source, &updates.offer) else {
+            return;
+        };
+        let url = source.page(offer.version);
+        let open = cx.background_spawn(async move { update::open_page(&url) });
+        cx.spawn(async move |this, cx| {
+            if let Err(failure) = open.await {
+                let plain = failure.logged();
+                let _ = this.update(cx, |this, cx| this.say(plain, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// "Install": downloads and checks, then swaps the program if no step is
+    /// running by then.
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        if !self.files.idle() {
+            return self.say("Wait until the files are done", cx);
+        }
+        let updates = &mut self.panels.updates;
+        let (Some(source), Some(offer), Some(program)) = (
+            updates.source.clone(),
+            updates.offer.clone(),
+            updates.program.clone(),
+        ) else {
+            return;
+        };
+        if std::mem::replace(&mut updates.working, true) {
+            return;
+        }
+        let version = offer.version;
+        updates.result = Some(format!("Downloading Spine {version}…").into());
+        let prepare =
+            cx.background_spawn(async move { update::prepare(&source, &offer, &program) });
+        cx.spawn(async move |this, cx| {
+            let done = match prepare.await {
+                Ok(staged) => match this.update(cx, |this, _| this.files.idle()) {
+                    Ok(idle) => cx.background_spawn(async move { staged.swap(idle) }).await,
+                    Err(_) => return,
+                },
+                Err(failure) => Err(failure),
+            };
+            let _ = this.update(cx, |this, cx| {
+                let updates = &mut this.panels.updates;
+                updates.working = false;
+                updates.installed = done.is_ok();
+                let said = match done {
+                    Ok(()) => {
+                        log::info!("update: Spine {version} is installed");
+                        format!("Spine {version} is installed. Start Spine again to use it")
+                    }
+                    Err(failure) => {
+                        format!("Spine {version} was not installed: {}", failure.logged())
+                    }
+                };
+                updates.result = Some(said.into());
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The notice of a new version, or what became of installing it.
+    fn update_notice(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let updates = &self.panels.updates;
+        let mut buttons = div().flex().flex_wrap().gap(px(ROW_GAP));
+        let said: SharedString =
+            if let Some(result) = &updates.result {
+                if !updates.working {
+                    buttons = buttons.child(button("update-dismiss", "Dismiss", false).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.panels.updates.result = None;
+                            cx.notify();
+                        }),
+                    ));
+                }
+                result.clone()
+            } else {
+                let offer = updates.offer.as_ref()?;
+                if updates.off || updates.installed {
+                    return None;
+                }
+                if updates.program.is_some() {
+                    buttons = buttons.child(button("update-install", "Install", true).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.install_update(cx)),
+                    ));
+                }
+                buttons = buttons
+                    .child(button("update-new", "What is new", false).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.open_release_page(cx)),
+                    ))
+                    .child(button("update-later", "Later", false).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.put_off_update(cx)),
+                    ));
+                format!("Spine {} is out", offer.version).into()
+            };
+        Some(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(ROW_GAP))
+                .px(px(ROW_LEFT))
+                .py(px(10.))
+                .child(div().min_w_0().font_weight(FontWeight::BOLD).child(said))
+                .child(buttons),
+        )
+    }
+
     /// The reports of what did not go as asked, until dismissed.
     pub(super) fn reports_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
-        if self.panels.reports.is_empty() && self.panels.cut_off.is_empty() {
+        let update = self.update_notice(cx);
+        if self.panels.reports.is_empty() && self.panels.cut_off.is_empty() && update.is_none() {
             return None;
         }
         let cut_off = self.cut_off_notices(cx);
@@ -1135,6 +1363,7 @@ impl Shell {
                 .flex_col()
                 .bg(rgb(theme::now().text))
                 .text_color(rgb(theme::now().background))
+                .children(update)
                 .children(cut_off)
                 .children(reports),
         )

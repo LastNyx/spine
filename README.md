@@ -77,6 +77,28 @@ Dolphin 26.12 opened the same 100,000 files on the same machine in a fresh profi
 
 The benchmarks are built in: `spine --bench-open PATH`, `--bench-search "words"`, `--sample --bench-stage`.
 
+## Install
+
+After [building it](#build-it), this puts Spine into `~/.local` for your user: the program, a menu entry and the icon. It needs no root and downloads nothing.
+
+```sh
+./packaging/install.sh
+```
+
+Run it again after a new build to update; a Spine that is open goes on until you close it. `--prefix DIR` installs into another folder, and `--remove` (with the same `--prefix`) takes those three files away again, and the `spine.previous` an update has kept. Your settings, journals and logs in `~/.local/state/spine` stay. Spine does not become your default file manager.
+
+## New versions
+
+No release address or signing key is built in yet. Until both are, Spine asks for nothing and shows nothing of what follows.
+
+With them, a minute after the start and at most once a day, Spine asks the release address for two small files: the manifest of the newest release (version, file name, size and SHA-256) and its signature. It sends the plain request and nothing else: no id and no file names. As with any request, the server sees your IP address. It downloads with `/usr/bin/curl`, over https only, and without `curl` it does not look. **Look for new versions**, at the bottom of the places column, turns this off.
+
+A newer version is only told of when the manifest is signed with the key built into Spine. **What is new** opens its release page and **Later** hides it for a week. Nothing is installed until you press **Install**: Spine then downloads the archive, compares it with the manifest, starts the new program once with `--version`, and puts it in the place of the old one, which stays beside it as `spine.previous`. If anything does not match, nothing changes and the program log says why. Start Spine again to use the new version.
+
+`spine --previous` goes back to the version before. If the new one does not start at all, run `~/.local/bin/spine.previous --previous`.
+
+**Install** is offered only for a Spine that `install.sh` put into a folder you can write. One under `/usr` or in a `target` folder is only told that there is a new version.
+
 ## Build it
 
 There are no packages yet. You need Rust through [rustup](https://rustup.rs), a C compiler, and a GPU with Vulkan. The first build compiles GPUI and takes about 15 minutes on the laptop above.
@@ -124,7 +146,7 @@ Each tab keeps its own history, selection and scroll position.
 - A list of files from another program's clipboard is pasted only if every entry is a plain file on this PC. It is moved only if the list is marked as cut; in doubt it is copied. What is on the clipboard is never logged.
 - Network and FUSE folders are never read for a preview you did not ask for.
 - Permissions change only for files you own, and never through a link: the file is held open, checked to be the one you looked at, and that one is changed. setuid, setgid and sticky are kept as they are. Undo puts the old permissions back only if nobody has changed them since.
-- Besides the files you tell it to change, Spine writes to `~/.cache/spine` (small previews and the search index, readable by you alone), to `~/.local/state/spine/journal` (a record of each step, removed after 30 days once there is nothing left to tell), to `~/.local/state/spine/theme` (one word, `light` or `dark`, as last chosen with the button below the places) and to `~/.local/state/spine/log` (errors, crashes and steps of the last 10 runs, never sent anywhere).
+- Besides the files you tell it to change, Spine writes to `~/.cache/spine` (small previews and the search index, readable by you alone), to `~/.local/state/spine/journal` (a record of each step, removed after 30 days once there is nothing left to tell), to `~/.local/state/spine/theme` (one word, `light` or `dark`, as last chosen with the button below the places), to `~/.local/state/spine/update` and the two files of the newest release beside it (see [New versions](#new-versions)) and to `~/.local/state/spine/log` (errors, crashes and steps of the last 10 runs, never sent anywhere).
 - If Spine ends in the middle of a step (a crash, a power cut), the next start says which step was cut off, how far it came, where the item it stopped at is now, and which temporary files were left. Nothing is finished, undone or removed by itself. Network and FUSE folders are not looked at.
 - To send a log with a bug report, look through it first: it holds file and folder names.
 
