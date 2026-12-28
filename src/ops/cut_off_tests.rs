@@ -560,3 +560,206 @@ fn cut_off_does_not_take_another_file_for_the_one_trashed() {
     assert!(text.contains("it is in the Trash, "), "{text}");
     assert!(!text.contains("both places"), "{text}");
 }
+
+/// Gives every change another device number, as a restart can on btrfs.
+fn reboot(w: &World) {
+    let path = w.journals().pop().unwrap();
+    let text: String = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut fields: Vec<String> = line.split('\t').map(String::from).collect();
+            if fields.len() == 11 {
+                fields[5] = (fields[5].parse::<u64>().unwrap() + 1).to_string();
+            }
+            fields.join("\t") + "\n"
+        })
+        .collect();
+    fs::write(&path, text).unwrap();
+}
+
+/// Sets the time of a file or folder to one it did not have.
+fn retime(path: &Path) {
+    let then = SystemTime::now() - Duration::from_secs(60 * 60);
+    File::open(path).unwrap().set_modified(then).unwrap();
+}
+
+/// The notice after the last step, cut just before its end, and a restart.
+fn rebooted(w: &World) -> String {
+    unend(w);
+    reboot(w);
+    told(&w.one())
+}
+
+fn assert_place(text: &str, place: &str, path: &Path) {
+    let claim = format!("it is in {place}, {}", path.display());
+    assert!(text.contains(&claim), "{claim}: {text}");
+}
+
+#[test]
+fn cut_off_reboot_file_moved() {
+    let mut w = world();
+    let a = w.put("src/a");
+    w.transfer(&[a], Mode::Move, &Control::default());
+    let text = rebooted(&w);
+    assert_place(&text, "its new place", &w.at("dst/a"));
+}
+
+#[test]
+fn cut_off_reboot_file_created() {
+    let mut w = world();
+    let a = w.put("src/a");
+    w.transfer(&[a], Mode::Copy, &Control::default());
+    let text = rebooted(&w);
+    let both = format!(
+        "it is in both places, {} and {}",
+        w.at("src/a").display(),
+        w.at("dst/a").display()
+    );
+    assert!(text.contains(&both), "{text}");
+}
+
+#[test]
+fn cut_off_reboot_file_trashed() {
+    let mut w = world();
+    let a = w.put("src/a");
+    w.history.trash(&[a], &w.trash, &Control::default());
+    let text = rebooted(&w);
+    assert!(text.contains("it is in the Trash, "), "{text}");
+}
+
+#[test]
+fn cut_off_reboot_folder_made() {
+    let mut w = world();
+    w.history.new_folder(&w.at("new"), &Control::default());
+    let text = rebooted(&w);
+    assert_place(&text, "its new place", &w.at("new"));
+}
+
+#[test]
+fn cut_off_reboot_folder_changed_since() {
+    let mut w = world();
+    w.history.new_folder(&w.at("new"), &Control::default());
+    w.put("new/f");
+    retime(&w.at("new"));
+    unend(&w);
+    // On the same device it is the folder, however it has changed.
+    assert_place(&told(&w.one()), "its new place", &w.at("new"));
+    reboot(&w);
+    assert_folder_unproven(&w, "new");
+}
+
+#[test]
+fn cut_off_reboot_file_written_to_or_touched_since() {
+    for write in [true, false] {
+        let mut w = world();
+        let a = w.put("src/a");
+        w.transfer(&[a], Mode::Move, &Control::default());
+        if write {
+            fs::write(w.at("dst/a"), "a longer text than before").unwrap();
+        } else {
+            retime(&w.at("dst/a"));
+        }
+        let text = rebooted(&w);
+        let unknown = format!(
+            "it is not known whether {} is the item",
+            w.at("dst/a").display()
+        );
+        assert!(text.contains(&unknown), "{text}");
+        assert_unproven(&text);
+        assert!(!text.contains("neither"), "{text}");
+    }
+}
+
+#[test]
+fn cut_off_reboot_copy_written_to_since_names_both() {
+    let mut w = world();
+    let a = w.put("src/a");
+    w.transfer(&[a], Mode::Copy, &Control::default());
+    fs::write(w.at("dst/a"), "a longer text than before").unwrap();
+    let text = rebooted(&w);
+    let unknown = format!(
+        "it is not known which of {} and {} is the item",
+        w.at("src/a").display(),
+        w.at("dst/a").display()
+    );
+    assert!(text.contains(&unknown), "{text}");
+    assert_unproven(&text);
+}
+
+#[test]
+fn cut_off_reboot_other_inode_is_not_the_item() {
+    let mut w = world();
+    w.history.new_folder(&w.at("new"), &Control::default());
+    fs::rename(w.at("new"), w.at("kept")).unwrap();
+    fs::create_dir(w.at("new")).unwrap();
+    let text = rebooted(&w);
+    assert!(text.contains("it is not there"), "{text}");
+}
+
+/// Cuts a step that replaces `dst/a` by `src/a` at the journal write that
+/// follows a line starting with `after`.
+fn cut_between(mode: Mode, far: bool, after: &'static str) -> (World, String) {
+    let mut w = world();
+    let a = w.put("src/a");
+    w.put("dst/a");
+    let sources = std::slice::from_ref(&a);
+    let plan = plan(sources, &w.at("dst"), mode, &Control::default()).unwrap();
+    {
+        let _hook = inject::set(move |op, path| {
+            assert!(
+                op != Op::Write
+                    || path.extension() != Some(OsStr::new("journal"))
+                    || !fs::read_to_string(path)
+                        .unwrap()
+                        .lines()
+                        .last()
+                        .is_some_and(|line| line.starts_with(after)),
+                "cut here"
+            );
+            (far && op == Op::Mount).then_some(Errno::XDEV)
+        });
+        let choices = HashMap::from([(a.clone(), Choice::Take)]);
+        cut(|| {
+            w.history
+                .transfer(&plan, &choices, &w.trash, &Control::default());
+        });
+    }
+    assert!(!w.at("dst/a").exists());
+    let text = told(&w.one());
+    (w, text)
+}
+
+/// The old file is named as such, with its place in the Trash.
+fn assert_old_in_trash(w: &World, text: &str) {
+    let claim = format!(
+        "the file that was there before is in the Trash, {}",
+        w.at("data").display()
+    );
+    assert!(text.contains(&claim), "{claim}: {text}");
+    assert!(!text.contains("it is in"), "{text}");
+}
+
+#[test]
+fn cut_off_between_trashing_and_placing_a_copy_tells_the_two_apart() {
+    for (mode, far) in [(Mode::Copy, false), (Mode::Move, true)] {
+        // With the rename to the Trash made, before and after it is noted.
+        for after in ["before\ttrashed\t", "after\ttrashed\t"] {
+            let (w, text) = cut_between(mode, far, after);
+            assert_old_in_trash(&w, &text);
+            let new = format!(
+                "The new one is in its old place, {}",
+                w.at("src/a").display()
+            );
+            assert!(text.contains(&new), "{text}");
+        }
+    }
+}
+
+#[test]
+fn cut_off_between_trashing_and_renaming_says_nothing_of_the_new_one() {
+    let (w, text) = cut_between(Mode::Move, false, "after\ttrashed\t");
+    assert_old_in_trash(&w, &text);
+    assert!(!text.contains("new one"), "{text}");
+    assert!(!text.contains("src"), "{text}");
+}

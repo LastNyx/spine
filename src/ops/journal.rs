@@ -328,10 +328,14 @@ impl Read {
         ours && (self.told || !self.cut_off())
     }
 
+    fn transfer(&self) -> bool {
+        matches!(self.doing.as_deref(), Some("copy" | "move"))
+    }
+
     /// Items, not lines: a source removed after its copy is the same item, and
     /// what made way in a copy or move is none.
     fn done(&self) -> usize {
-        let transfer = matches!(self.doing.as_deref(), Some("copy" | "move"));
+        let transfer = self.transfer();
         let items: HashSet<&Path> = self
             .records
             .iter()
@@ -489,6 +493,18 @@ fn seen(path: &Path) -> Option<Identity> {
         .map(|meta| Identity::of(&meta))
 }
 
+/// Whether `now` is the item `was` tells of; `None` where that is not known.
+fn same_item(was: Identity, now: Identity) -> Option<bool> {
+    if was.inode == 0 {
+        return None;
+    }
+    if was.inode != now.inode {
+        return Some(false);
+    }
+    // A btrfs subvolume can have another device number after a restart.
+    (was.device == now.device || (was.size, was.mtime) == (now.size, now.mtime)).then_some(true)
+}
+
 /// Says where the item of the change, or of the copy begun, is now.
 fn stopped(read: &Read, mounts: &[(PathBuf, bool)]) -> Option<String> {
     let last = read.records.last();
@@ -537,10 +553,10 @@ fn stopped(read: &Read, mounts: &[(PathBuf, bool)]) -> Option<String> {
             paths.join(" and ")
         ));
     }
-    let ours = |path: &&PathBuf| {
-        seen(path)
-            .is_some_and(|now| id.is_none_or(|id| (id.device, id.inode) == (now.device, now.inode)))
-    };
+    let judged =
+        |path: &&PathBuf| seen(path).map(|now| id.map_or(Some(true), |id| same_item(id, now)));
+    let ours = |path: &&PathBuf| judged(path) == Some(Some(true));
+    let unsure = |path: &&PathBuf| judged(path) == Some(None);
     // A rename takes the identity along, so it tells the old place too. The old
     // place of a copy or a removed source has no identity to match.
     let renamed = read.copying.is_none()
@@ -566,6 +582,9 @@ fn stopped(read: &Read, mounts: &[(PathBuf, bool)]) -> Option<String> {
             .into_iter()
             .flatten()
             .any(|path| seen(path).is_some());
+    // What could be the item, though that is not known.
+    let doubt_old = old.filter(|path| renamed && unsure(path));
+    let doubt_new = new.filter(|path| read.copying.is_none() && unsure(path));
     let kind = if trash { "the Trash" } else { "its new place" };
     let place = match (old_there, new_there) {
         _ if unknown => match (old, new) {
@@ -576,6 +595,37 @@ fn stopped(read: &Read, mounts: &[(PathBuf, bool)]) -> Option<String> {
             ),
             _ => format!("it is not known whether {} is the item", item.display()),
         },
+        _ if doubt_old.is_some() || doubt_new.is_some() => {
+            let could: Vec<String> = [old_there.or(doubt_old), new_there.or(doubt_new)]
+                .into_iter()
+                .flatten()
+                .map(|path| path.display().to_string())
+                .collect();
+            match &could[..] {
+                [one] => format!("it is not known whether {one} is the item"),
+                _ => format!(
+                    "it is not known which of {} is the item",
+                    could.join(" and ")
+                ),
+            }
+        }
+        // What made way in a copy or move has the name of what was to come.
+        (None, Some(new)) if trash && read.transfer() => {
+            // Named by the journal only where the new one is a copy.
+            let coming = read
+                .copies
+                .iter()
+                .rev()
+                .find(|(to, _)| Some(to) == old)
+                .map(|(_, from)| from)
+                .filter(|from| !remote(from, mounts) && seen(from).is_some())
+                .map(|from| format!(". The new one is in its old place, {}", from.display()))
+                .unwrap_or_default();
+            format!(
+                "the file that was there before is in the Trash, {}{coming}",
+                new.display()
+            )
+        }
         (Some(old), Some(new)) => format!(
             "it is in both places, {} and {}",
             old.display(),
