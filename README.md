@@ -23,7 +23,7 @@
 
 > [!NOTE]
 > Spine is days old, so try it on files you have a copy of. This version can copy, move, merge, rename,
-> make folders, move to the Trash and undo. It has no permanent delete.
+> make folders, change permissions, move to the Trash and undo. It has no permanent delete.
 
 ## The stage
 
@@ -58,6 +58,17 @@ The big folder name is also the search field. Start typing anywhere and it searc
 | `/usr/share` or `~/Doc` | a folder, Tab completes it |
 
 The insides of hidden folders, `node_modules`, `.git`, caches, build folders and virtual environments are skipped. When nothing matches, one button searches them too.
+
+## Moving files
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/clash.jpg" alt="Two versions of a picture side by side, with a choice for each"><br>When names clash, you see both versions and pick. A replaced file goes to the Trash.</td>
+    <td width="50%"><img src="docs/images/light.jpg" alt="A folder of photos in the light theme"><br>Dark is the default. One button switches to light.</td>
+  </tr>
+</table>
+
+Copy, move, rename, new folder, Trash and permission changes are steps you can undo and redo. Files copied or cut in Dolphin paste in Spine, and the other way round. Alt+Enter shows the properties of the selection and changes its permissions.
 
 ## Measured
 
@@ -124,7 +135,9 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Key | Does |
 |---|---|
 | Any letter, Ctrl+F | search |
-| Up, Down, Enter | move, open |
+| Up, Down, Home, End, Page Up, Page Down | move through the list, with Shift to select |
+| Enter | open |
+| Ctrl+click, Shift+click, Ctrl+A | select more, select all |
 | Space, Escape | the stage fills the window, and back |
 | Backspace, Alt+Up | parent folder |
 | Alt+Left, Alt+Right, mouse side buttons | back, forward |
