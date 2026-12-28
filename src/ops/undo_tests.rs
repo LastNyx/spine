@@ -1,7 +1,7 @@
 //! Undo, redo and history, each in a folder of the test's own.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -604,7 +604,18 @@ fn graft(model: &mut Model, from: &Path, to: &Path, moving: bool) {
     }
 }
 
-fn free(model: &Model, target: &Path, folder: bool) -> PathBuf {
+/// The names the sources are to arrive under, which "keep both" must not take.
+fn claim(model: &Model, source: &Path, target: &Path, claimed: &mut BTreeSet<PathBuf>) {
+    claimed.insert(target.into());
+    if source != target && is_folder(model, source) && is_folder(model, target) {
+        for child in children(model, source) {
+            let to = target.join(child.file_name().unwrap());
+            claim(model, &child, &to, claimed);
+        }
+    }
+}
+
+fn free(model: &Model, target: &Path, folder: bool, claimed: &BTreeSet<PathBuf>) -> PathBuf {
     let name = target.file_name().unwrap().to_str().unwrap();
     let (stem, extension) = match name.rfind('.') {
         Some(at) if at > 0 && !folder => name.split_at(at),
@@ -612,12 +623,19 @@ fn free(model: &Model, target: &Path, folder: bool) -> PathBuf {
     };
     (2..)
         .map(|n| target.with_file_name(format!("{stem} ({n}){extension}")))
-        .find(|path| !model.contains_key(path))
+        .find(|path| !model.contains_key(path) && !claimed.contains(path))
         .unwrap()
 }
 
 /// What a copy or move of `source` to `target` does, one choice for all.
-fn merge(model: &mut Model, source: &Path, target: &Path, way: Mode, choice: Choice) {
+fn merge(
+    model: &mut Model,
+    source: &Path,
+    target: &Path,
+    way: Mode,
+    choice: Choice,
+    claimed: &BTreeSet<PathBuf>,
+) {
     let moving = way == Mode::Move;
     let folder = is_folder(model, source);
     if !model.contains_key(target) {
@@ -625,7 +643,7 @@ fn merge(model: &mut Model, source: &Path, target: &Path, way: Mode, choice: Cho
     } else if folder && is_folder(model, target) && source != target {
         for child in children(model, source) {
             let to = target.join(child.file_name().unwrap());
-            merge(model, &child, &to, way, choice);
+            merge(model, &child, &to, way, choice, claimed);
         }
         if moving && children(model, source).is_empty() {
             model.remove(source);
@@ -636,7 +654,7 @@ fn merge(model: &mut Model, source: &Path, target: &Path, way: Mode, choice: Cho
                 graft(model, source, target, moving);
             }
             Choice::Both if !(moving && source == target) => {
-                let to = free(model, target, folder);
+                let to = free(model, target, folder, claimed);
                 graft(model, source, &to, moving);
             }
             _ => {}
@@ -727,7 +745,9 @@ fn random_steps_agree_with_a_model() {
                     if inside || model.len() > 60 {
                         continue;
                     }
-                    merge(&mut model, &source, &target, way, choice);
+                    let mut claimed = BTreeSet::new();
+                    claim(&model, &source, &target, &mut claimed);
+                    merge(&mut model, &source, &target, way, choice, &claimed);
                     let plan = plan(&[root.join(&source)], &root.join(&folder), way, &control)
                         .unwrap_or_else(|error| panic!("{context}: {error}"));
                     let choices = plan
@@ -767,7 +787,7 @@ fn random_steps_agree_with_a_model() {
                     assert_eq!(w.history.position(), to, "{context}");
                     model = states[to].clone();
                 }
-                _ if at < w.history.steps().len() => {
+                6..=8 if at < w.history.steps().len() => {
                     // Every clash got a choice, and the tree is as it was.
                     assert_eq!(w.redo(), 0, "{context}");
                     model = states[at + 1].clone();
