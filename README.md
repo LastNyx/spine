@@ -77,6 +77,16 @@ Dolphin 26.12 opened the same 100,000 files on the same machine in a fresh profi
 
 The benchmarks are built in: `spine --bench-open PATH`, `--bench-search "words"`, `--sample --bench-stage`.
 
+## Install
+
+After [building it](#build-it), this puts Spine into `~/.local` for your user: the program, a menu entry and the icon. It needs no root and downloads nothing.
+
+```sh
+./packaging/install.sh
+```
+
+Run it again after a new build to update; a Spine that is open goes on until you close it. `--prefix DIR` installs into another folder, and `--remove` (with the same `--prefix`) takes those three files away again. Your settings, journals and logs in `~/.local/state/spine` stay. Spine does not become your default file manager.
+
 ## Build it
 
 There are no packages yet. You need Rust through [rustup](https://rustup.rs), a C compiler, and a GPU with Vulkan. The first build compiles GPUI and takes about 15 minutes on the laptop above.
