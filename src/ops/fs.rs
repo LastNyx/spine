@@ -264,6 +264,9 @@ fn write_file(
     fill: impl FnOnce(&File, &Path, &mut Vec<Problem>) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
     let temp = temporary_name(parent(target));
+    if let Some(from) = from {
+        out.copying(from, target);
+    }
     let file = gate(Op::Create, &temp)
         .and_then(|()| {
             File::options()
@@ -295,6 +298,7 @@ fn write_file(
 }
 
 /// Adds a file that `write` fills. An existing `target` stays as it is.
+#[cfg(test)]
 pub fn place_new(
     target: &Path,
     control: &Control,
@@ -823,6 +827,7 @@ fn copy_into<'a>(
 }
 
 /// Copies one file or link.
+#[cfg(test)]
 pub fn copy_file(source: &Path, target: &Path, control: &Control) -> Outcome {
     let source = plain(source);
     if fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_dir()) {
@@ -837,6 +842,7 @@ pub fn copy_file(source: &Path, target: &Path, control: &Control) -> Outcome {
 
 /// Copies a file, link or folder with all it holds. It stops at the first
 /// failure; what was copied by then is whole and told.
+#[cfg(test)]
 pub fn copy_tree(source: &Path, target: &Path, control: &Control) -> Outcome {
     let mut out = Outcome::default();
     let error = copy_into(&plain(source), &plain(target), control, &mut out).err();
@@ -845,6 +851,7 @@ pub fn copy_tree(source: &Path, target: &Path, control: &Control) -> Outcome {
 }
 
 /// Moves a file, link or folder to the free name `target`.
+#[cfg(test)]
 pub fn move_entry(source: &Path, target: &Path, control: &Control) -> Outcome {
     let mut out = Outcome::default();
     let error = move_into(&plain(source), &plain(target), control, &mut out).err();

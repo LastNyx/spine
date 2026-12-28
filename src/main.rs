@@ -11,8 +11,6 @@ mod log_file;
 mod mosaic;
 mod naming;
 mod open;
-// Undo, redo and the Trash view get their callers with the history strip.
-#[allow(dead_code)]
 mod ops;
 mod pdf;
 mod places;

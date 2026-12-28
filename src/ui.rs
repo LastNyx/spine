@@ -691,6 +691,7 @@ impl Shell {
                 .unwrap_or(true)
         });
         shell.read_mounts(cx);
+        shell.read_cut_off(cx);
         shell.start_reads(window, cx);
         shell.follow_places(cx);
         shell.find_monospace(cx);

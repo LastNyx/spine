@@ -1,5 +1,6 @@
 //! What the window shows about steps: the clash choosing, the history strip,
-//! the reports and the Trash. No disk is read or written on the UI thread.
+//! the reports, the notice of a cut-off step and the Trash. No disk is read or
+//! written on the UI thread.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use crate::clash::{self, Ask, Duel, From, Newer, Weight};
 use crate::history::Strip;
 use crate::jobs::{self, How, To};
 use crate::listing::{self, Date};
+use crate::ops::journal::{self, Journal, Unfinished};
 use crate::ops::plan::{Choice, Kind, Mode};
 use crate::ops::trash::{Item, Listing, Trash};
 use crate::shelf::Held;
@@ -63,6 +65,8 @@ pub(super) struct Panels {
     /// The history moved on since `strip` was taken.
     pub(super) stale: bool,
     pub(super) reports: Vec<String>,
+    /// Steps an earlier run ended in, until dismissed.
+    cut_off: Vec<Unfinished>,
     choosing: Option<Choosing>,
     /// Clashes of other steps, to be asked after this one.
     asks: VecDeque<(Box<Ask>, Option<Held>)>,
@@ -730,11 +734,89 @@ impl Shell {
         );
     }
 
+    /// Looks, once at start and off the UI thread, for steps that were cut
+    /// off.
+    pub(super) fn read_cut_off(&mut self, cx: &mut Context<Self>) {
+        let read = cx.background_spawn(async {
+            match Journal::folder() {
+                Ok(folder) => jobs::at_start(&folder),
+                Err(error) => {
+                    log::warn!("journals: {error}");
+                    Vec::new()
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let found = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.panels.cut_off = found;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn dismiss_cut_off(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.panels.cut_off.len() {
+            return;
+        }
+        let journal = self.panels.cut_off.remove(ix).journal;
+        cx.background_spawn(async move {
+            if let Err(error) = journal::told(&journal) {
+                log::warn!("journal {}: {error}", journal.display());
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The notices of cut-off steps, drawn as the reports are.
+    fn cut_off_notices(&self, cx: &mut Context<Self>) -> Vec<gpui::Div> {
+        let notice = |(ix, step): (usize, &Unfinished)| {
+            let open = step.folder.clone().map(|folder| {
+                button(format!("cut-off-open-{ix}"), "Open folder", false).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        let folder = folder.clone();
+                        this.change(window, cx, |tabs| {
+                            if tabs.active().path() != folder {
+                                tabs.navigate(folder);
+                            }
+                        });
+                    },
+                ))
+            });
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_start()
+                .gap(px(ROW_GAP))
+                .px(px(ROW_LEFT))
+                .py(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_weight(FontWeight::BOLD)
+                        .children(step.lines().iter().map(|line| div().child(plain(line)))),
+                )
+                .children(open)
+                .child(
+                    button(format!("cut-off-dismiss-{ix}"), "Dismiss", false).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.dismiss_cut_off(ix, cx);
+                        }),
+                    ),
+                )
+        };
+        self.panels.cut_off.iter().enumerate().map(notice).collect()
+    }
+
     /// The reports of what did not go as asked, until dismissed.
     pub(super) fn reports_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
-        if self.panels.reports.is_empty() {
+        if self.panels.reports.is_empty() && self.panels.cut_off.is_empty() {
             return None;
         }
+        let cut_off = self.cut_off_notices(cx);
         let reports = self.panels.reports.iter().enumerate().map(|(ix, report)| {
             div()
                 .flex_shrink_0()
@@ -771,6 +853,7 @@ impl Shell {
                 .flex_col()
                 .bg(rgb(TEXT))
                 .text_color(rgb(BACKGROUND))
+                .children(cut_off)
                 .children(reports),
         )
     }

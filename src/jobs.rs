@@ -12,6 +12,7 @@ use crate::clash::{Answers, Ask, From};
 use crate::history::label;
 use crate::mosaic::Touched;
 use crate::naming;
+use crate::ops::journal::{self, Unfinished};
 use crate::ops::plan::{Clash, Mode, plan};
 use crate::ops::run::{Report, run};
 use crate::ops::trash::{Item, Trash};
@@ -342,6 +343,22 @@ fn journals_since(folder: &Path, stamp: &str) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// What is done with the journals at start: the steps that were cut off are
+/// written to the log and returned, and old journals that are done with are
+/// removed. Blocks: not for the UI thread.
+pub fn at_start(folder: &Path) -> Vec<Unfinished> {
+    let found = journal::unfinished(folder).unwrap_or_else(|error| {
+        log::warn!("journals in {}: {error}", folder.display());
+        Vec::new()
+    });
+    for step in &found {
+        let name = name_of(&step.journal);
+        log::warn!("cut off step, journal {name}: {}", step.lines().join(" "));
+    }
+    journal::prune(folder, SystemTime::now());
+    found
 }
 
 /// What the log is told of one step: a line at its start, one for each problem
@@ -865,6 +882,38 @@ mod tests {
         assert!(text.lines().all(|line| line.starts_with("20")), "{text}");
         let errors = |line: &&str| line.contains(" ERROR ") && line.contains("rename: error: ");
         assert_eq!(text.lines().filter(errors).count(), 1, "{text}");
+    }
+
+    #[test]
+    fn cut_off_child_process() {
+        use crate::log_file::tests::child_task;
+        let Some((task, root)) = child_task() else {
+            return;
+        };
+        if task != "cut off" {
+            return;
+        }
+        crate::log_file::install();
+        crate::log_file::start(Some(root.join("log")));
+        assert_eq!(at_start(&root.join("journal")).len(), 1);
+        crate::log_file::end();
+    }
+
+    #[test]
+    fn cut_off_step_is_written_to_the_log_with_its_journal() {
+        use crate::log_file::tests::{child, texts};
+        let t = Temp::new();
+        // Created and dropped without its closing line.
+        let journal = crate::ops::journal::Journal::create(&t.at("journal")).unwrap();
+        let name = name_of(journal.path());
+        drop(journal);
+        let test = "jobs::tests::cut_off_child_process";
+        assert!(child(test, "cut off", &t.0).status().unwrap().success());
+        let text = &texts(&t.at("log"))[0];
+        assert!(
+            text.contains(&format!("cut off step, journal {name}: ")),
+            "{text}"
+        );
     }
 
     #[test]
