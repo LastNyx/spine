@@ -1,0 +1,134 @@
+<p align="center">
+  <img src="docs/images/banner.jpg" width="100%" alt="Spine, a Linux file manager that shows your files, not their icons">
+</p>
+
+<h1 align="center"><img src="assets/brand/spine.svg" width="44" align="top" alt=""> Spine</h1>
+
+<p align="center">
+  A Linux file manager that shows the files themselves.<br>
+  Pictures, PDFs, video, code and whole folders at full size, and every name in your home folder as you type.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/platform-Linux-0a0a0b?labelColor=0a0a0b&color=ff5a36" alt="Linux">
+  <img src="https://img.shields.io/badge/Rust-1.101-0a0a0b?labelColor=0a0a0b&color=ff5a36" alt="Rust 1.101">
+  <img src="https://img.shields.io/badge/UI-GPUI_0.3-0a0a0b?labelColor=0a0a0b&color=ff5a36" alt="GPUI 0.3">
+  <img src="https://img.shields.io/badge/license-MIT-0a0a0b?labelColor=0a0a0b&color=ff5a36" alt="MIT license">
+  <img src="https://img.shields.io/badge/status-early-0a0a0b?labelColor=0a0a0b&color=ff5a36" alt="Early version">
+</p>
+
+<p align="center">
+  <img src="docs/images/demo.gif" width="100%" alt="Moving through a folder of photos, searching by typing, and stepping through a video">
+</p>
+
+> [!NOTE]
+> Spine is days old. This version browses, searches and previews, and it cannot change your files.
+> Copy, move, merge, Trash and undo are built on a separate branch and are being reviewed.
+
+## The stage
+
+Most file managers give the right half of the window to a small thumbnail and a list of properties. Spine gives it to the file.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/folder.jpg" alt="A folder shown as a mosaic of its contents"><br>A folder is a mosaic of what is inside it. Bigger files get bigger tiles, and subfolders keep their own frame.</td>
+    <td width="50%"><img src="docs/images/photo.jpg" alt="A photo filling the stage"><br>Pictures fill the stage.</td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/pdf.jpg" alt="A PDF page shown as a sheet of paper"><br>PDFs open as a sheet of paper. Turn pages with the wheel or Page Down.</td>
+    <td><img src="docs/images/video.jpg" alt="A video frame with a position line"><br>Move the pointer across a video to step through it.</td>
+  </tr>
+</table>
+
+It also shows SVG, the contents of archives without unpacking them, text and code, and the title and artist of sound files.
+
+## Search is the title
+
+<img src="docs/images/search.jpg" width="100%" alt="Search results for a word typed into the folder title">
+
+The big folder name is also the search field. Start typing anywhere and it searches your home folder and the drives you have mounted. The first result is on the stage before you press anything.
+
+| Type | To find |
+|---|---|
+| `invoice 2026` | names with both words, in any order |
+| `beach ext:jpg,png` | only these file types |
+| `main in:website` | a word in the folder path |
+| `notes type:folder` | folders only |
+| `lbrary` | `library`, one typo is forgiven |
+| `/usr/share` or `~/Doc` | a folder, Tab completes it |
+
+The insides of hidden folders, `node_modules`, `.git`, caches, build folders and virtual environments are skipped. When nothing matches, one button searches them too.
+
+## Measured
+
+On an 8-thread laptop with Intel UHD 630 graphics, on 28 December 2026, release build.
+
+| | |
+|---|---|
+| Folder with 100,000 files, first rows | 114 to 153 ms |
+| The same folder, all rows | 208 to 278 ms |
+| Memory with that folder open | 99 MB |
+| Search index of a home folder, 545,139 names | 20 MB, built in about half a second once the disk cache is warm |
+| Search result on screen after a key | 33 ms, 67 ms for a single letter |
+| Next picture in a folder | 17 ms |
+| Picture opened before: preview, then sharp | 33 ms, then about 120 ms |
+
+Dolphin 26.12 opened the same 100,000 files on the same machine in a fresh profile. It showed files within one to two seconds of starting, was still listing after five, and used 165 MB once it had finished. Those times come from screenshots and include program start, so they are not a like-for-like race with the numbers above.
+
+The benchmarks are built in: `spine --bench-open PATH`, `--bench-search "words"`, `--sample --bench-stage`.
+
+## Build it
+
+There are no packages yet. You need Rust through [rustup](https://rustup.rs), a C compiler, and a GPU with Vulkan. The first build compiles GPUI and takes about 15 minutes on the laptop above.
+
+```sh
+# Arch, CachyOS
+sudo pacman -S --needed base-devel libxkbcommon libxkbcommon-x11 libxcb wayland fontconfig vulkan-icd-loader \
+  bubblewrap poppler ffmpeg libarchive
+
+git clone https://github.com/LastNyx/spine
+cd spine
+cargo build --release
+./target/release/spine
+```
+
+The second line of packages is optional. Without `bubblewrap` there are no PDF, video, archive or sound previews, because Spine only runs those tools inside a sandbox.
+
+Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual display. Other desktops and distributions have not been tried.
+
+## Keys
+
+| | |
+|---|---|
+| Any letter, Ctrl+F | search |
+| Up, Down, Enter | move, open |
+| Backspace, Alt+Up | parent folder |
+| Alt+Left, Alt+Right, mouse side buttons | back, forward |
+| Ctrl+T, Ctrl+W, Ctrl+Tab | new tab, close, switch |
+| Middle click on a folder | open in a new tab |
+| Ctrl+H, F5 | hidden files, read again |
+
+Each tab keeps its own history, selection and scroll position.
+
+## How it is kept safe
+
+- Files are untrusted. `pdftoppm`, `ffmpeg` and `bsdtar` run in a `bubblewrap` sandbox with no network, a memory and time limit, and read access to the one file they are asked about.
+- Programs and scripts are not run when you open them.
+- Network and FUSE folders are never read for a preview you did not ask for.
+- Spine writes only to `~/.cache/spine`: small previews and the search index, readable by you alone.
+
+For the branch that changes files, a test kills the program at random moments during copies, moves, merges and undo, then checks that every file still exists. It has passed 1,800 rounds.
+
+## Not there yet
+
+Copying, moving and Trash (in review), pasting files copied in another file manager, network folders, icon view, a light theme, packages.
+
+## How it is made
+
+Spine is designed and directed by [LastNyx](https://github.com/LastNyx). Most of the code is written by AI agents, then reviewed, tested and tried on screen before it is merged. The photos in the pictures above were made with ComfyUI.
+
+The interface is drawn with [GPUI](https://www.gpui.rs), the UI library of the Zed editor. The typeface is [Anybody](https://github.com/Etcetera-Type-Co/Anybody), which can be very narrow or very wide, so every folder name fills its column.
+
+## License
+
+[MIT](LICENSE). The fonts in `assets/fonts` are under the [SIL Open Font License](assets/fonts/OFL.txt).
