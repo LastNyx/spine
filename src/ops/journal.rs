@@ -499,7 +499,7 @@ fn stopped(read: &Read, mounts: &[(PathBuf, bool)]) -> Option<String> {
         (None, Some(Record { done, change })) => {
             let how = if *done { "after" } else { "at" };
             match change {
-                Change::CreatedDir { path, .. } => (how, None, Some(path), false, None),
+                Change::CreatedDir { path, id } => (how, None, Some(path), false, Some(*id)),
                 Change::Created { from, path, id } => {
                     (how, from.as_ref(), Some(path), false, Some(*id))
                 }
@@ -538,28 +538,44 @@ fn stopped(read: &Read, mounts: &[(PathBuf, bool)]) -> Option<String> {
         ));
     }
     let ours = |path: &&PathBuf| {
-        seen(path).is_some_and(|now| {
-            id.is_none_or(|id| id.inode == 0 || (id.device, id.inode) == (now.device, now.inode))
-        })
+        seen(path)
+            .is_some_and(|now| id.is_none_or(|id| (id.device, id.inode) == (now.device, now.inode)))
     };
-    // The old place of a copy or a removed source has no identity to match.
-    let old_there = old.filter(|path| {
-        if matches!(
+    // A rename takes the identity along, so it tells the old place too. The old
+    // place of a copy or a removed source has no identity to match.
+    let renamed = read.copying.is_none()
+        && matches!(
             last,
             Some(Record {
-                change: Change::Moved { .. },
+                change: Change::Moved { .. } | Change::Trashed { .. },
                 ..
             })
-        ) && read.copying.is_none()
-        {
+        );
+    let old_there = old.filter(|path| {
+        if renamed {
             ours(path)
         } else {
             seen(path).is_some()
         }
     });
-    let new_there = new.filter(ours);
+    // Nothing has arrived while the copy is not whole.
+    let new_there = new.filter(|path| read.copying.is_none() && ours(path));
+    // An empty identity leaves nothing to tell the item by.
+    let unknown = id.is_some_and(|id| id.inode == 0)
+        && [old, new]
+            .into_iter()
+            .flatten()
+            .any(|path| seen(path).is_some());
     let kind = if trash { "the Trash" } else { "its new place" };
     let place = match (old_there, new_there) {
+        _ if unknown => match (old, new) {
+            (Some(old), Some(new)) => format!(
+                "it is not known which of {} and {} is the item",
+                old.display(),
+                new.display()
+            ),
+            _ => format!("it is not known whether {} is the item", item.display()),
+        },
         (Some(old), Some(new)) => format!(
             "it is in both places, {} and {}",
             old.display(),
@@ -571,7 +587,18 @@ fn stopped(read: &Read, mounts: &[(PathBuf, bool)]) -> Option<String> {
         (None, None) if old.is_none() => "it is not there".into(),
         (None, None) => "it is in neither place".into(),
     };
-    Some(format!("{start}: {place}"))
+    let kept = read
+        .copying
+        .as_ref()
+        .filter(|(to, _)| seen(to).is_some())
+        .map(|(to, _)| {
+            format!(
+                ". {} still holds the file that was there before",
+                to.display()
+            )
+        })
+        .unwrap_or_default();
+    Some(format!("{start}: {place}{kept}"))
 }
 
 /// The temporary files in the folders the journal names.

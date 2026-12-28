@@ -364,12 +364,20 @@ impl Program {
     }
 }
 
+/// What is told of the lines that did not fit in the queue.
+fn dropped_lines(count: usize) -> String {
+    match count {
+        1 => "1 line was dropped".into(),
+        _ => format!("{count} lines were dropped"),
+    }
+}
+
 /// The writer thread: the queue to the file, until the queue is gone.
 fn write_all(receiver: &Receiver<Message>, sink: &Sink, dropped: &AtomicUsize) {
     let tell_dropped = || {
         let count = dropped.swap(0, Ordering::SeqCst);
         if count > 0 {
-            let line = formatted("WARN", &format!("{count} lines were dropped"));
+            let line = formatted("WARN", &dropped_lines(count));
             if sink.usual(&line).is_err() {
                 dropped.fetch_add(count, Ordering::SeqCst);
             }
@@ -727,10 +735,19 @@ pub(crate) mod tests {
         let written = text.matches(" flood").count();
         let dropped: usize = text
             .lines()
-            .filter_map(|line| line.strip_suffix(" lines were dropped"))
+            .filter_map(|line| {
+                line.strip_suffix(" lines were dropped")
+                    .or_else(|| line.strip_suffix(" line was dropped"))
+            })
             .map(|line| line.rsplit(' ').next().unwrap().parse::<usize>().unwrap())
             .sum();
         assert_eq!(written + dropped, 20_000);
+    }
+
+    #[test]
+    fn log_one_dropped_line_is_singular() {
+        assert_eq!(dropped_lines(1), "1 line was dropped");
+        assert_eq!(dropped_lines(2), "2 lines were dropped");
     }
 
     #[test]

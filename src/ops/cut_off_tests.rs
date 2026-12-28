@@ -14,7 +14,7 @@ use rustix::io::Errno;
 
 use super::fs::{Op, inject};
 use super::journal::{self, Journal, Unfinished};
-use super::plan::{Mode, plan};
+use super::plan::{Choice, Mode, plan};
 use super::tests::Temp;
 use super::trash::Trash;
 use super::undo::History;
@@ -346,4 +346,217 @@ fn cut_off_removal_takes_only_old_journals_that_are_done_with() {
     ] {
         assert!(fs::symlink_metadata(stays).is_ok(), "{stays:?}");
     }
+}
+
+/// Cuts a step that replaces `dst/a` by `src/a` while the new file is written.
+fn cut_replacing(mode: Mode, far: bool) -> (World, String) {
+    let mut w = world();
+    let a = w.put("src/a");
+    w.put("dst/a");
+    let sources = std::slice::from_ref(&a);
+    let plan = plan(sources, &w.at("dst"), mode, &Control::default()).unwrap();
+    {
+        let _hook = inject::set(move |op, path| {
+            assert!(
+                op != Op::Sync || !path.to_string_lossy().ends_with(".part"),
+                "cut here"
+            );
+            (far && op == Op::Mount).then_some(Errno::XDEV)
+        });
+        let choices = HashMap::from([(a.clone(), Choice::Take)]);
+        cut(|| {
+            w.history
+                .transfer(&plan, &choices, &w.trash, &Control::default());
+        });
+    }
+    assert_eq!(fs::read_to_string(w.at("dst/a")).unwrap(), "dst/a");
+    let text = told(&w.one());
+    (w, text)
+}
+
+fn assert_still_old(w: &World, text: &str) {
+    let old = format!("it is in its old place, {}", w.at("src/a").display());
+    let kept = format!(
+        "{} still holds the file that was there before",
+        w.at("dst/a").display()
+    );
+    assert!(text.contains(&old), "{text}");
+    assert!(text.contains(&kept), "{text}");
+    assert!(!text.contains("both places"), "{text}");
+    assert!(!text.contains("new place"), "{text}");
+}
+
+#[test]
+fn cut_off_replacing_copy_says_the_item_is_in_its_old_place() {
+    let (w, text) = cut_replacing(Mode::Copy, false);
+    assert!(text.contains("Copy into"), "{text}");
+    assert_still_old(&w, &text);
+}
+
+#[test]
+fn cut_off_replacing_move_to_another_drive_says_the_item_is_in_its_old_place() {
+    let (w, text) = cut_replacing(Mode::Move, true);
+    assert!(text.contains("Move into"), "{text}");
+    assert_still_old(&w, &text);
+}
+
+/// A journal of one change of `dst/a`, from `src/a`, without an identity.
+fn without_identity(w: &World, when: &str, kind: &str) {
+    fs::create_dir_all(w.at("journal")).unwrap();
+    let line = format!(
+        "spine-journal\t1\n{when}\t{kind}\t{}\t{}\t\t0\t0\t0\t0\t0\t0\n",
+        w.at("dst/a").display(),
+        w.at("src/a").display()
+    );
+    fs::write(w.at("journal/1.journal"), line).unwrap();
+}
+
+/// No sentence may say where the item is.
+fn assert_unproven(text: &str) {
+    assert!(text.contains("it is not known"), "{text}");
+    for claim in ["both places", "new place", "old place", "in the Trash"] {
+        assert!(!text.contains(claim), "{claim}: {text}");
+    }
+}
+
+#[test]
+fn cut_off_line_without_identity_names_both_paths_and_claims_neither() {
+    // Each kind of change that is told by its identity.
+    for kind in ["moved", "created", "trashed"] {
+        for present in [&["src/a"][..], &["dst/a"], &["src/a", "dst/a"]] {
+            for when in ["before", "after"] {
+                let w = world();
+                for name in present {
+                    w.put(name);
+                }
+                without_identity(&w, when, kind);
+                let text = told(&w.one());
+                assert_unproven(&text);
+                for name in ["src/a", "dst/a"] {
+                    let path = w.at(name).display().to_string();
+                    assert!(text.contains(&path), "{kind} {present:?}: {text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cut_off_line_without_identity_and_nothing_there_says_so() {
+    let w = world();
+    without_identity(&w, "before", "moved");
+    let text = told(&w.one());
+    assert!(text.contains("it is in neither place"), "{text}");
+}
+
+/// Ends the step after a folder is made and before that is written down.
+fn cut_after_mkdir() -> inject::Guard {
+    cut_at(1, |op, path| {
+        op == Op::Write
+            && path.extension() == Some(OsStr::new("journal"))
+            && fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .last()
+                .is_some_and(|line| line.starts_with("before\tmkdir\t"))
+    })
+}
+
+/// A `mkdir` line names no other place than the folder.
+fn assert_folder_unproven(w: &World, name: &str) {
+    assert!(w.at(name).is_dir());
+    let text = told(&w.one());
+    let unknown = format!(
+        "it is not known whether {} is the item",
+        w.at(name).display()
+    );
+    assert!(text.contains(&unknown), "{text}");
+    assert_unproven(&text);
+}
+
+#[test]
+fn cut_off_while_a_copy_makes_a_folder() {
+    let mut w = world();
+    w.put("src/d/f");
+    {
+        let _hook = cut_after_mkdir();
+        cut(|| w.transfer(&[w.at("src/d")], Mode::Copy, &Control::default()));
+    }
+    assert_folder_unproven(&w, "dst/d");
+}
+
+#[test]
+fn cut_off_while_a_new_folder_is_made() {
+    let mut w = world();
+    {
+        let _hook = cut_after_mkdir();
+        cut(|| {
+            w.history.new_folder(&w.at("new"), &Control::default());
+        });
+    }
+    assert_folder_unproven(&w, "new");
+}
+
+#[test]
+fn cut_off_while_a_put_back_makes_a_folder() {
+    let mut w = world();
+    let f = w.put("src/p/f");
+    w.history.trash(&[f], &w.trash, &Control::default());
+    fs::remove_dir(w.at("src/p")).unwrap();
+    let items = w.trash.list().items;
+    {
+        let _hook = cut_after_mkdir();
+        cut(|| {
+            w.history.restore(&items, &w.trash, &Control::default());
+        });
+    }
+    assert_folder_unproven(&w, "src/p");
+}
+
+#[test]
+fn cut_off_while_an_undo_makes_a_folder_again() {
+    let mut w = world();
+    w.put("src/d/f");
+    {
+        let _far = inject::set(|op, _| (op == Op::Mount).then_some(Errno::XDEV));
+        w.transfer(&[w.at("src/d")], Mode::Move, &Control::default());
+    }
+    assert!(!w.at("src/d").exists());
+    {
+        let _hook = cut_after_mkdir();
+        cut(|| {
+            w.history.undo(&w.trash, &Control::default());
+        });
+    }
+    assert_folder_unproven(&w, "src/d");
+}
+
+/// Takes the closing line off the only journal, as a kill just before it.
+fn unend(w: &World) {
+    let path = w.journals().remove(0);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("end\tdone\n", "")).unwrap();
+}
+
+#[test]
+fn cut_off_does_not_take_another_folder_for_the_one_made() {
+    let mut w = world();
+    w.history.new_folder(&w.at("new"), &Control::default());
+    unend(&w);
+    fs::rename(w.at("new"), w.at("kept")).unwrap();
+    fs::create_dir(w.at("new")).unwrap();
+    let text = told(&w.one());
+    assert!(text.contains("it is not there"), "{text}");
+}
+
+#[test]
+fn cut_off_does_not_take_another_file_for_the_one_trashed() {
+    let mut w = world();
+    let a = w.put("src/a");
+    w.history.trash(&[a], &w.trash, &Control::default());
+    unend(&w);
+    w.put("src/a");
+    let text = told(&w.one());
+    assert!(text.contains("it is in the Trash, "), "{text}");
+    assert!(!text.contains("both places"), "{text}");
 }
