@@ -42,7 +42,8 @@ desktop=$prefix/share/applications/spine.desktop
 icon=$prefix/share/icons/hicolor/scalable/apps/spine.svg
 
 if [[ -n $remove ]]; then
-    rm -f -- "$binary" "$desktop" "$icon"
+    # spine.previous is the program an update has kept.
+    rm -f -- "$binary" "$binary.previous" "$desktop" "$icon"
     # The folder Spine itself uses: XDG_STATE_HOME if it is a full path.
     state=${XDG_STATE_HOME-}
     [[ $state == /* ]] || state=${HOME:-~}/.local/state

@@ -280,6 +280,27 @@ fn remove_takes_the_three_files_and_leaves_the_rest() {
 }
 
 #[test]
+fn remove_takes_the_program_an_update_has_kept() {
+    let sandbox = Sandbox::new();
+    ok(sandbox.run(&[]));
+    write(&sandbox.home().join(".local/bin/spine.previous"), "old");
+    ok(sandbox.run(&["--remove"]));
+    assert_eq!(files(&sandbox.home()), [""; 0]);
+}
+
+/// An update starts the new program this way before it takes the old one's
+/// place.
+#[test]
+fn update_the_program_says_its_version() {
+    let output = Command::new(env!("CARGO_BIN_EXE_spine"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    let said = format!("spine {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(ok(output), said);
+}
+
+#[test]
 fn remove_names_the_state_folder_that_spine_uses() {
     let sandbox = Sandbox::new();
     let output = sandbox
