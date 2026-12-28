@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crate::archive;
 use crate::listing::Row;
 use crate::mosaic::Folder;
+use crate::mosaic::Touched;
 use crate::sandbox::{Cancel, Ticket};
 use crate::video;
 
@@ -310,6 +311,9 @@ pub struct Stage<T> {
     across: Option<f32>,
     /// Not to be tried again while they stay wanted.
     failed: Vec<Picture>,
+    /// Decodes and reads under way whose file has been touched since.
+    outdated: Vec<(Picture, Quality)>,
+    outdated_reads: Vec<File>,
 }
 
 impl<T: Clone> Default for Stage<T> {
@@ -348,6 +352,8 @@ impl<T: Clone> Stage<T> {
             spent: Vec::new(),
             across: None,
             failed: Vec::new(),
+            outdated: Vec::new(),
+            outdated_reads: Vec::new(),
         }
     }
 
@@ -536,6 +542,51 @@ impl<T: Clone> Stage<T> {
 
     /// Takes the selection's target, the pictures likely to be next, and
     /// whether an arrow key is held. Returns what to load now.
+    /// Drops all that is kept of touched paths, so that the next `want` loads
+    /// it again. What is under way for them is not taken.
+    pub fn forget(&mut self, touched: &Touched) {
+        let near = |path: &Path| touched.near(path);
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.cache.kept)
+            .into_iter()
+            .partition(|kept| near(&kept.picture.path));
+        self.cache.kept = kept;
+        self.spent.extend(gone.into_iter().map(|kept| kept.value));
+        self.counts.retain(|path, _| !near(path));
+        self.lengths.retain(|path, _| !near(path));
+        self.failed.retain(|picture| !near(&picture.path));
+        for (picture, quality, ticket) in &self.decoding {
+            if near(&picture.path) {
+                ticket.cancel();
+                self.outdated.push((picture.clone(), *quality));
+            }
+        }
+        for file in &self.reading {
+            if near(&file.path) && !self.outdated_reads.contains(file) {
+                self.outdated_reads.push(file.clone());
+            }
+        }
+        for (file, ticket) in &self.looking {
+            if near(&file.path) {
+                ticket.cancel();
+            }
+        }
+        for (picture, ticket) in &self.framing {
+            if near(&picture.path) {
+                ticket.cancel();
+            }
+        }
+        let on_stage = match &self.target {
+            Target::Nothing => None,
+            Target::File(file) | Target::Look(file) => Some(&file.path),
+            Target::Picture(picture) => Some(&picture.path),
+        };
+        if on_stage.is_some_and(|path| near(path)) {
+            self.target = Target::Nothing;
+            self.ahead.clear();
+            self.show_target();
+        }
+    }
+
     pub fn want(&mut self, target: Target, ahead: Vec<Picture>, held: bool) -> Vec<Job> {
         let mut target = target;
         // A document stays on its page, also when the stage changes size.
@@ -608,6 +659,8 @@ impl<T: Clone> Stage<T> {
     pub fn cancelled(&mut self, picture: &Picture, quality: Quality) -> Vec<Job> {
         self.decoding
             .retain(|(running, asked, _)| (running, *asked) != (picture, quality));
+        self.outdated
+            .retain(|(running, asked)| (running, *asked) != (picture, quality));
         self.jobs()
     }
 
@@ -751,6 +804,12 @@ impl<T: Clone> Stage<T> {
         {
             self.decoding.remove(at);
         }
+        let outdated = (picture, asked);
+        if let Some(at) = self.outdated.iter().position(|(p, q)| (p, *q) == outdated) {
+            self.outdated.remove(at);
+            let free = decoded.map(|(_, value, _)| value);
+            return (free.into_iter().collect(), self.jobs());
+        }
         let wanted = matches!(&self.target, Target::Picture(wanted) if wanted == picture);
         let mut free = Vec::new();
         // A result the selection has moved on from is dropped.
@@ -813,6 +872,10 @@ impl<T: Clone> Stage<T> {
     /// Takes the answer to a text job, `None` if the file is not text.
     pub fn finish_text(&mut self, file: &File, text: Option<Text>) -> Vec<Job> {
         self.reading.retain(|running| running != file);
+        if let Some(at) = self.outdated_reads.iter().position(|old| old == file) {
+            self.outdated_reads.remove(at);
+            return self.jobs();
+        }
         if matches!(&self.target, Target::File(wanted) if wanted == file) {
             self.read = true;
             self.view = match text {
@@ -1535,5 +1598,41 @@ mod tests {
         }
         assert_eq!(of(&row("a.png", true)), Target::Nothing);
         assert_eq!(Target::of(Path::new("/d"), None, (1, 1)), Target::Nothing);
+    }
+
+    #[test]
+    fn stale_a_touched_file_is_read_again_and_one_elsewhere_is_not() {
+        let mut stage: Stage<u32> = Stage::default();
+        let text = Target::File(file("/d/a.txt"));
+        let ask = |stage: &mut Stage<u32>| stage.want(text.clone(), Vec::new(), false);
+        assert_eq!(ask(&mut stage), [Job::Text(file("/d/a.txt"))]);
+        stage.finish_text(&file("/d/a.txt"), None);
+        stage.forget(&Touched::of(["/e"]));
+        assert_eq!(ask(&mut stage), []);
+        stage.forget(&Touched::of(["/d"]));
+        assert_eq!(ask(&mut stage), [Job::Text(file("/d/a.txt"))]);
+        // Touched while it is read: that answer is dropped.
+        stage.forget(&Touched::of(["/d/a.txt"]));
+        assert_eq!(ask(&mut stage), []);
+        assert_eq!(
+            stage.finish_text(&file("/d/a.txt"), None),
+            [Job::Text(file("/d/a.txt"))]
+        );
+    }
+
+    #[test]
+    fn stale_kept_pictures_of_a_touched_folder_are_freed() {
+        let mut stage = Stage::default();
+        show(&mut stage, "/d/in/a", 1);
+        show(&mut stage, "/e/b", 2);
+        stage.forget(&Touched::of(["/d"]));
+        assert_eq!(stage.spent(), [1]);
+        assert_eq!(want(&mut stage, "/d/in/a"), [job("/d/in/a", Small)]);
+        stage.forget(&Touched::of(["/d/in/a"]));
+        // Decoded before the step: dropped, and decoded again.
+        assert_eq!(want(&mut stage, "/d/in/a"), []);
+        let (free, jobs) = done(&mut stage, "/d/in/a", Small, 3);
+        assert_eq!((free, jobs), (vec![3], vec![job("/d/in/a", Small)]));
+        assert_eq!(shown(&stage), None);
     }
 }

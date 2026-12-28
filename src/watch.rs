@@ -16,6 +16,7 @@ use notify::event::{ModifyKind, RenameMode};
 use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::listing::{Order, Row};
+use crate::mosaic::Touched;
 use crate::reader::{self, Reader, Ticket};
 
 /// How long events are collected before they are applied.
@@ -133,6 +134,20 @@ pub enum Change {
     },
     /// The whole folder afresh, or why it cannot be read.
     Reread(Result<Vec<Row>, String>),
+}
+
+impl Change {
+    /// What it changed in `folder`.
+    pub fn touched(&self, folder: &Path) -> Touched {
+        match self {
+            Change::Names { gone, put } => {
+                let names = gone.iter().map(OsString::as_os_str);
+                let names = names.chain(put.iter().map(Row::file_name));
+                Touched::of(names.map(|name| folder.join(name)))
+            }
+            Change::Reread(_) => Touched::of([folder]),
+        }
+    }
 }
 
 type Folders = Arc<Mutex<HashMap<PathBuf, Vec<Arc<Ticket>>>>>;
@@ -673,5 +688,16 @@ mod tests {
         tabs.reload();
         tabs.apply_change(visit, follow.collect().unwrap());
         assert!(listed(&tabs).is_empty());
+    }
+
+    #[test]
+    fn stale_a_change_in_a_watched_folder_touches_its_names_alone() {
+        let change = Change::Names {
+            gone: HashSet::from(["old".into()]),
+            put: vec![Row::new(0, "new".into(), false)],
+        };
+        let touched = change.touched(Path::new("/h/docs"));
+        assert!(touched.near(Path::new("/h/docs/old")) && touched.near(Path::new("/h/docs/new")));
+        assert!(touched.near(Path::new("/h")) && !touched.near(Path::new("/h/docs/same")));
     }
 }

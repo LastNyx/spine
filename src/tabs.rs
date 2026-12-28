@@ -133,6 +133,12 @@ impl Tab {
         self.place.selection.contains(name)
     }
 
+    /// Whether row `ix` is selected.
+    pub fn is_picked_at(&self, ix: usize) -> bool {
+        let row = self.list().get(ix);
+        row.is_some_and(|row| self.is_picked(row.file_name()))
+    }
+
     pub fn cursor(&self) -> Option<usize> {
         self.cursor
     }

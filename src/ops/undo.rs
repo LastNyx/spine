@@ -1,0 +1,980 @@
+//! Takes a step back, runs it again, and keeps the history of the session.
+//!
+//! Undo goes through the changes of a step newest first. Before each one the
+//! identity recorded then is compared with what is there now: what changed, is
+//! gone or whose old name is taken is left as it is and named. Nothing is
+//! replaced: every way back is one of the no-replace calls of `fs` and `trash`.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs::{self, File, Metadata, Permissions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use rustix::io::Errno;
+
+use super::fs::{
+    Op, copy_meta, errno, failed, gate, lstat, move_into, new_folder_into, parent, plain,
+    remove_moved_source, sync_dir,
+};
+use super::journal::Journal;
+use super::plan::{Choice, Clash, Kind, Mode, Plan, Side, plan};
+use super::run::{Report, run};
+use super::trash::{Item, Trash, put_back, take_out};
+use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
+
+/// Why a change was not taken back.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Why {
+    /// It is not what the step left there.
+    Changed,
+    Missing,
+    /// Where it was is in use.
+    Taken,
+    /// A folder the step made now holds something.
+    NotEmpty,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Left {
+    pub path: PathBuf,
+    pub why: Why,
+}
+
+/// What an undo did.
+#[derive(Debug, Default)]
+pub struct Undone {
+    pub outcome: Outcome,
+    pub left: Vec<Left>,
+    /// Of the step, what a cancelled undo has not come to.
+    remaining: Vec<Change>,
+    renewed: Renewed,
+}
+
+impl Undone {
+    pub fn complete(&self) -> bool {
+        self.left.is_empty() && self.outcome.error.is_none()
+    }
+}
+
+/// What came back as a new file or folder, as a move across filesystems does:
+/// earlier steps must know it by its new identity.
+#[derive(Debug, Default)]
+struct Renewed {
+    files: HashMap<Identity, Identity>,
+    folders: HashMap<(u64, u64), (u64, u64)>,
+}
+
+impl Renewed {
+    fn apply(&self, change: &mut Change) {
+        let id = match change {
+            Change::CreatedDir { id, .. }
+            | Change::Created { id, .. }
+            | Change::Moved { id, .. }
+            | Change::RemovedSource { id, .. }
+            | Change::RemovedDir { id, .. }
+            | Change::Trashed { id, .. } => id,
+        };
+        if let Some(new) = self.files.get(id) {
+            *id = *new;
+        } else if let Some(&(device, inode)) = self.folders.get(&(id.device, id.inode)) {
+            (id.device, id.inode) = (device, inode);
+        }
+    }
+}
+
+/// A folder to be given its mode, and its time if it was made again, once
+/// nothing more goes in or out.
+struct Finish {
+    path: PathBuf,
+    folder: (u64, u64),
+    mode: u32,
+    mtime: Option<(i64, i64)>,
+}
+
+struct Undo<'a> {
+    changes: &'a [Change],
+    trash: &'a Trash,
+    control: &'a Control,
+    out: Outcome,
+    left: Vec<Left>,
+    renewed: Renewed,
+    /// Copies that went back to their source, or must stay because it could
+    /// not: their `Created` is dealt with.
+    consumed: HashSet<usize>,
+    /// Sources made again, for the other names of a file.
+    restored: HashMap<Identity, PathBuf>,
+    finish: Vec<Finish>,
+}
+
+fn look(path: &Path) -> Result<Metadata, Why> {
+    fs::symlink_metadata(path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => Why::Missing,
+        _ => Why::Failed(error.to_string()),
+    })
+}
+
+/// Whether `path` still holds what the step left. A folder is the same one
+/// whatever has gone in or out of it.
+fn same(path: &Path, id: Identity) -> Result<Metadata, Why> {
+    let meta = look(path)?;
+    let now = Identity::of(&meta);
+    let same = if meta.is_dir() {
+        (now.device, now.inode) == (id.device, id.inode)
+    } else {
+        now == id
+    };
+    if same { Ok(meta) } else { Err(Why::Changed) }
+}
+
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    gate(Op::SetAttr, path)?;
+    fs::set_permissions(path, Permissions::from_mode(mode))
+}
+
+fn set_mtime(path: &Path, (seconds, nanos): (i64, i64)) -> io::Result<()> {
+    gate(Op::SetAttr, path)?;
+    let whole = Duration::from_secs(seconds.unsigned_abs());
+    let time = if seconds < 0 {
+        SystemTime::UNIX_EPOCH - whole
+    } else {
+        SystemTime::UNIX_EPOCH + whole
+    } + Duration::from_nanos(nanos as u64);
+    File::open(path)?.set_modified(time)
+}
+
+impl Undo<'_> {
+    fn leave(&mut self, path: &Path, why: Why) {
+        self.left.push(Left {
+            path: path.into(),
+            why,
+        });
+    }
+
+    fn failed(&mut self, path: &Path, error: Error) {
+        let why = match error {
+            Error::Exists(_) => Why::Taken,
+            error => Why::Failed(error.to_string()),
+        };
+        self.leave(path, why);
+    }
+
+    /// Opens the folders the step made that are not writable, so that what is
+    /// in them can go.
+    fn unlock(&mut self) {
+        for change in self.changes {
+            let Change::CreatedDir { path, id } = change else {
+                continue;
+            };
+            let Ok(meta) = same(path, *id) else {
+                continue;
+            };
+            let mode = meta.mode() & 0o7777;
+            if meta.is_dir() && mode & 0o300 != 0o300 && set_mode(path, mode | 0o700).is_ok() {
+                self.finish.push(Finish {
+                    path: path.clone(),
+                    folder: (meta.dev(), meta.ino()),
+                    mode,
+                    mtime: None,
+                });
+            }
+        }
+    }
+
+    /// The newest first, so that a folder made again gets its mode and time
+    /// after those inside it.
+    fn finish(&mut self) {
+        for finish in std::mem::take(&mut self.finish).into_iter().rev() {
+            let path = &finish.path;
+            let still = fs::symlink_metadata(path)
+                .is_ok_and(|meta| meta.is_dir() && (meta.dev(), meta.ino()) == finish.folder);
+            if !still {
+                continue;
+            }
+            let set = finish
+                .mtime
+                .map_or(Ok(()), |mtime| set_mtime(path, mtime))
+                .and_then(|()| set_mode(path, finish.mode));
+            if let Err(error) = set {
+                self.out.problems.push(Problem {
+                    path: path.clone(),
+                    kind: ProblemKind::NotKept(format!("mode and time: {error}")),
+                });
+            }
+        }
+    }
+
+    /// Takes back the change at `index`. An error means cancelled.
+    fn change(&mut self, index: usize) -> Result<(), Error> {
+        let changes = self.changes;
+        match &changes[index] {
+            Change::Created { path, id, .. } => {
+                if self.consumed.contains(&index) {
+                    return Ok(());
+                }
+                if let Err(why) = same(path, *id) {
+                    self.leave(path, why);
+                    return Ok(());
+                }
+                match self.trash.trash_into(path, self.control, &mut self.out) {
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(error) => self.failed(path, error),
+                    Ok(()) => {}
+                }
+            }
+            Change::CreatedDir { path, id } => self.remove_folder(path, *id),
+            Change::Moved { from, path, id } => {
+                if let Err(why) = same(path, *id) {
+                    self.leave(path, why);
+                    return Ok(());
+                }
+                match move_into(path, from, self.control, &mut self.out) {
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(Error::Exists(_)) => self.leave(from, Why::Taken),
+                    Err(error) => self.failed(path, error),
+                    Ok(()) => {}
+                }
+            }
+            Change::Trashed {
+                from,
+                path,
+                info,
+                id,
+            } => {
+                if let Err(why) = same(path, *id) {
+                    // Told by where it was, which the user knows.
+                    self.leave(from, why);
+                    return Ok(());
+                }
+                if let Err(error) = take_out(path, from, info, &mut self.out) {
+                    self.failed(from, error);
+                }
+            }
+            Change::RemovedSource { path, copy, id } => self.bring_back(index, path, copy, *id)?,
+            Change::RemovedDir {
+                path,
+                copy,
+                id,
+                mode,
+            } => self.make_again(path, copy, *id, *mode),
+        }
+        Ok(())
+    }
+
+    /// Only an empty folder goes.
+    fn remove_folder(&mut self, path: &Path, id: Identity) {
+        match same(path, id) {
+            Err(why) => return self.leave(path, why),
+            Ok(meta) if !meta.is_dir() => return self.leave(path, Why::Changed),
+            Ok(_) => {}
+        }
+        let removed = gate(Op::Rmdir, path).and_then(|()| fs::remove_dir(path));
+        match removed {
+            Ok(()) => {
+                if let Err(error) = sync_dir(parent(path)) {
+                    self.failed(path, error);
+                }
+            }
+            Err(error) if errno(&error) == Some(Errno::NOTEMPTY) => {
+                self.leave(path, Why::NotEmpty);
+            }
+            Err(error) => self.leave(path, Why::Failed(error.to_string())),
+        }
+    }
+
+    /// The source of a move across filesystems: moved back from its copy.
+    fn bring_back(
+        &mut self,
+        index: usize,
+        path: &Path,
+        copy: &Path,
+        id: Identity,
+    ) -> Result<(), Error> {
+        let created = self.changes[..index]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(at, change)| match change {
+                Change::Created { path, id, .. } if path == copy => Some((at, *id)),
+                _ => None,
+            });
+        let Some((at, copied)) = created else {
+            self.leave(path, Why::Failed("its copy is not known".into()));
+            return Ok(());
+        };
+        // Back or not, the copy is not to go to the Trash on its own.
+        self.consumed.insert(at);
+        let meta = match same(copy, copied) {
+            Ok(meta) => meta,
+            Err(why) => {
+                self.leave(copy, why);
+                return Ok(());
+            }
+        };
+        if fs::symlink_metadata(path).is_ok() {
+            self.leave(path, Why::Taken);
+            return Ok(());
+        }
+        // Where a rename brought the first name back, this one is the same
+        // file still and a rename does for it too.
+        let apart = |first: &&PathBuf| {
+            fs::symlink_metadata(first)
+                .is_ok_and(|first| (first.dev(), first.ino()) != (meta.dev(), meta.ino()))
+        };
+        let back = match self.restored.get(&id).filter(apart) {
+            // Another name of a file that is back already.
+            Some(first) => gate(Op::Link, path)
+                .and_then(|()| fs::hard_link(first, path))
+                .map_err(failed("link", path))
+                .and_then(|()| remove_moved_source(copy, &meta, path))
+                .and_then(|()| sync_dir(parent(path))),
+            None => move_into(copy, path, self.control, &mut self.out),
+        };
+        // Cancelled between putting the file back and removing the copy:
+        // finish, or it would be in both places.
+        let back = match back {
+            Err(Error::Cancelled) if self.put_in_place(path) => {
+                remove_moved_source(copy, &meta, path).and_then(|()| sync_dir(parent(copy)))
+            }
+            Err(Error::Cancelled) => {
+                self.consumed.remove(&at);
+                return Err(Error::Cancelled);
+            }
+            back => back,
+        };
+        match back {
+            Err(error) => self.failed(path, error),
+            Ok(()) => self.moved_back(path, copy, id),
+        }
+        Ok(())
+    }
+
+    /// Whether this undo has put a new file at `path`.
+    fn put_in_place(&self, path: &Path) -> bool {
+        self.out
+            .changes
+            .iter()
+            .any(|change| matches!(change, Change::Created { path: at, .. } if at == path))
+    }
+
+    fn moved_back(&mut self, path: &Path, copy: &Path, id: Identity) {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if fs::symlink_metadata(copy).is_err() => {
+                self.renewed.files.insert(id, Identity::of(&meta));
+                self.restored.insert(id, path.into());
+            }
+            _ => self.leave(path, Why::Failed("it could not be moved back".into())),
+        }
+    }
+
+    /// An emptied source folder of a move.
+    fn make_again(&mut self, path: &Path, copy: &Path, id: Identity, mode: u32) {
+        // Made again by an undo that was cancelled: only its mode and time
+        // are still to be given.
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.is_dir()
+            && (meta.dev(), meta.ino()) == (id.device, id.inode)
+        {
+            self.finish.push(Finish {
+                path: path.into(),
+                folder: (id.device, id.inode),
+                mode,
+                mtime: Some(id.mtime),
+            });
+            return;
+        }
+        let change = |id| Change::CreatedDir {
+            path: path.into(),
+            id,
+        };
+        if let Err(error) = self.out.intend(&change(Identity::default())) {
+            return self.failed(path, error);
+        }
+        let made = gate(Op::Mkdir, path)
+            .and_then(|()| fs::DirBuilder::new().mode(0o700).create(path))
+            .and_then(|()| fs::symlink_metadata(path));
+        let meta = match made {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return self.leave(path, Why::Taken);
+            }
+            Err(error) => return self.leave(path, Why::Failed(error.to_string())),
+        };
+        let folder = (meta.dev(), meta.ino());
+        self.renewed.folders.insert((id.device, id.inode), folder);
+        self.finish.push(Finish {
+            path: path.into(),
+            folder,
+            mode,
+            mtime: Some(id.mtime),
+        });
+        let told = self
+            .out
+            .done(change(Identity::of(&meta)))
+            .and_then(|()| sync_dir(parent(path)));
+        if let Err(error) = told {
+            self.failed(path, error);
+        }
+        // A copy the step made has the attributes of the source. A folder it
+        // merged into has its own, which are not the source's.
+        let made_by_step = self
+            .changes
+            .iter()
+            .any(|change| matches!(change, Change::CreatedDir { path, .. } if path == copy));
+        if made_by_step
+            && let Err(error) = lstat(copy)
+                .and_then(|meta| copy_meta(copy, &meta, path, &mut self.out.problems))
+                .and_then(|()| set_mode(path, 0o700).map_err(failed("open", path)))
+        {
+            self.failed(path, error);
+        }
+    }
+}
+
+/// Takes the changes of a step back, the newest first. Each new change is
+/// recorded in `journal`. Blocks: not for the UI thread.
+pub fn undo(
+    changes: &[Change],
+    trash: &Trash,
+    journal: Option<Arc<Journal>>,
+    control: &Control,
+) -> Undone {
+    let mut undo = Undo {
+        changes,
+        trash,
+        control,
+        out: Outcome {
+            journal,
+            ..Outcome::default()
+        },
+        left: Vec::new(),
+        renewed: Renewed::default(),
+        consumed: HashSet::new(),
+        restored: HashMap::new(),
+        finish: Vec::new(),
+    };
+    control.expect(changes.len() as u64, 0);
+    let mut remaining = Vec::new();
+    undo.unlock();
+    for index in (0..changes.len()).rev() {
+        let done = control.checkpoint().and_then(|()| undo.change(index));
+        if let Err(error) = done {
+            remaining = (0..=index)
+                .filter(|at| !undo.consumed.contains(at))
+                .map(|at| changes[at].clone())
+                .collect();
+            // Folders made again get their mode and time once more when the
+            // rest has gone back into them.
+            let again = changes[index + 1..].iter().filter_map(|change| {
+                let mut change = change.clone();
+                let Change::RemovedDir { id, .. } = &mut change else {
+                    return None;
+                };
+                let &(device, inode) = undo.renewed.folders.get(&(id.device, id.inode))?;
+                (id.device, id.inode) = (device, inode);
+                Some(change)
+            });
+            remaining.extend(again);
+            undo.out.error = Some(error);
+            break;
+        }
+        control.add_item();
+    }
+    undo.finish();
+    Undone {
+        outcome: undo.out,
+        left: undo.left,
+        remaining,
+        renewed: undo.renewed,
+    }
+}
+
+/// What the user asked for in a step, to run it again.
+#[derive(Debug)]
+pub enum Action {
+    Transfer {
+        sources: Vec<PathBuf>,
+        folder: PathBuf,
+        mode: Mode,
+        /// Each choice with what it was made about.
+        choices: HashMap<PathBuf, (Choice, Side)>,
+    },
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    NewFolder {
+        path: PathBuf,
+    },
+    Trash {
+        paths: Vec<PathBuf>,
+    },
+    /// Put back from the Trash: each with where it is there and where it was.
+    Restore {
+        items: Vec<(PathBuf, PathBuf)>,
+    },
+}
+
+#[derive(Debug)]
+pub struct Step {
+    pub action: Action,
+    changes: Vec<Change>,
+}
+
+impl Step {
+    /// Every path the step has changed.
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.changes.iter().flat_map(Change::paths)
+    }
+}
+
+/// A step about to be run again.
+#[derive(Debug)]
+pub struct Redo {
+    /// For a copy or move.
+    plan: Option<Plan>,
+    /// The choices that still hold. The answers to `ask` go here.
+    pub choices: HashMap<PathBuf, Choice>,
+    /// Clashes without a choice.
+    pub ask: Vec<Clash>,
+    position: usize,
+}
+
+/// The steps of a session, in order, with a position: those before it are
+/// done, those after it undone.
+pub struct History {
+    journals: PathBuf,
+    steps: Vec<Step>,
+    position: usize,
+}
+
+/// Whether a choice about `then` is one about `now` too. A copy made again is
+/// another file with the same size and time. A folder is never replaced, so
+/// any folder in that place will do.
+fn still_holds(then: &Side, now: &Side) -> bool {
+    then.kind == now.kind
+        && (then.kind == Kind::Folder
+            || (then.id.size, then.id.mtime) == (now.id.size, now.id.mtime))
+}
+
+/// The choices to remember: those made about a clash of the plan.
+fn remembered(plan: &Plan, choices: &HashMap<PathBuf, Choice>) -> HashMap<PathBuf, (Choice, Side)> {
+    plan.clashes
+        .iter()
+        .filter_map(|clash| {
+            let choice = *choices.get(&clash.source)?;
+            Some((clash.source.clone(), (choice, clash.old)))
+        })
+        .collect()
+}
+
+impl History {
+    /// `journals` is where each step and undo is recorded.
+    pub fn new(journals: PathBuf) -> History {
+        History {
+            journals,
+            steps: Vec::new(),
+            position: 0,
+        }
+    }
+
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    /// How many steps are done.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    fn journal(&self) -> Result<Arc<Journal>, Error> {
+        Journal::create(&self.journals)
+            .map(Arc::new)
+            .map_err(failed("make a journal in", &self.journals))
+    }
+
+    /// Adds a step that changed something, in place of those undone.
+    fn push(&mut self, action: Action, changes: &[Change]) {
+        if changes.is_empty() {
+            return;
+        }
+        self.steps.truncate(self.position);
+        self.steps.push(Step {
+            action,
+            changes: changes.to_vec(),
+        });
+        self.position += 1;
+    }
+
+    /// Runs a copy or move as a new step.
+    pub fn transfer(
+        &mut self,
+        plan: &Plan,
+        choices: &HashMap<PathBuf, Choice>,
+        trash: &Trash,
+        control: &Control,
+    ) -> Report {
+        let journal = match self.journal() {
+            Ok(journal) => journal,
+            Err(error) => {
+                let mut report = Report::default();
+                report.outcome.error = Some(error);
+                return report;
+            }
+        };
+        let report = run(plan, choices, trash, journal, control);
+        self.record(plan, choices, &report);
+        report
+    }
+
+    /// A journal for a `run` made without holding the history, which is then
+    /// told of it by `record`.
+    pub fn start(&self) -> Result<Arc<Journal>, Error> {
+        self.journal()
+    }
+
+    /// Adds what a run of `plan` did as a new step.
+    pub fn record(&mut self, plan: &Plan, choices: &HashMap<PathBuf, Choice>, report: &Report) {
+        let action = Action::Transfer {
+            sources: plan.sources(),
+            folder: plan.folder.clone(),
+            mode: plan.mode,
+            choices: remembered(plan, choices),
+        };
+        self.push(action, &report.outcome.changes);
+    }
+
+    /// Does what needs no plan, recording it.
+    fn act(&self, action: &Action, trash: Option<&Trash>, control: &Control) -> Outcome {
+        let mut out = Outcome::default();
+        match self.journal() {
+            Ok(journal) => out.journal = Some(journal),
+            Err(error) => {
+                out.error = Some(error);
+                return out;
+            }
+        }
+        let done = match action {
+            // Run from its plan.
+            Action::Transfer { .. } => Ok(()),
+            Action::Rename { from, to } => move_into(from, to, control, &mut out),
+            Action::NewFolder { path } => new_folder_into(path, control, &mut out),
+            Action::Trash { paths } => {
+                let mut first = None;
+                for path in paths {
+                    let Some(trash) = trash else {
+                        break;
+                    };
+                    match trash.trash_into(path, control, &mut out) {
+                        Ok(()) => {}
+                        Err(Error::TrashUnavailable { path, reason }) => {
+                            out.problems.push(Problem {
+                                path,
+                                kind: ProblemKind::NoTrash(reason),
+                            });
+                        }
+                        Err(Error::Cancelled) => {
+                            first = Some(Error::Cancelled);
+                            break;
+                        }
+                        Err(error) => {
+                            first.get_or_insert(error);
+                        }
+                    }
+                }
+                first.map_or(Ok(()), Err)
+            }
+            Action::Restore { items } => trash.map_or(Ok(()), |trash| {
+                // Listed again: the Trash may have changed since it was seen.
+                let listed = trash.list().items;
+                let mut first = None;
+                for (file, original) in items {
+                    let found = listed
+                        .iter()
+                        .find(|item| item.file == *file && item.original == *original);
+                    let done = match found {
+                        Some(item) => put_back(item, control, &mut out),
+                        None => Err(failed("put back", original)(io::Error::other(
+                            "it is not in the Trash any more",
+                        ))),
+                    };
+                    match done {
+                        Ok(()) => {}
+                        Err(Error::Cancelled) => {
+                            first = Some(Error::Cancelled);
+                            break;
+                        }
+                        Err(error) => {
+                            first.get_or_insert(error);
+                        }
+                    }
+                }
+                first.map_or(Ok(()), Err)
+            }),
+        };
+        out.error = done.err();
+        out
+    }
+
+    fn step(&mut self, action: Action, trash: Option<&Trash>, control: &Control) -> Outcome {
+        let out = self.act(&action, trash, control);
+        self.push(action, &out.changes);
+        out
+    }
+
+    /// Gives `from` another name in its folder, which must be free.
+    pub fn rename(&mut self, from: &Path, name: &OsStr, control: &Control) -> Outcome {
+        let from = plain(from);
+        let mut parts = Path::new(name).components();
+        let plain_name = matches!(parts.next(), Some(std::path::Component::Normal(part)) if part == name)
+            && parts.next().is_none();
+        if !plain_name {
+            let why = io::Error::other("that is not a name");
+            return Outcome {
+                error: Some(failed("rename", &from)(why)),
+                ..Outcome::default()
+            };
+        }
+        let to = parent(&from).join(name);
+        self.step(Action::Rename { from, to }, None, control)
+    }
+
+    pub fn new_folder(&mut self, path: &Path, control: &Control) -> Outcome {
+        let path = plain(path);
+        self.step(Action::NewFolder { path }, None, control)
+    }
+
+    /// Moves each to the Trash. One that cannot go is told and the rest do.
+    pub fn trash(&mut self, paths: &[PathBuf], trash: &Trash, control: &Control) -> Outcome {
+        let paths = paths.iter().map(|path| plain(path)).collect();
+        self.step(Action::Trash { paths }, Some(trash), control)
+    }
+
+    /// Takes back the latest step that is done. It counts as undone also if
+    /// parts had to be left; only a cancelled undo keeps the rest of it done.
+    pub fn undo(&mut self, trash: &Trash, control: &Control) -> Option<Undone> {
+        let at = self.position.checked_sub(1)?;
+        let journal = match self.journal() {
+            Ok(journal) => journal,
+            Err(error) => {
+                let mut undone = Undone::default();
+                undone.outcome.error = Some(error);
+                return Some(undone);
+            }
+        };
+        if matches!(self.steps[at].action, Action::Restore { .. }) {
+            return Some(self.trash_again(at, trash, journal, control));
+        }
+        let mut undone = undo(&self.steps[at].changes, trash, Some(journal), control);
+        for step in &mut self.steps[..at] {
+            step.changes
+                .iter_mut()
+                .for_each(|change| undone.renewed.apply(change));
+        }
+        if undone.remaining.is_empty() {
+            self.position = at;
+        } else {
+            self.steps[at].changes = std::mem::take(&mut undone.remaining);
+        }
+        Some(undone)
+    }
+
+    /// Puts items of the Trash back where they were, as a new step.
+    pub fn restore(&mut self, items: &[Item], trash: &Trash, control: &Control) -> Outcome {
+        let items = items
+            .iter()
+            .map(|item| (item.file.clone(), item.original.clone()))
+            .collect();
+        self.step(Action::Restore { items }, Some(trash), control)
+    }
+
+    /// The undo of a put back: each goes to the Trash anew, with a new
+    /// `.trashinfo`. Moving it back to its old place there would leave a file
+    /// that no Trash shows.
+    fn trash_again(
+        &mut self,
+        at: usize,
+        trash: &Trash,
+        journal: Arc<Journal>,
+        control: &Control,
+    ) -> Undone {
+        let changes = self.steps[at].changes.clone();
+        let mut undone = Undone {
+            outcome: Outcome {
+                journal: Some(journal.clone()),
+                ..Outcome::default()
+            },
+            ..Undone::default()
+        };
+        control.expect(changes.len() as u64, 0);
+        let mut folders = Vec::new();
+        for (index, change) in changes.iter().enumerate().rev() {
+            let Change::Moved { from, path, id } = change else {
+                folders.push(change.clone());
+                continue;
+            };
+            if let Err(error) = control.checkpoint() {
+                undone.outcome.error = Some(error);
+                undone.remaining = changes[..=index].to_vec();
+                break;
+            }
+            if let Err(why) = same(path, *id) {
+                undone.left.push(Left {
+                    path: path.clone(),
+                    why,
+                });
+                continue;
+            }
+            if let Err(error) = trash.trash_into(path, control, &mut undone.outcome) {
+                // Not dealt with: it stays for the next undo.
+                if matches!(error, Error::Cancelled) {
+                    undone.outcome.error = Some(error);
+                    undone.remaining = changes[..=index].to_vec();
+                    break;
+                }
+                undone.left.push(Left {
+                    path: path.clone(),
+                    why: Why::Failed(error.to_string()),
+                });
+                continue;
+            }
+            if let Some(Change::Trashed {
+                path: file,
+                info: written,
+                ..
+            }) = undone.outcome.changes.last()
+            {
+                // Earlier steps know it by its old place in the Trash.
+                for step in &mut self.steps[..at] {
+                    for change in &mut step.changes {
+                        if let Change::Trashed {
+                            path: then,
+                            info,
+                            id: known,
+                            ..
+                        } = change
+                            && then == from
+                            && known == id
+                        {
+                            *then = file.clone();
+                            *info = written.clone();
+                        }
+                    }
+                }
+                if let Action::Restore { items } = &mut self.steps[at].action {
+                    for item in items.iter_mut().filter(|item| item.0 == *from) {
+                        *item = (file.clone(), path.clone());
+                    }
+                }
+            }
+            control.add_item();
+        }
+        if undone.outcome.error.is_none() {
+            // The folders made for them go, if nothing else is in them now.
+            folders.reverse();
+            let cleared = undo(&folders, trash, Some(journal), control);
+            undone.left.extend(cleared.left);
+            undone.outcome.changes.extend(cleared.outcome.changes);
+            undone.outcome.problems.extend(cleared.outcome.problems);
+            undone.outcome.error = cleared.outcome.error;
+            self.position = at;
+        } else {
+            self.steps[at].changes = std::mem::take(&mut undone.remaining);
+        }
+        undone
+    }
+
+    /// Undoes the steps after `position`, the newest first, and stops at the
+    /// first that could not be undone completely.
+    pub fn back_to(&mut self, position: usize, trash: &Trash, control: &Control) -> Vec<Undone> {
+        let mut all = Vec::new();
+        while self.position > position {
+            let Some(undone) = self.undo(trash, control) else {
+                break;
+            };
+            let complete = undone.complete();
+            all.push(undone);
+            if !complete {
+                break;
+            }
+        }
+        all
+    }
+
+    /// Looks at what running the next undone step again would meet. `None` if
+    /// there is none.
+    pub fn prepare_redo(&self, control: &Control) -> Option<Result<Redo, Error>> {
+        let step = self.steps.get(self.position)?;
+        let mut redo = Redo {
+            plan: None,
+            choices: HashMap::new(),
+            ask: Vec::new(),
+            position: self.position,
+        };
+        if let Action::Transfer {
+            sources,
+            folder,
+            mode,
+            choices,
+        } = &step.action
+        {
+            let plan = match plan(sources, folder, *mode, control) {
+                Ok(plan) => plan,
+                Err(error) => return Some(Err(error)),
+            };
+            for clash in &plan.clashes {
+                match choices.get(&clash.source) {
+                    Some((choice, old)) if still_holds(old, &clash.old) => {
+                        redo.choices.insert(clash.source.clone(), *choice);
+                    }
+                    _ => redo.ask.push(clash.clone()),
+                }
+            }
+            redo.plan = Some(plan);
+        }
+        Some(Ok(redo))
+    }
+
+    /// Runs the step again. `None` if the history has moved on since
+    /// `prepare_redo`. A redo that changes nothing leaves the step undone.
+    pub fn redo(&mut self, redo: Redo, trash: &Trash, control: &Control) -> Option<Report> {
+        if redo.position != self.position {
+            return None;
+        }
+        let step = self.steps.get(self.position)?;
+        let (report, choices) = match &redo.plan {
+            Some(plan) => {
+                let report = match self.journal() {
+                    Ok(journal) => run(plan, &redo.choices, trash, journal, control),
+                    Err(error) => {
+                        let mut report = Report::default();
+                        report.outcome.error = Some(error);
+                        report
+                    }
+                };
+                (report, Some(remembered(plan, &redo.choices)))
+            }
+            None => {
+                let report = Report {
+                    outcome: self.act(&step.action, Some(trash), control),
+                    ..Report::default()
+                };
+                (report, None)
+            }
+        };
+        if !report.outcome.changes.is_empty() {
+            let step = &mut self.steps[self.position];
+            step.changes = report.outcome.changes.clone();
+            if let (Action::Transfer { choices: old, .. }, Some(new)) = (&mut step.action, choices)
+            {
+                *old = new;
+            }
+            self.position += 1;
+        }
+        Some(report)
+    }
+}

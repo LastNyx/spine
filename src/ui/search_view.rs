@@ -513,6 +513,12 @@ impl Shell {
         true
     }
 
+    /// The line that typing goes to: a name being changed, else the title.
+    fn typed(&self) -> &Line {
+        let rename = self.files.rename.as_ref();
+        rename.map_or(&self.search.line, |rename| &rename.line)
+    }
+
     /// Lets input methods and plain typing reach the title.
     pub(super) fn input_area(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let entity = cx.entity();
@@ -918,9 +924,10 @@ impl EntityInputHandler for Shell {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.search.line.byte_range(range);
-        adjusted.replace(self.search.line.to_utf16(range.clone()));
-        Some(self.search.line.text()[range].to_string())
+        let line = self.typed();
+        let range = line.byte_range(range);
+        adjusted.replace(line.to_utf16(range.clone()));
+        Some(line.text()[range].to_string())
     }
 
     fn selected_text_range(
@@ -929,7 +936,7 @@ impl EntityInputHandler for Shell {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let line = &self.search.line;
+        let line = self.typed();
         let selection = line.selection();
         Some(UTF16Selection {
             reversed: line.cursor() < selection.end,
@@ -943,18 +950,24 @@ impl EntityInputHandler for Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.search.line.select(range);
+        match &mut self.files.rename {
+            Some(rename) => rename.line.select(range),
+            None => self.search.line.select(range),
+        }
         window.notify_text_selection_changed(&self.focus);
         cx.notify();
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        let line = &self.search.line;
+        let line = self.typed();
         line.marked().map(|marked| line.to_utf16(marked))
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.search.line.unmark();
+        match &mut self.files.rename {
+            Some(rename) => rename.line.unmark(),
+            None => self.search.line.unmark(),
+        }
         cx.notify();
     }
 
@@ -965,6 +978,13 @@ impl EntityInputHandler for Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // No typing goes anywhere while these fill the column.
+        if self.choosing() || self.in_trash() {
+            return;
+        }
+        if self.files.rename.is_some() {
+            return self.edit_name(window, cx, |line| line.replace(range, text));
+        }
         self.type_into(window, cx, |line| line.replace(range, text));
     }
 
@@ -976,6 +996,12 @@ impl EntityInputHandler for Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.choosing() || self.in_trash() {
+            return;
+        }
+        if self.files.rename.is_some() {
+            return self.edit_name(window, cx, |line| line.mark(range, text, selected));
+        }
         self.type_into(window, cx, |line| line.mark(range, text, selected));
     }
 

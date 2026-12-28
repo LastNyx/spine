@@ -2,9 +2,9 @@
 //! three window buttons.
 
 use gpui::{
-    Bounds, CursorStyle, Decorations, DispatchPhase, HitboxBehavior, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PathBuilder, Pixels, Point, ResizeEdge, Size, Tiling, Window, WindowBounds,
-    WindowDecorations, WindowOptions, canvas, div, point, prelude::*, px, rgb,
+    App, Bounds, CursorStyle, Decorations, DispatchPhase, HitboxBehavior, MouseButton,
+    MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Point, ResizeEdge, Size, Tiling, Window,
+    WindowBounds, WindowDecorations, WindowOptions, canvas, div, point, prelude::*, px, rgb,
 };
 
 /// Height of the top row, which holds the tabs and the window buttons.
@@ -130,9 +130,10 @@ fn paint_sign(button: Button, bounds: Bounds<Pixels>, window: &mut Window) {
 }
 
 /// Minimize, maximize and close.
-pub fn buttons() -> impl IntoElement {
+pub fn buttons(close: impl Fn(&mut Window, &mut App) + Clone + 'static) -> impl IntoElement {
     div().h_full().flex().flex_shrink_0().children(
-        [Button::Minimize, Button::Maximize, Button::Close].map(|button| {
+        [Button::Minimize, Button::Maximize, Button::Close].map(move |button| {
+            let close = close.clone();
             div()
                 .id(("window-button", button as usize))
                 .w(px(BUTTON))
@@ -140,10 +141,10 @@ pub fn buttons() -> impl IntoElement {
                 .hover(|d| d.bg(rgb(HOVER)))
                 // A press on a button must not drag the window.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, _| match button {
+                .on_click(move |_, window, cx| match button {
                     Button::Minimize => window.minimize_window(),
                     Button::Maximize => window.zoom_window(),
-                    Button::Close => window.remove_window(),
+                    Button::Close => close(window, cx),
                 })
                 .child(
                     canvas(

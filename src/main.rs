@@ -1,11 +1,18 @@
 mod archive;
 mod bench;
+mod clash;
 mod dnd;
 mod frame;
+mod history;
 mod index;
+mod jobs;
 mod listing;
 mod mosaic;
+mod naming;
 mod open;
+// Undo, redo and the Trash view get their callers with the history strip.
+#[allow(dead_code)]
+mod ops;
 mod pdf;
 mod places;
 mod preview;
@@ -14,6 +21,7 @@ mod reader;
 mod sandbox;
 mod search;
 mod selection;
+mod shelf;
 mod stage;
 mod tabs;
 mod title;
@@ -217,6 +225,27 @@ fn parse_args(
 
 fn main() {
     let line: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // The child of `tests/torture.rs`.
+    #[cfg(debug_assertions)]
+    if let [flag, root, rest @ ..] = &line[..]
+        && flag == "--torture"
+    {
+        let rest: Vec<&str> = rest.iter().filter_map(|arg| arg.to_str()).collect();
+        let done = match rest[..] {
+            [seed, hold, full] => match (seed.parse(), hold.parse(), full.parse()) {
+                (Ok(seed), Ok(hold), Ok(full)) => {
+                    ops::torture::child(root.as_ref(), seed, hold, full)
+                }
+                _ => Err(std::io::Error::other("bad numbers")),
+            },
+            _ => Err(std::io::Error::other("ROOT SEED HOLD FULL")),
+        };
+        if let Err(error) = done {
+            eprintln!("torture: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if line == ["--index-stats"] {
         if let Err(error) = index_stats(&mut std::io::stdout().lock()) {
             eprintln!("index: {error}");

@@ -1,5 +1,7 @@
 //! The window's views.
 
+mod files;
+mod panels;
 mod search_view;
 
 use std::cell::RefCell;
@@ -12,10 +14,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    Context, Decorations, ExternalPaths, FocusHandle, Font, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, NavigationDirection, ObjectFit, RenderImage, ScrollEvent,
-    ScrollStrategy, SharedString, TextRun, UniformListScrollHandle, Window, div, font, img, point,
-    prelude::*, px, relative, rgb, uniform_list,
+    ClickEvent, Context, Decorations, ExternalPaths, FocusHandle, Font, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, NavigationDirection, ObjectFit, RenderImage,
+    ScrollEvent, ScrollStrategy, SharedString, TextRun, UniformListScrollHandle, Window, div, font,
+    img, point, prelude::*, px, relative, rgb, uniform_list,
 };
 use image::Frame;
 
@@ -24,16 +26,22 @@ use crate::bench::{
     open_bench_frame, search_bench_frame, select_bench_frame, stage_bench_frame,
 };
 use crate::index::library::Service;
+use crate::jobs::To;
 use crate::listing::{Date, Key, Row, Stat};
-use crate::mosaic::{self, Choosing, Content, Face, Folder, Made, Previews, Scan, Tile, Wanted};
+use crate::mosaic::{
+    self, Choosing, Content, Face, Folder, Made, Previews, Scan, Tile, Touched, Wanted,
+};
+use crate::ops::plan::Mode;
 use crate::places::{self, Asking, Place};
 use crate::preview_cache::{self, Store, Warm};
-use crate::reader::{Reader, Update};
+use crate::reader::{Reader, Ticket, Update};
 use crate::search::{self, Engine, Queries, Search};
 use crate::stage::{Found, Job, Quality, Song, Stage, Steps, Target, Text, Travel, View, Wheel};
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
 use crate::{Args, archive, dnd, frame, listing, open, preview, stage, title, video, watch};
+use files::{Files, RowDrag};
+use panels::Panels;
 use search_view::How;
 
 const BACKGROUND: u32 = 0x0a0a0b;
@@ -330,12 +338,6 @@ impl Mini {
     }
 }
 
-/// The file a row drags.
-struct RowDrag {
-    path: PathBuf,
-    name: SharedString,
-}
-
 /// What follows the pointer while a row is dragged inside the window.
 struct DragName(SharedString);
 
@@ -358,6 +360,17 @@ fn folder_name(path: &Path) -> String {
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+/// The opacity of a row and of its miniature. A cut row is faint; a selected
+/// one keeps its colours, so that it stays readable, and its miniature alone
+/// tells of the cut.
+fn cut_fade(cut: bool, picked: bool) -> (f32, f32) {
+    match (cut, picked) {
+        (false, _) => (1.0, 1.0),
+        (true, false) => (0.5, 1.0),
+        (true, true) => (1.0, 0.4),
+    }
 }
 
 /// Every parent of `path`, the root first.
@@ -399,12 +412,47 @@ enum Command {
     ToggleHidden,
     Reload,
     Search,
+    Copy,
+    Cut,
+    Paste,
+    Rename,
+    NewFolder,
+    Trash,
+    Undo,
+    Redo,
+}
+
+impl Command {
+    /// Those that change files, or pick them up to: a held key must not run
+    /// them again and again.
+    fn changes_files(self) -> bool {
+        matches!(
+            self,
+            Command::Copy
+                | Command::Cut
+                | Command::Paste
+                | Command::Rename
+                | Command::NewFolder
+                | Command::Trash
+                | Command::Undo
+                | Command::Redo
+        )
+    }
 }
 
 /// What a key press asks for.
 fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> {
     Some(match (control, alt, key) {
         (true, false, "f") if !shift => Command::Search,
+        (true, false, "c") if !shift => Command::Copy,
+        (true, false, "x") if !shift => Command::Cut,
+        (true, false, "v") if !shift => Command::Paste,
+        (true, false, "n") if shift => Command::NewFolder,
+        (true, false, "z") if shift => Command::Redo,
+        (true, false, "z") => Command::Undo,
+        (false, false, "f2") if !shift => Command::Rename,
+        // With shift it would ask for a delete for good, which there is not.
+        (false, false, "delete") if !shift => Command::Trash,
         (true, false, "h") if !shift => Command::ToggleHidden,
         (true, false, "t") if !shift => Command::NewTab,
         (true, false, "w") if !shift => Command::CloseTab,
@@ -444,8 +492,10 @@ pub struct Shell {
     /// The visit whose scroll position `scroll` holds.
     shown: Option<u64>,
     focus: FocusHandle,
-    /// `--sample`'s folder: rows may be dragged out of it and nowhere else.
-    sample: Option<PathBuf>,
+    /// The shelf, the rename field and the running steps.
+    files: Files,
+    /// The strip, the reports, the clash choosing and the Trash view.
+    panels: Panels,
     pub(crate) stage: Stage<Shown>,
     travel: Travel,
     /// The wheel over a PDF on the stage.
@@ -487,6 +537,8 @@ pub struct Shell {
     scan_wanted: Option<mosaic::Key>,
     /// The scan last finished.
     scanned: Option<mosaic::Key>,
+    /// The watch on the selected folder the stage shows.
+    staged: Option<(PathBuf, Arc<Ticket>)>,
     scanning: bool,
     /// The folder on the stage and what it holds; `None` inside if it may not
     /// be looked into.
@@ -557,7 +609,8 @@ impl Shell {
             handle_of: None,
             shown: None,
             focus,
-            sample: None,
+            files: Files::default(),
+            panels: Panels::default(),
             stage: Stage::default(),
             travel: Travel::default(),
             wheel: Wheel::default(),
@@ -582,6 +635,7 @@ impl Shell {
             mosaic_on: false,
             scan_wanted: None,
             scanned: None,
+            staged: None,
             scanning: false,
             mosaic: None,
             tiles: Vec::new(),
@@ -613,9 +667,6 @@ impl Shell {
             message: None,
             messages: 0,
         };
-        if args.sample {
-            shell.sample = Some(shell.tabs.active().path().to_path_buf());
-        }
         // An empty preview store of its own, hidden in the sample folder.
         if args.cold {
             shell.cache_home = shell.tabs.active().path().join(".cache");
@@ -633,6 +684,13 @@ impl Shell {
         if let Some(words) = args.bench_search {
             search_bench_frame(cx.entity(), SearchBench::new(&words), window);
         }
+        let entity = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            entity
+                .update(cx, |this, cx| this.may_close(cx))
+                .unwrap_or(true)
+        });
+        shell.read_mounts(cx);
         shell.start_reads(window, cx);
         shell.follow_places(cx);
         shell.find_monospace(cx);
@@ -737,6 +795,7 @@ impl Shell {
                         index.set_drives(drives.map(|place| place.path.clone()).collect());
                     }
                     this.places = places;
+                    this.read_mounts(cx);
                     this.measure(cx);
                     cx.notify();
                 });
@@ -783,7 +842,8 @@ impl Shell {
 
     /// The column of places, the one holding the open folder in bold.
     fn places_column(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let current = places::current(&self.places, self.tabs.active().path());
+        let current =
+            places::current(&self.places, self.tabs.active().path()).filter(|_| !self.in_trash());
         let first_drive = self.places.iter().position(|place| place.drive);
         let mut column = div()
             .id("places")
@@ -801,54 +861,71 @@ impl Shell {
             let bold = current == Some(ix);
             let free = self.free.get(&place.path);
             let (here, behind) = (place.path.clone(), place.path.clone());
-            column = column.child(
-                div()
-                    .id(("place", ix))
-                    .min_h(px(28.))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .when(first_drive == Some(ix), |d| d.mt(px(16.)))
-                    .text_color(rgb(if bold { TEXT } else { DIM }))
-                    .hover(|d| d.text_color(rgb(TEXT)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            // The current place too: it ends a search.
-                            let path = here.clone();
-                            this.change(window, cx, |tabs| {
-                                if tabs.active().path() != path {
-                                    tabs.navigate(path);
-                                }
-                            });
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, window, cx| {
-                            let path = behind.clone();
-                            this.change(window, cx, |tabs| tabs.open_path_in_background(path));
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .when(bold, |d| d.font_weight(FontWeight::BOLD))
-                            .child(place.name.replace(char::is_control, " ")),
-                    )
-                    .children(free.map(|&free| {
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(rgb(DIM))
-                            .child(format!("{} free", listing::format_size(free)))
-                    })),
-            );
+            let target = place.path.clone();
+            let row = div()
+                .id(("place", ix))
+                .min_h(px(28.))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .when(first_drive == Some(ix), |d| d.mt(px(16.)))
+                .text_color(rgb(if bold { TEXT } else { DIM }))
+                .hover(|d| d.text_color(rgb(TEXT)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        // The current place too: it ends a search.
+                        let path = here.clone();
+                        this.change(window, cx, |tabs| {
+                            if tabs.active().path() != path {
+                                tabs.navigate(path);
+                            }
+                        });
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| {
+                        let path = behind.clone();
+                        this.change(window, cx, |tabs| tabs.open_path_in_background(path));
+                    }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .when(bold, |d| d.font_weight(FontWeight::BOLD))
+                        .child(place.name.replace(char::is_control, " ")),
+                )
+                .children(free.map(|&free| {
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(rgb(DIM))
+                        .child(format!("{} free", listing::format_size(free)))
+                }));
+            column = column.child(self.drop_target(row, target, false, cx));
         }
-        column
+        let in_trash = self.in_trash();
+        column.child(
+            div()
+                .id("trash-place")
+                .min_h(px(28.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .mt(px(16.))
+                .text_color(rgb(if in_trash { TEXT } else { DIM }))
+                .when(in_trash, |d| d.font_weight(FontWeight::BOLD))
+                .hover(|d| d.text_color(rgb(TEXT)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.open_trash(window, cx)),
+                )
+                .child("Trash"),
+        )
     }
 
     /// Reads, off the UI thread, every folder the tabs have asked for, and then
@@ -1164,6 +1241,91 @@ impl Shell {
         true
     }
 
+    /// Watches the selected folder on the stage for as long as it is shown.
+    /// The open folder has its watch already.
+    fn watch_staged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self.scan_wanted.as_ref();
+        let wanted = wanted
+            .filter(|key| key.selected.is_some())
+            .map(mosaic::Key::path);
+        if self.staged.as_ref().map(|(path, _)| path) == wanted.as_ref() {
+            return;
+        }
+        if let Some((_, ticket)) = self.staged.take() {
+            ticket.stop();
+        }
+        let Some(path) = wanted else {
+            return;
+        };
+        let ticket = Arc::<Ticket>::default();
+        self.staged = Some((path.clone(), ticket.clone()));
+        let watches = self.watches.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let (folder, told) = (path.clone(), ticket.clone());
+            let set = cx.background_spawn(async move {
+                // Nothing in a network or FUSE mount is read unasked.
+                (!mosaic::is_remote(&folder)).then(|| Follow::new(watches, folder, told))
+            });
+            let Some(mut follow) = set.await else {
+                return;
+            };
+            loop {
+                ticket.changes.ready().await;
+                cx.background_executor().timer(watch::WINDOW).await;
+                let folder = path.clone();
+                let collect = cx.background_spawn(async move {
+                    let touched = follow.collect().map(|change| change.touched(&folder));
+                    (follow, touched)
+                });
+                let (back, touched) = collect.await;
+                follow = back;
+                let Some(touched) = touched else {
+                    break;
+                };
+                let applied =
+                    this.update_in(cx, |this, window, cx| this.forget(&touched, window, cx));
+                if applied.is_err() {
+                    break;
+                }
+            }
+            // Dropping the watch waits for the watcher's thread.
+            cx.background_spawn(async move { drop(follow) }).await;
+        })
+        .detach();
+    }
+
+    /// Has all that is shown of touched paths, and of the folders above and
+    /// below them, read again.
+    pub(super) fn forget(
+        &mut self,
+        touched: &Touched,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if touched.is_empty() {
+            return;
+        }
+        let rows = self.row_previews.forget(touched);
+        for (image, _) in self.previews.forget(touched).into_iter().chain(rows) {
+            cx.drop_image(image, Some(window));
+        }
+        // Its pictures are freed before the next frame.
+        self.stage.forget(touched);
+        if let Some((base, Some(folder))) = &mut self.mosaic
+            && folder.picked
+            && folder.forget(base, touched)
+        {
+            self.to_look = true;
+            self.fills += 1;
+        }
+        let near = |key: &mosaic::Key| touched.near(&key.path());
+        if self.scan_wanted.as_ref().is_some_and(near) || self.scanned.as_ref().is_some_and(near) {
+            // A new revision: the folder is counted again.
+            self.changes += 1;
+        }
+        cx.notify();
+    }
+
     /// Points the mosaic at the open or selected folder, lays it out and asks
     /// for the previews of its tiles.
     fn sync_mosaic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1175,6 +1337,7 @@ impl Shell {
         }
         // A held arrow key passes folders by; they are not all read.
         if !self.stepping {
+            self.watch_staged(window, cx);
             self.scan(window, cx);
             self.look(window, cx);
         }
@@ -2307,6 +2470,8 @@ impl Shell {
         change: impl FnOnce(&mut Tabs),
     ) {
         self.leave_search();
+        self.leave_trash();
+        self.end_rename(window, cx);
         self.save_scroll();
         change(&mut self.tabs);
         self.put_scroll();
@@ -2318,7 +2483,7 @@ impl Shell {
         let mut last = false;
         self.change(window, cx, |tabs| last = tabs.close(ix));
         if last {
-            window.remove_window();
+            self.close_window(window, cx);
         }
     }
 
@@ -2413,14 +2578,54 @@ impl Shell {
             Command::ToggleHidden => self.change(window, cx, Tabs::toggle_hidden),
             // The tab's own task does the reading.
             Command::Reload => self.tabs.reload(),
-            Command::Search => self.open_search(cx),
+            Command::Search => {
+                self.leave_trash();
+                self.open_search(cx);
+            }
+            Command::Copy => self.pick_up(Mode::Copy, cx),
+            Command::Cut => self.pick_up(Mode::Move, cx),
+            Command::Paste => self.paste(window, cx),
+            Command::Rename => self.start_rename(window, cx),
+            Command::NewFolder => self.make_folder(window, cx),
+            Command::Trash => self.trash_selection(window, cx),
+            // While a name is searched for, these are not about files.
+            Command::Undo | Command::Redo if self.searching => {}
+            Command::Undo => self.travel(To::Undo, None, Default::default(), window, cx),
+            Command::Redo => self.travel(To::Redo, None, Default::default(), window, cx),
         }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let held = event.keystroke.modifiers;
+        // Behind the question on closing, no key does anything.
+        if self.asking_to_close() {
+            if key == "escape" {
+                self.stay_open(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.choosing() {
+            self.duel_key(key, held, event.is_held, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.in_trash() && self.trash_key(key, held, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if self.files.rename.is_some() {
+            if self.rename_key(key, held, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         let command = command(key, held.control, held.alt, held.shift);
+        if event.is_held && command.is_some_and(Command::changes_files) {
+            cx.stop_propagation();
+            return;
+        }
         // With a PDF on the stage, the page keys turn it; the arrows still
         // move in the list.
         let turn = match command {
@@ -2507,27 +2712,31 @@ impl Shell {
         let shown = listing::cut_tail(&name, room, |text| {
             line_width(window, &face, ROW_TEXT, text)
         });
-        let folder = self.tabs.active().path();
-        // Compared as text only; `dnd::payload` checks the file itself.
-        let drag = self
-            .sample
-            .clone()
-            .filter(|sample| sample == folder && !row.is_dir)
-            .map(|sample| {
-                let drag = RowDrag {
-                    path: folder.join(row.file_name()),
-                    name: row.name.clone().into(),
-                };
-                (sample, drag)
-            });
-        div()
+        let path = self.tabs.active().path().join(row.file_name());
+        let field = self.rename_field(row.file_name());
+        let (row_fade, mini_fade) = cut_fade(self.files.shelf.is_cut(&path), picked);
+        // Made-up rows have no files behind them, and a field is not dragged.
+        let drag = (self.generated.is_none() && field.is_none()).then(|| RowDrag {
+            path: path.clone(),
+            name: row.name.clone().into(),
+            is_dir: row.is_dir,
+            picked,
+            dragged: Rc::default(),
+        });
+        let shell = cx.entity();
+        let element = div()
             .id(id as usize)
-            .when_some(drag, |d, (sample, drag)| {
-                d.on_drag(drag, |drag, _, _, cx| {
-                    cx.new(|_| DragName(drag.name.clone()))
+            .when_some(drag, |d, drag| {
+                d.on_drag(drag, move |drag, _, _, cx| {
+                    let dragged = drag.dragged.get_or_init(|| shell.read(cx).dragged(drag));
+                    let name = match dragged.files.len() {
+                        1 => drag.name.clone(),
+                        count => item_count(count).into(),
+                    };
+                    cx.new(|_| DragName(name))
                 })
-                .external_drag_payload(move |drag: &RowDrag, _, _| {
-                    dnd::payload(Some(&sample), &drag.path)
+                .external_drag_payload(|drag: &RowDrag, _, _| {
+                    dnd::payload(&drag.dragged.get()?.files)
                 })
             })
             .w_full()
@@ -2540,6 +2749,19 @@ impl Shell {
             .when(selected, |d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
             .when(picked && !selected, |d| d.bg(rgb(SELECTED)))
             .when(!picked, |d| d.hover(|d| d.bg(rgb(RAISED))))
+            .opacity(row_fade)
+            // One of several is picked alone only if it was not dragged.
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                let keys = event.modifiers();
+                let tab = this.tabs.active();
+                if keys.control || keys.shift || event.click_count() != 1 || !tab.several() {
+                    return;
+                }
+                if let Some(ix) = tab.index_of(id).filter(|_| tab.visit() == visit) {
+                    this.tabs.select(ix);
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -2548,6 +2770,13 @@ impl Shell {
                     let Some(ix) = tab.index_of(id).filter(|_| tab.visit() == visit) else {
                         return;
                     };
+                    // A click into the field is not one on the row.
+                    if this.files.rename.is_some() {
+                        if this.tabs.active().cursor() == Some(ix) {
+                            return;
+                        }
+                        this.end_rename(window, cx);
+                    }
                     // Used where it is: do not move it later.
                     this.shown = Some(visit);
                     if event.modifiers.control {
@@ -2555,6 +2784,12 @@ impl Shell {
                     } else if event.modifiers.shift {
                         this.tabs.extend_to(ix);
                     } else {
+                        let tab = this.tabs.active();
+                        let held = tab.several() && tab.is_picked_at(ix);
+                        if held && event.click_count == 1 {
+                            // It may be the start of a drag of them all.
+                            return;
+                        }
                         this.tabs.select(ix);
                         if event.click_count == 2 {
                             this.open_selected(window, cx);
@@ -2572,18 +2807,23 @@ impl Shell {
                     }
                 }),
             )
-            .child(mini)
-            .child(
+            .child(mini.opacity(mini_fade))
+            .child(field.unwrap_or_else(|| {
                 div()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .when(row.is_dir, |d| d.font_weight(FontWeight::BOLD))
-                    .child(shown),
-            )
+                    .child(shown)
+            }))
             .children(size.map(|size| cell(SIZE_COLUMN, selected).child(size)))
-            .child(cell(DATE_COLUMN, selected).child(date))
+            .child(cell(DATE_COLUMN, selected).child(date));
+        if row.is_dir && self.generated.is_none() {
+            self.drop_target(element, path, false, cx)
+        } else {
+            element
+        }
     }
 
     /// The column names; a click sorts by one, a second click turns it round.
@@ -2715,48 +2955,48 @@ impl Shell {
             let shown = listing::cut_middle(&name, width - 2.0 * TAB_PADDING, |text| {
                 line_width(window, &face, TAB_TEXT, text)
             });
-            strip = strip.child(
-                div()
-                    .id(("tab", ix))
-                    .absolute()
-                    .left(px(ix as f32 * width - offset))
-                    .top_0()
-                    .w(px(width))
-                    .h_full()
-                    .px(px(TAB_PADDING))
-                    .flex()
-                    .items_center()
-                    .when(count > 1, |d| d.justify_center())
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .when(marked, |d| d.bg(rgb(RAISED)).font_weight(FontWeight::BOLD))
-                    .when(!active, |d| {
-                        d.text_color(rgb(DIM)).hover(|d| d.text_color(rgb(TEXT)))
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.change(window, cx, |tabs| tabs.switch(ix));
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, window, cx| this.close_tab(ix, window, cx)),
-                    )
-                    .child(shown)
-                    // A thin line between inactive tabs.
-                    .when(!active, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .right_0()
-                                .top(px(10.))
-                                .bottom(px(10.))
-                                .w(px(1.))
-                                .bg(rgb(FRAME)),
-                        )
+            let target = tab.path().to_path_buf();
+            let element = div()
+                .id(("tab", ix))
+                .absolute()
+                .left(px(ix as f32 * width - offset))
+                .top_0()
+                .w(px(width))
+                .h_full()
+                .px(px(TAB_PADDING))
+                .flex()
+                .items_center()
+                .when(count > 1, |d| d.justify_center())
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .when(marked, |d| d.bg(rgb(RAISED)).font_weight(FontWeight::BOLD))
+                .when(!active, |d| {
+                    d.text_color(rgb(DIM)).hover(|d| d.text_color(rgb(TEXT)))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.change(window, cx, |tabs| tabs.switch(ix));
                     }),
-            );
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| this.close_tab(ix, window, cx)),
+                )
+                .child(shown)
+                // A thin line between inactive tabs.
+                .when(!active, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .top(px(10.))
+                            .bottom(px(10.))
+                            .w(px(1.))
+                            .bg(rgb(FRAME)),
+                    )
+                });
+            strip = strip.child(self.drop_target(element, target, false, cx));
         }
         strip
     }
@@ -2808,7 +3048,12 @@ impl Shell {
                         window.show_window_menu(event.position);
                     }),
             )
-            .when(own_frame, |d| d.child(frame::buttons()))
+            .when(own_frame, |d| {
+                let shell = cx.entity();
+                d.child(frame::buttons(move |window, cx| {
+                    shell.update(cx, |this, cx| this.close_window(window, cx));
+                }))
+            })
     }
 
     /// Every parent folder, wrapping so that each stays clickable.
@@ -2826,20 +3071,20 @@ impl Shell {
             if ix > 1 {
                 line = line.child("/");
             }
-            line = line.child(
-                div()
-                    .id(("crumb", ix))
-                    .max_w_full()
-                    .truncate()
-                    .hover(|d| d.text_color(rgb(TEXT)).underline())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.change(window, cx, |tabs| tabs.go_up_to(&path));
-                        }),
-                    )
-                    .child(name.replace(char::is_control, " ")),
-            );
+            let target = path.clone();
+            let element = div()
+                .id(("crumb", ix))
+                .max_w_full()
+                .truncate()
+                .hover(|d| d.text_color(rgb(TEXT)).underline())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.change(window, cx, |tabs| tabs.go_up_to(&path));
+                    }),
+                )
+                .child(name.replace(char::is_control, " "));
+            line = line.child(self.drop_target(element, target, false, cx));
         }
         let tab = self.tabs.active();
         let count = tab.rows().and_then(|rows| rows.as_ref().ok()).map(|rows| {
@@ -2870,6 +3115,8 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.restore_scroll();
+        self.sync_files(window, cx);
+        self.sync_looks(window, cx);
         // A folder that was left gets no more small versions made.
         self.warm.open(self.tabs.active().visit());
         self.sync_stage(window, cx);
@@ -2923,6 +3170,13 @@ impl Render for Shell {
         let forward = cx.listener(|this, _: &MouseDownEvent, window, cx| {
             this.run(Command::Forward, window, cx);
         });
+        let column = div().id("column").flex_1().min_h_0().child(list);
+        let column = if results || self.generated.is_some() || self.in_trash() {
+            column
+        } else {
+            let folder = self.tabs.active().path().to_path_buf();
+            self.drop_target(column, folder, true, cx)
+        };
         div()
             .size_full()
             .relative()
@@ -2936,6 +3190,12 @@ impl Render for Shell {
             .on_key_down(cx.listener(Self::key_down))
             .group("window")
             .on_drop(dropped)
+            // The line under a drag follows the keys.
+            .on_modifiers_changed(cx.listener(|_, _, _, cx| {
+                if cx.has_active_drag() {
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), back)
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), forward)
             .child(top_row)
@@ -2952,16 +3212,26 @@ impl Render for Shell {
                             .flex_shrink_0()
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .pt(px(20.))
-                                    .pl(px(ROW_LEFT))
-                                    .pr(px(ROW_RIGHT))
-                                    .child(crumbs)
-                                    .child(title),
-                            )
-                            .child(columns)
-                            .child(div().flex_1().min_h_0().child(list))
+                            .map(|d| {
+                                if let Some(duel) = self.duel_column(cx) {
+                                    d.child(div().flex_1().min_h_0().child(duel))
+                                } else if let Some(trash) = self.trash_column(cx) {
+                                    d.child(div().flex_1().min_h_0().child(trash))
+                                } else {
+                                    d.child(
+                                        div()
+                                            .pt(px(20.))
+                                            .pl(px(ROW_LEFT))
+                                            .pr(px(ROW_RIGHT))
+                                            .child(crumbs)
+                                            .child(title),
+                                    )
+                                    .child(columns)
+                                    .child(column)
+                                }
+                            })
+                            .children(self.reports_view(cx))
+                            .children(self.shelf_view(cx).filter(|_| !self.choosing()))
                             .children(self.message.clone().map(|message| {
                                 div()
                                     .flex_shrink_0()
@@ -2973,8 +3243,19 @@ impl Render for Shell {
                                     .child(message)
                             })),
                     )
-                    .child(self.stage_area(window, cx)),
+                    .map(|d| {
+                        if let Some(duel) = self.duel_stage(window, cx) {
+                            d.child(duel)
+                        } else if let Some(trash) = self.trash_stage() {
+                            d.child(trash)
+                        } else {
+                            d.child(self.stage_area(window, cx))
+                        }
+                    }),
             )
+            .children(self.strip_view(cx))
+            .children(self.drag_line(window))
+            .children(self.close_question(cx))
             // Last, so that it lies over everything.
             .when(resizable, |d| d.child(frame::resize_zone()))
     }
@@ -3090,6 +3371,13 @@ mod tests {
         }
         assert_eq!(ctrl("a", false), Some(Command::SelectAll));
         assert_eq!(plain("escape"), Some(Command::SelectNone));
+        assert_eq!(ctrl("c", false), Some(Command::Copy));
+        assert_eq!(ctrl("x", false), Some(Command::Cut));
+        assert_eq!(ctrl("v", false), Some(Command::Paste));
+        assert_eq!(ctrl("n", true), Some(Command::NewFolder));
+        assert_eq!(plain("f2"), Some(Command::Rename));
+        assert_eq!(plain("delete"), Some(Command::Trash));
+        assert_eq!(command("delete", false, false, true), None);
         assert_eq!(plain("a"), None);
         for key in ["t", "w", "tab", "left"] {
             assert_eq!(plain(key), None, "{key}");
@@ -3105,5 +3393,30 @@ mod tests {
             .collect();
         assert_eq!(shown, [("/", "/"), ("/a", "a"), ("/a/b", "b")]);
         assert!(super::crumbs(Path::new("/")).is_empty());
+    }
+
+    #[test]
+    fn stale_a_cut_row_that_is_selected_stays_readable() {
+        let light = |colour: u32| {
+            let part = |shift: u32| {
+                let part = ((colour >> shift) & 0xff) as f32 / 255.0;
+                if part <= 0.04045 {
+                    part / 12.92
+                } else {
+                    ((part + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
+        };
+        let contrast = |a: u32, b: u32| {
+            let (a, b) = (light(a) + 0.05, light(b) + 0.05);
+            a.max(b) / a.min(b)
+        };
+        // The row keeps its colours, the cursor's and a selected one's.
+        assert_eq!(cut_fade(true, true).0, 1.0);
+        assert!(contrast(ON_ACCENT, ACCENT) >= 4.5);
+        assert!(contrast(TEXT, SELECTED) >= 4.5);
+        // And still tells that it is cut.
+        assert!(cut_fade(true, true).1 < 1.0 && cut_fade(true, false).0 < 1.0);
     }
 }

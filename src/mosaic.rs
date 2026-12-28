@@ -33,6 +33,46 @@ const PADDING: f32 = 4.0;
 /// Sizes are eased with this power, so that small files stay visible.
 const EASE: f32 = 0.42;
 const SMALLEST: u64 = 300;
+/// The paths a step or a change on disk has touched, kept so that asking about
+/// one costs its depth, however many there are.
+#[derive(Debug, Default)]
+pub struct Touched {
+    at: HashSet<PathBuf>,
+    /// Those and every folder above them.
+    above: HashSet<PathBuf>,
+}
+
+impl Touched {
+    pub fn of<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> Touched {
+        let mut touched = Touched::default();
+        touched.add(paths);
+        touched
+    }
+
+    pub fn add<P: AsRef<Path>>(&mut self, paths: impl IntoIterator<Item = P>) {
+        for path in paths {
+            let path = path.as_ref();
+            if self.at.insert(path.to_path_buf()) {
+                for above in path.ancestors() {
+                    if !self.above.insert(above.to_path_buf()) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.at.is_empty()
+    }
+
+    /// Whether what is shown of `path` may be out of date: it was touched, or a
+    /// folder above or below it.
+    pub fn near(&self, path: &Path) -> bool {
+        self.above.contains(path) || path.ancestors().any(|above| self.at.contains(above))
+    }
+}
+
 /// The least a selected folder gets of the selection's mosaic; a little over
 /// 12%, as the outer borders lie off the stage.
 const FOLDER_SHARE: f32 = 0.13;
@@ -280,6 +320,23 @@ impl Folder {
                 *item = found;
             }
         }
+    }
+
+    /// Drops what was found in the touched folders among the selected rows of
+    /// `base`. True if something was.
+    pub fn forget(&mut self, base: &Path, touched: &Touched) -> bool {
+        let mut dropped = false;
+        for item in &mut self.items {
+            if item.kind == Kind::Folder
+                && (item.size.is_some() || item.inside.is_some())
+                && touched.near(&base.join(&item.name))
+            {
+                self.bytes -= item.bytes();
+                (item.size, item.inside) = (None, None);
+                dropped = true;
+            }
+        }
+        dropped
     }
 
     /// Takes over what an earlier mosaic of selected rows had found.
@@ -1046,6 +1103,8 @@ struct Preview<T> {
     wanted: Wanted,
     content: Option<Content<T>>,
     loading: bool,
+    /// Touched while it loads: what comes is out of date.
+    again: bool,
 }
 
 /// The previews of the tiles on screen. `T` is a decoded picture.
@@ -1091,12 +1150,14 @@ impl<T> Previews<T> {
                 wanted: wanted.clone(),
                 content: None,
                 loading: false,
+                again: false,
             });
             let stale = preview.wanted != wanted || preview.content.is_none();
             if stale && (!preview.loading || preview.wanted != wanted) && self.running < LOADING {
                 // What was there stands in until the new one is.
                 preview.wanted = wanted.clone();
                 preview.loading = true;
+                preview.again = false;
                 self.running += 1;
                 jobs.push(wanted.clone());
             }
@@ -1109,12 +1170,25 @@ impl<T> Previews<T> {
         (jobs, free)
     }
 
+    /// Drops what is kept of touched paths. Returns the pictures to free.
+    pub fn forget(&mut self, touched: &Touched) -> Vec<T> {
+        let near = self.kept.iter_mut().filter(|(path, _)| touched.near(path));
+        near.filter_map(|(_, preview)| {
+            preview.again = preview.loading;
+            picture(preview.content.take())
+        })
+        .collect()
+    }
+
     /// Takes a loaded preview. Returns the picture to free, if any.
     pub fn finish(&mut self, wanted: &Wanted, content: Content<T>) -> Option<T> {
         self.running = self.running.saturating_sub(1);
         match self.kept.get_mut(&wanted.path) {
             Some(preview) if preview.wanted == *wanted => {
                 preview.loading = false;
+                if std::mem::take(&mut preview.again) {
+                    return picture(Some(content));
+                }
                 picture(preview.content.replace(content))
             }
             // The tile has gone or changed meanwhile.
@@ -1761,5 +1835,72 @@ mod tests {
         assert_eq!(previews.finish(&jobs[2], Content::Picture(3)), Some(3));
         assert_eq!(previews.finish(&again[0], Content::Picture(2)), Some(1));
         assert_eq!(previews.want(Vec::new()).1, [2]);
+    }
+
+    #[test]
+    fn stale_a_step_below_a_shown_folder_drops_what_is_kept_of_it_and_one_elsewhere_does_not() {
+        let touched = Touched::of(["/h/docs/in/new.txt"]);
+        let near = |shown: &str| touched.near(Path::new(shown));
+        // Above, the path itself and below it; not beside, nor a like name.
+        assert!(near("/h/docs") && near("/h/docs/in/new.txt") && near("/h/docs/in/new.txt/x"));
+        assert!(!near("/h/other") && !near("/h/docs/in/old.txt") && !near("/h/doc"));
+
+        let wanted = |path: &str| Wanted {
+            path: path.into(),
+            len: 1,
+            size: (1, 1),
+            picture: true,
+        };
+        let all = vec![wanted("/h/docs"), wanted("/h/other")];
+        let mut previews: Previews<u32> = Previews::default();
+        previews.want(all.clone());
+        previews.finish(&all[0], Content::Picture(1));
+        previews.finish(&all[1], Content::Picture(2));
+        assert_eq!(previews.forget(&touched), [1]);
+        assert_eq!(previews.get(Path::new("/h/docs")), None);
+        assert_eq!(
+            previews.get(Path::new("/h/other")),
+            Some(&Content::Picture(2))
+        );
+        assert_eq!(previews.want(all.clone()).0, [all[0].clone()]);
+    }
+
+    #[test]
+    fn stale_a_preview_still_loading_is_loaded_again() {
+        let wanted = Wanted {
+            path: "/h/docs/a".into(),
+            len: 1,
+            size: (1, 1),
+            picture: true,
+        };
+        let mut previews: Previews<u32> = Previews::default();
+        previews.want(vec![wanted.clone()]);
+        previews.forget(&Touched::of(["/h/docs"]));
+        // Read before the step: not to be shown.
+        assert_eq!(previews.finish(&wanted, Content::Picture(1)), Some(1));
+        assert_eq!(previews.get(&wanted.path), None);
+        assert_eq!(previews.want(vec![wanted.clone()]).0, [wanted]);
+    }
+
+    #[test]
+    fn stale_a_selected_folder_loses_what_was_found_in_it() {
+        let inside = |name: &str| Item {
+            inside: Some(Folder::default()),
+            ..item(name, Kind::Folder, 10)
+        };
+        let mut picked = Folder {
+            items: vec![inside("docs"), inside("other")],
+            count: 2,
+            bytes: 20,
+            picked: true,
+        };
+        assert!(!picked.forget(Path::new("/h"), &Touched::of(["/elsewhere"])));
+        assert!(picked.forget(Path::new("/h"), &Touched::of(["/h/docs/in/new.txt"])));
+        assert_eq!(
+            (&picked.items[0].size, &picked.items[0].inside),
+            (&None, &None)
+        );
+        assert!(picked.items[1].inside.is_some());
+        assert_eq!(picked.bytes, 10);
     }
 }

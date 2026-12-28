@@ -140,7 +140,7 @@ fn unescape(field: &[u8]) -> Vec<u8> {
 
 /// Replaces every `prefix` followed by `digits` digits of `radix` by the byte
 /// they stand for.
-fn decode(mut text: &[u8], prefix: &[u8], digits: usize, radix: u32) -> Vec<u8> {
+pub(crate) fn decode(mut text: &[u8], prefix: &[u8], digits: usize, radix: u32) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(text.len());
     while let Some((&first, rest)) = text.split_first() {
         let byte = text
