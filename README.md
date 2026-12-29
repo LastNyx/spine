@@ -90,19 +90,25 @@ The benchmarks are built in: `spine --bench-open PATH`, `--bench-search "words"`
 
 ## Install
 
-After [building it](#build-it), this puts Spine into `~/.local` for your user: the program, a menu entry and the icon. It needs no root and downloads nothing.
+Download `spine-VERSION-x86_64-linux.tar.gz` from the [newest release](https://github.com/LastNyx/spine/releases/latest), unpack it into a folder of its own and run `install.sh`:
 
 ```sh
-./packaging/install.sh
+mkdir spine-release
+tar -xzf spine-*-x86_64-linux.tar.gz -C spine-release
+./spine-release/install.sh
 ```
 
-Run it again after a new build to update; a Spine that is open goes on until you close it. `--prefix DIR` installs into another folder, and `--remove` (with the same `--prefix`) takes those three files away again, and the `spine.previous` an update has kept. Where an icon cache is already there (`share/icons/hicolor/icon-theme.cache`), an install and `--remove` refresh it, or else touch the `hicolor` folder so that the old cache is ignored. Your settings, journals and logs in `~/.local/state/spine` stay. Spine does not become your default file manager.
+It needs an x86_64 PC, glibc 2.39 or newer (Ubuntu 24.04 or newer) and a GPU with Vulkan.
+
+This puts Spine into `~/.local` for your user: the program, a menu entry and the icon. It needs no root and downloads nothing. After [building it yourself](#build-it), run `./packaging/install.sh` instead.
+
+Run it again from a newer release or build to update; a Spine that is open goes on until you close it. `--prefix DIR` installs into another folder, and `--remove` (with the same `--prefix`) takes those three files away again, and the `spine.previous` an update has kept. Where an icon cache is already there (`share/icons/hicolor/icon-theme.cache`), an install and `--remove` refresh it, or else touch the `hicolor` folder so that the old cache is ignored. Your settings, journals and logs in `~/.local/state/spine` stay. Spine does not become your default file manager.
 
 ## New versions
 
-Looking for new versions is on. A minute after the start and at most once a day, Spine asks the newest release of this repository on GitHub, at `https://github.com/LastNyx/spine/releases/latest/download`, for two small files: its manifest (version, file name, size and SHA-256) and the signature of it. It sends the plain request and nothing else: no id and no file names. As with any request, the server, and any server GitHub redirects to, sees your IP address. It downloads with `/usr/bin/curl`, over https only, and without `curl` it does not look. **Look for new versions**, at the bottom of the places column, turns this off. While there is no release to find, Spine shows nothing, writes a line to the program log and asks again a day later.
+Looking for new versions is on. A minute after the start and at most once a day, Spine asks the newest release of this repository on GitHub, at `https://github.com/LastNyx/spine/releases/latest/download`, for two small files: its manifest (version, file name, size and SHA-256) and the signature of it. It sends the plain request and nothing else: no id and no file names. As with any request, the server, and any server GitHub redirects to, sees your IP address. It downloads with `/usr/bin/curl`, over https only, and without `curl` it does not look. **Look for new versions**, at the bottom of the places column, turns this off. If no release can be found, Spine shows nothing, writes a line to the program log and asks again a day later.
 
-A newer version is only told of when the manifest is signed with the key built into Spine. **What is new** opens its release page and **Later** hides it for a week. Nothing is installed until you press **Install**: Spine then downloads the archive, compares it with the manifest, starts the new program once with `--version`, and puts it in the place of the old one, which stays beside it as `spine.previous`. If anything does not match, nothing changes and the program log says why. Start Spine again to use the new version.
+A newer version is only told of when the manifest is signed with the key built into Spine. **What is new** opens its release page and **Later** hides it for a week. Nothing is installed until you press **Install**: Spine then downloads the archive, saying how much of it has arrived, and calls a slow download off only if less than 1,024 bytes a second arrive for a minute, or after 6 hours. It then compares it with the manifest, starts the new program once with `--version`, and puts it in the place of the old one, which stays beside it as `spine.previous`. If anything does not match, nothing changes and the program log says why. Start Spine again to use the new version.
 
 `spine --previous` goes back to the version before. If the new one does not start at all, run `~/.local/bin/spine.previous --previous`.
 
@@ -110,7 +116,7 @@ A newer version is only told of when the manifest is signed with the key built i
 
 ## Build it
 
-There are no packages yet. You need Rust through [rustup](https://rustup.rs), a C compiler, and a GPU with Vulkan. The first build compiles GPUI and takes about 15 minutes on the laptop above.
+You need Rust through [rustup](https://rustup.rs), a C compiler, and a GPU with Vulkan. The first build compiles GPUI and takes about 15 minutes on the laptop above.
 
 ```sh
 # Arch, CachyOS

@@ -14,6 +14,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,12 @@ const SMALL: u64 = 4096;
 const LARGEST_SIGNATURE: u64 = 16 << 10;
 const LARGEST_ARCHIVE: u64 = 200 << 20;
 const LARGEST_PROGRAM: u64 = 500 << 20;
+/// The archive is given up when fewer bytes than this arrive in a second, for
+/// `STALL` seconds.
+const SLOWEST: u32 = 1024;
+const STALL: u32 = 60;
+/// The most seconds the whole archive may take.
+const LONGEST: u32 = 6 * 60 * 60;
 const DAY: u64 = 24 * 60 * 60;
 const LATER: u64 = 7 * DAY;
 /// How long the new program may take to say its version.
@@ -87,6 +94,10 @@ pub struct Source {
     feed: String,
     key: String,
     curl: PathBuf,
+    /// The seconds the archive may stall; a test takes fewer.
+    stall: u32,
+    /// The bytes of the archive that have arrived.
+    arrived: AtomicU64,
     /// The new program is written to `/dev/full`.
     #[cfg(test)]
     full_disk: bool,
@@ -99,6 +110,8 @@ impl Source {
             feed: feed.trim_end_matches('/').to_string(),
             key: key.to_string(),
             curl: "/usr/bin/curl".into(),
+            stall: STALL,
+            arrived: AtomicU64::new(0),
             #[cfg(test)]
             full_disk: false,
         })
@@ -123,6 +136,11 @@ impl Source {
         self.curl.is_file()
     }
 
+    /// How much of the archive [`prepare`] has downloaded so far.
+    pub fn arrived(&self) -> u64 {
+        self.arrived.load(Ordering::Relaxed)
+    }
+
     /// The page that says what is new in `version`.
     pub fn page(&self, version: Version) -> String {
         match self.feed.strip_suffix("/latest/download") {
@@ -132,12 +150,14 @@ impl Source {
     }
 
     /// Writes what is at `name` below the address to `out`, at most `limit`
-    /// bytes of it.
+    /// bytes of it, in at most `seconds`. With `stall` it is given up sooner
+    /// if it stays below `SLOWEST` for that many seconds.
     fn fetch(
         &self,
         name: &str,
         limit: u64,
         seconds: u32,
+        stall: Option<u32>,
         out: &mut impl Write,
     ) -> Result<(), Failure> {
         let url = format!("{}/{name}", self.feed);
@@ -156,6 +176,13 @@ impl Source {
             .arg(seconds.to_string())
             .arg("--max-filesize")
             .arg(limit.to_string());
+        if let Some(stall) = stall {
+            command
+                .arg("--speed-limit")
+                .arg(SLOWEST.to_string())
+                .arg("--speed-time")
+                .arg(stall.to_string());
+        }
         if local {
             command.args(["--noproxy", "127.0.0.1"]);
         }
@@ -198,6 +225,24 @@ fn copy(from: impl Read, to: &mut impl Write, limit: u64) -> io::Result<()> {
     to.flush()
 }
 
+/// Writes to `to` and counts what got there.
+struct Counted<'a, W> {
+    to: W,
+    count: &'a AtomicU64,
+}
+
+impl<W: Write> Write for Counted<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.to.write(bytes)?;
+        self.count.fetch_add(written as u64, Ordering::Relaxed);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.to.flush()
+    }
+}
+
 fn stop(child: &mut Child) {
     // Either fails only if it has ended.
     let _ = child.kill();
@@ -235,6 +280,17 @@ pub struct Offer {
 }
 
 impl Offer {
+    /// What the notice says while `arrived` bytes of the archive are there.
+    pub fn downloading(&self, arrived: u64) -> String {
+        const MB: u64 = 1_000_000;
+        format!(
+            "Downloading Spine {}… {} of {} MB",
+            self.version,
+            arrived / MB,
+            self.size.div_ceil(MB)
+        )
+    }
+
     fn parse(manifest: &str) -> Option<Offer> {
         let value = |key: &str| {
             manifest
@@ -395,8 +451,8 @@ fn write_state(state: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
 fn ask(source: &Source, state: &Path, ours: &str) -> Result<(), Failure> {
     let signature_name = format!("{MANIFEST}.minisig");
     let (mut manifest, mut signature) = (Vec::new(), Vec::new());
-    source.fetch(MANIFEST, SMALL, 60, &mut manifest)?;
-    source.fetch(&signature_name, LARGEST_SIGNATURE, 60, &mut signature)?;
+    source.fetch(MANIFEST, SMALL, 60, None, &mut manifest)?;
+    source.fetch(&signature_name, LARGEST_SIGNATURE, 60, None, &mut signature)?;
     offered(&source.key, &manifest, &signature, ours)?;
     write_state(state, MANIFEST, &manifest)
         .and_then(|()| write_state(state, &signature_name, &signature))
@@ -528,7 +584,13 @@ pub fn prepare(source: &Source, offer: &Offer, program: &Program) -> Result<Stag
     let folder = Staging::new(&program.path).map_err(written)?;
     let archive = folder.0.join("archive");
     let mut file = File::create_new(&archive).map_err(written)?;
-    source.fetch(&offer.file, offer.size, 900, &mut file)?;
+    source.arrived.store(0, Ordering::Relaxed);
+    let counted = &mut Counted {
+        to: &mut file,
+        count: &source.arrived,
+    };
+    let stall = Some(source.stall);
+    source.fetch(&offer.file, offer.size, LONGEST, stall, counted)?;
     file.sync_all().map_err(written)?;
     let size = file.metadata().map_err(written)?.len();
     if size != offer.size {
@@ -835,10 +897,22 @@ mod tests {
 
     type Answers = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
+    /// How an answer that is not sent at once goes out.
+    #[derive(Clone, Copy)]
+    enum Pace {
+        /// 400 bytes every 100 ms, about 4,000 a second.
+        Trickle,
+        /// All but the last 100 bytes, then nothing.
+        Stall,
+    }
+
+    type Paces = Arc<Mutex<HashMap<String, Pace>>>;
+
     /// A server on this PC that says what it is told, and notes what it hears.
     struct Server {
         address: String,
         answers: Answers,
+        paces: Paces,
         heard: Arc<Mutex<Vec<String>>>,
     }
 
@@ -847,8 +921,10 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = format!("http://{}", listener.local_addr().unwrap());
             let answers = Answers::default();
+            let paces = Paces::default();
             let heard = Arc::new(Mutex::new(Vec::new()));
             let (told, noted) = (answers.clone(), heard.clone());
+            let paced = paces.clone();
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let mut stream = stream.unwrap();
@@ -865,12 +941,30 @@ mod tests {
                     let answer =
                         answer.unwrap_or_else(|| b"HTTP/1.1 404 Not Found\r\n\r\n".to_vec());
                     // The client may have hung up.
-                    let _ = stream.write_all(&answer);
+                    let pace = paced.lock().unwrap().get(path).copied();
+                    match pace {
+                        None => {
+                            let _ = stream.write_all(&answer);
+                        }
+                        Some(Pace::Trickle) => {
+                            for part in answer.chunks(400) {
+                                if stream.write_all(part).is_err() {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                        Some(Pace::Stall) => {
+                            let _ = stream.write_all(&answer[..answer.len() - 100]);
+                            std::thread::sleep(Duration::from_secs(30));
+                        }
+                    }
                 }
             });
             Server {
                 address,
                 answers,
+                paces,
                 heard,
             }
         }
@@ -885,6 +979,10 @@ mod tests {
                 body.len()
             );
             self.answer(name, [head.as_bytes(), body].concat());
+        }
+
+        fn pace(&self, name: &str, pace: Pace) {
+            self.paces.lock().unwrap().insert(format!("/{name}"), pace);
         }
 
         fn heard(&self) -> Vec<String> {
@@ -1185,6 +1283,45 @@ mod tests {
             .server
             .answer(ARCHIVE, [head.as_bytes(), half].concat());
         world.refused(NOT_DOWNLOADED);
+    }
+
+    /// A program whose archive takes a few seconds to trickle in: the
+    /// comment after it does not pack well.
+    fn long_program() -> String {
+        let mut program = format!("{NEW}exit 0\n");
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..2048 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            program.push_str(&format!("#{x:016x}\n"));
+        }
+        program
+    }
+
+    #[test]
+    fn update_slow_but_steady_download_goes_through() {
+        let mut world = World::new();
+        let program = long_program();
+        let archive = world.archive(&program);
+        // At 4,000 bytes a second this is more than the stall time.
+        assert!(archive.len() > 12_000, "{}", archive.len());
+        world.release("0.2.0", &archive);
+        world.server.pace(ARCHIVE, Pace::Trickle);
+        world.source.stall = 2;
+        world.install().unwrap();
+        assert_eq!(fs::read_to_string(&world.program).unwrap(), program);
+        assert_eq!(world.source.arrived(), archive.len() as u64);
+    }
+
+    #[test]
+    fn update_slow_download_that_stalls_is_given_up() {
+        let mut world = World::new();
+        world.server.pace(ARCHIVE, Pace::Stall);
+        world.source.stall = 2;
+        let failure = world.refused(NOT_DOWNLOADED);
+        // curl's "operation too slow", not the server hanging up.
+        assert!(failure.reason.contains("(28)"), "{failure:?}");
     }
 
     #[test]

@@ -63,6 +63,8 @@ pub(super) struct TrashView {
 const FIRST_LOOK: Duration = Duration::from_secs(60);
 /// How often it is asked whether a day has passed.
 const LOOK_AGAIN: Duration = Duration::from_secs(60 * 60);
+/// How often the notice says how much of a download has arrived.
+const DOWNLOAD_TICK: Duration = Duration::from_millis(500);
 
 /// What the window knows about new versions.
 #[derive(Default)]
@@ -1242,6 +1244,24 @@ impl Shell {
         }
         let version = offer.version;
         updates.result = Some(format!("Downloading Spine {version}…").into());
+        let (from, wanted) = (source.clone(), offer.clone());
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(DOWNLOAD_TICK).await;
+                let going = this.update(cx, |this, cx| {
+                    let updates = &mut this.panels.updates;
+                    if updates.working {
+                        updates.result = Some(wanted.downloading(from.arrived()).into());
+                        cx.notify();
+                    }
+                    updates.working
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
         let prepare =
             cx.background_spawn(async move { update::prepare(&source, &offer, &program) });
         cx.spawn(async move |this, cx| {
