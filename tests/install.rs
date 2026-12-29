@@ -4,10 +4,11 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 
 const INSTALLED: [&str; 3] = [
     "bin/spine",
@@ -405,4 +406,160 @@ fn a_missing_tool_is_named_and_does_not_stop_it() {
     }
     let text = install();
     assert!(!text.contains("missing"), "{text}");
+}
+
+const HICOLOR: &str = "share/icons/hicolor";
+const TOOLS: [&str; 2] = ["gtk-update-icon-cache", "gtk4-update-icon-cache"];
+
+fn set_age(path: &Path, seconds: u64) {
+    let then = SystemTime::now() - Duration::from_secs(seconds);
+    fs::File::open(path).unwrap().set_modified(then).unwrap();
+}
+
+fn changed(path: &Path) -> SystemTime {
+    fs::metadata(path).unwrap().modified().unwrap()
+}
+
+/// A prefix with a space, whose icon folder already has a cache, and a `PATH`
+/// that holds only what the script needs and the fake icon tools of a test.
+struct Icons {
+    sandbox: Sandbox,
+    prefix: PathBuf,
+}
+
+impl Icons {
+    fn new() -> Self {
+        let sandbox = Sandbox::new();
+        let path = sandbox.0.join("path");
+        fs::create_dir(&path).unwrap();
+        for name in [
+            "cat", "chmod", "dirname", "id", "mkdir", "mktemp", "mv", "rm", "touch",
+        ] {
+            symlink(Path::new("/usr/bin").join(name), path.join(name)).unwrap();
+        }
+        let prefix = sandbox.0.join("my prefix");
+        // Made before the install, so that it does not change the age of the
+        // hicolor folder itself.
+        fs::create_dir_all(prefix.join(HICOLOR).join("scalable/apps")).unwrap();
+        let icons = Icons { sandbox, prefix };
+        write(&icons.cache(), "stale");
+        icons.make_stale();
+        icons
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.prefix.join(HICOLOR)
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.folder().join("icon-theme.cache")
+    }
+
+    /// The folder is older than its cache, so that GTK trusts the cache.
+    fn make_stale(&self) {
+        set_age(&self.cache(), 1000);
+        set_age(&self.folder(), 2000);
+    }
+
+    /// A tool that notes how it was called, complains and ends with `status`.
+    fn tool(&self, name: &str, status: u8) {
+        let path = self.sandbox.0.join("path").join(name);
+        let calls = self.sandbox.0.join("calls");
+        write(
+            &path,
+            &format!(
+                "#!/usr/bin/bash\nprintf '%s|' \"${{0##*/}}\" \"$@\" >>'{0}'\nprintf '\\n' >>'{0}'\n\
+                 echo 'noise of the tool'\necho 'noise of the tool' >&2\nexit {status}\n",
+                calls.display()
+            ),
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The calls of the tools since the last time this was asked.
+    fn calls(&self) -> Vec<String> {
+        let calls = self.sandbox.0.join("calls");
+        let text = fs::read_to_string(&calls).unwrap_or_default();
+        let _ = fs::remove_file(calls);
+        text.lines().map(str::to_owned).collect()
+    }
+
+    fn call(&self, tool: &str) -> String {
+        format!("{tool}|-q|-f|-t|{}|", self.folder().display())
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        let text = ok(self
+            .sandbox
+            .command(&self.sandbox.archive().join("install.sh"))
+            .args(["--prefix", "my prefix"])
+            .args(args)
+            .env("PATH", self.sandbox.0.join("path"))
+            .output()
+            .unwrap());
+        assert!(!text.contains("noise"), "{text}");
+        assert!(!text.contains("touch"), "{text}");
+        text
+    }
+}
+
+#[test]
+fn icon_cache_is_refreshed_on_install_and_on_remove() {
+    for name in TOOLS {
+        let icons = Icons::new();
+        icons.tool(name, 0);
+        for args in [&[][..], &["--remove"]] {
+            icons.run(args);
+            assert_eq!(icons.calls(), [icons.call(name)], "{args:?}");
+            // The tool has done it, so the folder is left alone.
+            assert!(changed(&icons.folder()) < changed(&icons.cache()), "{name}");
+        }
+    }
+}
+
+#[test]
+fn icon_cache_is_outdated_when_no_tool_refreshes_it() {
+    for failing in [&[][..], &TOOLS[..1], &TOOLS] {
+        let icons = Icons::new();
+        for name in failing {
+            icons.tool(name, 1);
+        }
+        for args in [&[][..], &["--remove"]] {
+            icons.make_stale();
+            icons.run(args);
+            let expected: Vec<String> = failing.iter().map(|name| icons.call(name)).collect();
+            assert_eq!(icons.calls(), expected, "{args:?}");
+            assert!(
+                changed(&icons.folder()) > changed(&icons.cache()),
+                "{failing:?} {args:?}"
+            );
+            assert_eq!(read(&icons.cache()), "stale");
+        }
+        assert_eq!(files(&icons.folder()), ["icon-theme.cache"]);
+    }
+}
+
+#[test]
+fn icon_cache_is_refreshed_by_the_second_tool_if_the_first_fails() {
+    let icons = Icons::new();
+    icons.tool(TOOLS[0], 1);
+    icons.tool(TOOLS[1], 0);
+    icons.run(&[]);
+    assert_eq!(icons.calls(), TOOLS.map(|name| icons.call(name)));
+    assert!(changed(&icons.folder()) < changed(&icons.cache()));
+}
+
+#[test]
+fn icon_cache_is_never_created() {
+    let icons = Icons::new();
+    fs::remove_file(icons.cache()).unwrap();
+    icons.tool(TOOLS[0], 0);
+    for args in [&[][..], &["--remove"]] {
+        set_age(&icons.folder(), 2000);
+        let before = changed(&icons.folder());
+        icons.run(args);
+        assert_eq!(icons.calls(), [""; 0], "{args:?}");
+        assert!(!icons.cache().exists(), "{args:?}");
+        assert_eq!(changed(&icons.folder()), before, "{args:?}");
+    }
 }
