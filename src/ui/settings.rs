@@ -1,14 +1,17 @@
 //! The Settings panel over the stage, and the choices that are its own: whether
 //! hidden files show, and what became of "Check now".
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, FontWeight, SharedString, Window, div, prelude::*, px, rgb,
-    transparent_black,
+    Bounds, ClickEvent, Context, FocusHandle, FontWeight, Pixels, ScrollHandle, SharedString,
+    Window, canvas, div, point, prelude::*, px, rgb, transparent_black,
 };
 
 use super::Shell;
@@ -28,6 +31,8 @@ const TITLE: f32 = 150.0;
 const WIDEST: f32 = 720.0;
 /// The height of a button, and of the line beside a title.
 const LINE: f32 = 32.0;
+/// What is left free around a button that Tab has scrolled to.
+const ROOM: f32 = 14.0;
 
 static HIDDEN: AtomicBool = AtomicBool::new(false);
 static UPDATES_OFF: AtomicBool = AtomicBool::new(false);
@@ -145,8 +150,13 @@ struct DefaultApp {
     asked: u64,
 }
 
+/// Where Tab stops: a button's focus, and where it was drawn last.
+type Stop = (FocusHandle, Rc<Cell<Bounds<Pixels>>>);
+
 #[derive(Default)]
 pub(super) struct Settings {
+    scroll: ScrollHandle,
+    buttons: RefCell<HashMap<&'static str, Stop>>,
     open: bool,
     /// Closed since the last frame: the keyboard may be on a button that is
     /// gone.
@@ -195,21 +205,67 @@ fn press(
     })
 }
 
-/// A button of the panel: reached with Tab, pressed with Space or Enter.
-fn choice(id: &'static str, label: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
-    button(id, label, on)
-        .min_h(px(LINE))
-        .flex()
-        .items_center()
-        .border_2()
-        .border_color(transparent_black())
-        .tab_index(0)
-        .focus_visible(|style| style.border_color(rgb(theme::now().text)))
+/// The scroll offset at which `button` is inside `view`, both given by their top
+/// and bottom. The offset is 0 at the top and negative further down.
+fn revealed(offset: f32, view: (f32, f32), button: (f32, f32)) -> f32 {
+    let (above, below) = (view.0 - (button.0 - ROOM), button.1 + ROOM - view.1);
+    if above > 0.0 {
+        (offset + above).min(0.0)
+    } else if below > 0.0 {
+        offset - below
+    } else {
+        offset
+    }
 }
 
 impl Shell {
     pub(super) fn settings_open(&self) -> bool {
         self.settings.open
+    }
+
+    /// A button of the panel: reached with Tab, pressed with Space or Enter.
+    fn choice(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        on: bool,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (focus, drawn) = self
+            .settings
+            .buttons
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| {
+                let focus = cx.focus_handle().tab_index(0).tab_stop(true);
+                (focus, Rc::default())
+            })
+            .clone();
+        let note = canvas(move |bounds, _, _| drawn.set(bounds), |_, _, _, _| {});
+        button(id, label, on)
+            .relative()
+            .min_h(px(LINE))
+            .flex()
+            .items_center()
+            .border_2()
+            .border_color(transparent_black())
+            .track_focus(&focus)
+            .focus_visible(|style| style.border_color(rgb(theme::now().text)))
+            .child(note.absolute().inset_0())
+    }
+
+    /// Scrolls the panel to the button Tab has gone to, if it is out of view.
+    fn reveal_focused(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let buttons = self.settings.buttons.borrow();
+        let Some((_, drawn)) = buttons.values().find(|(focus, _)| focus.is_focused(window)) else {
+            return;
+        };
+        let (button, view) = (drawn.get(), self.settings.scroll.bounds());
+        let offset = self.settings.scroll.offset();
+        let ends = |it: Bounds<Pixels>| (f32::from(it.top()), f32::from(it.bottom()));
+        let to = revealed(f32::from(offset.y), ends(view), ends(button));
+        self.settings.scroll.set_offset(point(offset.x, px(to)));
+        cx.notify();
     }
 
     /// The place "Settings" and Ctrl+comma.
@@ -222,6 +278,7 @@ impl Shell {
         self.leave_wide(cx);
         self.close_properties(cx);
         self.settings.open = true;
+        self.settings.scroll = ScrollHandle::new();
         self.ask_default_app(cx);
         cx.notify();
     }
@@ -339,8 +396,14 @@ impl Shell {
             Some(Press::Close) => {
                 self.close_settings(cx);
             }
-            Some(Press::Next) => window.focus_next(cx),
-            Some(Press::Previous) => window.focus_prev(cx),
+            Some(Press::Next) => {
+                window.focus_next(cx);
+                self.reveal_focused(window, cx);
+            }
+            Some(Press::Previous) => {
+                window.focus_prev(cx);
+                self.reveal_focused(window, cx);
+            }
             // The button has seen it already; it must not open a file too.
             Some(Press::Button) => {}
             Some(Press::Select) => {
@@ -431,10 +494,10 @@ impl Shell {
                 ))
                 .child(
                     buttons()
-                        .child(choice("set-check", "Check now", false).on_click(
+                        .child(self.choice("set-check", "Check now", false, cx).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.check_now(cx)),
                         ))
-                        .child(choice("set-news", "What is new", false).on_click(
+                        .child(self.choice("set-news", "What is new", false, cx).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.open_own_page(cx)),
                         )),
                 )
@@ -449,10 +512,10 @@ impl Shell {
         let versions = body()
             .child(
                 buttons()
-                    .child(choice("set-updates-on", "On", !off).on_click(
+                    .child(self.choice("set-updates-on", "On", !off, cx).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.set_updates(false, cx)),
                     ))
-                    .child(choice("set-updates-off", "Off", off).on_click(
+                    .child(self.choice("set-updates-off", "Off", off, cx).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.set_updates(true, cx)),
                     )),
             )
@@ -470,7 +533,7 @@ impl Shell {
             ("set-system", "Like the system", Choice::System),
         ];
         let looks = body().child(buttons().children(themes.map(|(id, label, this_one)| {
-            choice(id, label, chosen == this_one).on_click(
+            self.choice(id, label, chosen == this_one, cx).on_click(
                 cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_theme(this_one, cx)),
             )
         })));
@@ -479,10 +542,13 @@ impl Shell {
         let dots = body()
             .child(
                 buttons()
-                    .child(choice("set-hidden-show", "Always show", show).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.choose_hidden(true, cx)),
-                    ))
-                    .child(choice("set-hidden-hide", "Hide", !show).on_click(
+                    .child(
+                        self.choice("set-hidden-show", "Always show", show, cx)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.choose_hidden(true, cx)
+                            })),
+                    )
+                    .child(self.choice("set-hidden-hide", "Hide", !show, cx).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.choose_hidden(false, cx)),
                     )),
             )
@@ -492,13 +558,15 @@ impl Shell {
 
         let part_of_default = &self.settings.default_app;
         let folders_in = |name: &str| format!("Folders open in {name}");
-        let take = || {
-            buttons().child(
-                choice("set-default-take", "Open folders in Spine", false).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.press_default_app(false, cx)),
-                ),
-            )
-        };
+        let take =
+            || {
+                buttons().child(
+                    self.choice("set-default-take", "Open folders in Spine", false, cx)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.press_default_app(false, cx)
+                        })),
+                )
+            };
         let opening = match &part_of_default.folders {
             None => body().child(note("Asking the system…".into())),
             Some(Err(why)) => body().child(note(
@@ -516,7 +584,7 @@ impl Shell {
                 .child(take()),
             Some(Ok(Folders::Ours(Some(before)))) => body().child(folders_in("Spine")).child(
                 buttons().child(
-                    choice("set-default-back", "", false)
+                    self.choice("set-default-back", "", false, cx)
                         .child(format!("Use {before} again"))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.press_default_app(true, cx);
@@ -534,18 +602,18 @@ impl Shell {
                 .map(|why| note(format!("{why}.").into())),
         );
 
-        let log =
-            body()
-                .child(
-                    buttons().child(choice("set-log", "Open log folder", false).on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
+        let log = body()
+            .child(
+                buttons().child(
+                    self.choice("set-log", "Open log folder", false, cx)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.open_log_folder(window, cx);
-                        }),
-                    )),
-                )
-                .child(note(
-                    "Errors and file steps of the last 10 runs. It stays on this PC.".into(),
-                ));
+                        })),
+                ),
+            )
+            .child(note(
+                "Errors and file steps of the last 10 runs. It stays on this PC.".into(),
+            ));
 
         Some(
             div()
@@ -555,6 +623,7 @@ impl Shell {
                 // Nothing below is clicked or scrolled through it.
                 .occlude()
                 .overflow_y_scroll()
+                .track_scroll(&self.settings.scroll)
                 .pt(px(14.))
                 .pb(px(40.))
                 .px(px(24.))
@@ -578,11 +647,12 @@ impl Shell {
                                 .font_weight(FontWeight::BOLD)
                                 .child("Settings"),
                         )
-                        .child(choice("set-close", "Close", false).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.close_settings(cx);
-                            },
-                        ))),
+                        .child(
+                            self.choice("set-close", "Close", false, cx)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.close_settings(cx);
+                                })),
+                        ),
                 )
                 .child(part("Version").child(version))
                 .child(line(part("New versions")).child(versions))
@@ -672,6 +742,18 @@ mod tests {
         }
         let later = looking.words(AT + 3 * 24 * 60 * 60).unwrap();
         assert!(!later.contains("today"), "{later}");
+    }
+
+    #[test]
+    fn settings_tab_scrolls_to_a_button_out_of_view() {
+        const VIEW: (f32, f32) = (100.0, 500.0);
+        // In view: left where it is.
+        assert_eq!(revealed(-50.0, VIEW, (200.0, 232.0)), -50.0);
+        // Below, and further down than the view is tall.
+        assert_eq!(revealed(0.0, VIEW, (600.0, 632.0)), -146.0);
+        // Above, and never past the top.
+        assert_eq!(revealed(-300.0, VIEW, (40.0, 72.0)), -226.0);
+        assert_eq!(revealed(-10.0, VIEW, (98.0, 130.0)), 0.0);
     }
 
     #[test]

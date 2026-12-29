@@ -565,7 +565,7 @@ impl Shell {
             return;
         }
         self.tabs.select_none();
-        let pasted = self.to_paste(cx);
+        let pasted = self.paste_known(cx);
         if let Some(items) = space_items(view.place, pasted) {
             self.open_menu(at, items, Target::Folder, cx);
         }

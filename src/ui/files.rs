@@ -293,7 +293,7 @@ impl Shell {
 
     /// What a paste would find, as far as is known now. Another program's
     /// files on the clipboard are asked for, and told to the menu later.
-    pub(super) fn to_paste(&mut self, cx: &mut Context<Self>) -> Pasted {
+    pub(super) fn paste_known(&mut self, cx: &mut Context<Self>) -> Pasted {
         let held = self.files.shelf.held().map(|held| held.items.len());
         let clipboard = self.files.clipboard.as_ref().filter(|it| it.on());
         if clipboard.is_some_and(|clipboard| clipboard.read()) {
@@ -542,10 +542,13 @@ impl Shell {
                     this.files.polling = going;
                     if !going {
                         match this.files.closing {
-                            Closing::No => {}
+                            Closing::No => this.install_waiting(cx),
                             // Not answered: there is nothing left to ask about,
                             // and what the steps said is still to be read.
-                            Closing::Asked => this.stay_open(cx),
+                            Closing::Asked => {
+                                this.stay_open(cx);
+                                this.install_waiting(cx);
+                            }
                             Closing::Waiting | Closing::Cancelling => {
                                 this.flush_kept();
                                 window.remove_window();

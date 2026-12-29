@@ -676,6 +676,22 @@ esac
     }
 
     #[test]
+    fn default_app_button_adds_the_line_install_leaves_out() {
+        let world = World::new("line");
+        let program = world.at("local/bin/spine");
+        // The entry as `install.sh` writes it.
+        let installed = include_str!("../packaging/spine.desktop")
+            .replace("Exec=spine %U", &format!("Exec={} %U", program.display()));
+        assert!(!installed.contains("MimeType"));
+        world.entry(&installed);
+        default_app_take(&world.desktop).unwrap();
+        assert_eq!(
+            world.entry_now(),
+            installed.replace("%U\n", "%U\nMimeType=inode/directory;\n")
+        );
+    }
+
+    #[test]
     fn default_app_foreign_entry_is_untouched() {
         let world = World::new("foreign");
         let foreign = "[Desktop Entry]\nName=Spine\nExec=/usr/bin/true\n";

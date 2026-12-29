@@ -185,7 +185,23 @@ fn install_puts_three_files_below_the_home_folder() {
     );
     let desktop = prefix.join(INSTALLED[1]);
     assert_eq!(program(&desktop), binary.to_str().unwrap());
-    assert!(read(&desktop).contains("\nMimeType=inode/directory;\n"));
+    assert!(!read(&desktop).contains("MimeType"));
+    validate(&desktop);
+}
+
+#[test]
+fn default_app_install_keeps_the_line_that_is_there() {
+    let sandbox = Sandbox::new();
+    ok(sandbox.run(&[]));
+    let desktop = sandbox.home().join(".local").join(INSTALLED[1]);
+    let plain = read(&desktop);
+    assert!(!plain.contains("MimeType"), "{plain}");
+    // What the button in Settings adds.
+    let line = "MimeType=inode/directory;\n";
+    let added = plain.replace("%U\n", &format!("%U\n{line}"));
+    write(&desktop, &added);
+    ok(sandbox.run(&[]));
+    assert_eq!(read(&desktop), added);
     validate(&desktop);
 }
 

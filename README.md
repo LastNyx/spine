@@ -108,14 +108,14 @@ Run it again from a newer release or build to update; a Spine that is open goes 
 
 ## Settings
 
-**Settings**, at the bottom of the places column, or Ctrl+comma, lays a panel over the preview. Ctrl+comma, Escape or **Close** takes it away, as does selecting a file or opening a folder. Tab and Shift+Tab go from button to button, Space or Enter presses one.
+**Settings**, at the bottom of the places column, or Ctrl+comma, lays a panel over the preview. Ctrl+comma, Escape or **Close** takes it away, as does selecting a file or opening a folder. Tab and Shift+Tab go from button to button, scrolling to it if need be, Space or Enter presses one.
 
 - **Version:** the version and commit that run, **Check now** and **What is new**, which opens the release page of this version in the browser.
 - **New versions:** whether Spine looks once a day (see [New versions](#new-versions)).
 - **Theme:** dark, light, or like the system, which follows the desktop at once when it changes.
 - **Hidden files:** whether names that start with a dot show from the start. Ctrl+H switches them for now only.
 - **Log:** opens the log folder in a new tab.
-- **Default program:** **Open folders in Spine** makes Spine the program that folders open in, and **Use … again** gives them back to the one before. It uses `xdg-mime`, and shows only what `xdg-mime` then reports. It needs a Spine put there by `install.sh`, in a folder the desktop looks for menu entries in (`~/.local` is one) and whose path has no spaces or signs such as `$`. A menu entry from an older Spine is completed first. Nothing changes until you press the button.
+- **Default program:** **Open folders in Spine** makes Spine the program that folders open in, and **Use … again** gives them back to the one before. It uses `xdg-mime`, and shows only what `xdg-mime` then reports. It needs a Spine put there by `install.sh`, in a folder the desktop looks for menu entries in (`~/.local` is one) and whose path has no spaces or signs such as `$`. Installing leaves the line that lists folders out of the menu entry, so that it never makes Spine the default by itself; the button adds it first, and completes a menu entry from an older Spine. Nothing changes until you press the button.
 
 Spine takes paths and `file://` addresses, one tab each; for a file it opens the folder and selects it. Other addresses, such as `trash:` or `smb:`, are not opened.
 
@@ -125,7 +125,7 @@ Started with no path or address, Spine opens the tabs it was closed with again, 
 
 Looking for new versions is on. A minute after the start and at most once a day, Spine asks the newest release of this repository on GitHub, at `https://github.com/LastNyx/spine/releases/latest/download`, for two small files: its manifest (version, file name, size and SHA-256) and the signature of it. It sends the plain request and nothing else: no id and no file names. As with any request, the server, and any server GitHub redirects to, sees your IP address. It downloads with `/usr/bin/curl`, over https only, and without `curl` it does not look. **New versions**, **Off** in [Settings](#settings), turns this off. If no release can be found, Spine shows nothing, writes a line to the program log and asks again a day later. **Check now** in Settings asks at once, also when this is off or the day's look is made, and says what it found or why it could not.
 
-A newer version is only told of when the manifest is signed with the key built into Spine. **What is new** opens its release page and **Later** hides it for a week. Nothing is installed until you press **Install**: Spine then downloads the archive, saying how much of it has arrived, and calls a slow download off only if less than 1,024 bytes a second arrive for a minute, or after 6 hours. It then compares it with the manifest, starts the new program once with `--version`, and puts it in the place of the old one, which stays beside it as `spine.previous`. If anything does not match, nothing changes and the program log says why. Start Spine again to use the new version.
+A newer version is only told of when the manifest is signed with the key built into Spine. **What is new** opens its release page and **Later** hides it for a week. Nothing is installed until you press **Install**: Spine then downloads the archive, saying how much of it has arrived, and calls a slow download off only if less than 1,024 bytes a second arrive for a minute, or after 6 hours. It then compares it with the manifest, starts the new program once with `--version`, and puts it in the place of the old one, which stays beside it as `spine.previous`. If a file step is running when the download is done, Spine installs it when the last step ends; closing Spine before that installs nothing. If anything does not match, nothing changes and the program log says why. Start Spine again to use the new version.
 
 `spine --previous` goes back to the version before. If the new one does not start at all, run `~/.local/bin/spine.previous --previous`.
 
@@ -179,7 +179,7 @@ Each tab keeps its own history, selection and scroll position.
 ## How it is kept safe
 
 - Files are untrusted. `pdftoppm`, `ffmpeg` and `bsdtar` run in a `bubblewrap` sandbox with no network, a memory and time limit, and read access to the one file they are asked about.
-- Programs and scripts are not run when you open them.
+- Programs and scripts are not run when you open them. **Open with...** in the right-click menu opens a script that is text in the program you pick.
 - A list of files from another program's clipboard is pasted only if every entry is a plain file on this PC. It is moved only if the list is marked as cut; in doubt it is copied. What is on the clipboard is never logged.
 - Network and FUSE folders are never read for a preview you did not ask for.
 - Permissions change only for files you own, and never through a link: the file is held open, checked to be the one you looked at, and that one is changed. setuid, setgid and sticky are kept as they are. Undo puts the old permissions back only if nobody has changed them since.

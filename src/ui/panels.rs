@@ -25,7 +25,7 @@ use crate::ops::journal::{self, Journal, Unfinished};
 use crate::ops::plan::{Choice, Kind, Mode};
 use crate::ops::trash::{Item, Listing, Trash};
 use crate::shelf::Held;
-use crate::update::{self, Kept, Offer, Program, Source};
+use crate::update::{self, Kept, Offer, Program, Source, Staged};
 use crate::{preview, props, stage, theme};
 
 /// The size previews of a clash are decoded to.
@@ -83,6 +83,9 @@ pub(super) struct Updates {
     /// What "Install" is doing or has done.
     result: Option<SharedString>,
     working: bool,
+    /// Downloaded while a file step ran; installed when the last one ends.
+    /// Closing Spine before that installs nothing.
+    waiting: Option<(update::Version, Staged)>,
     /// A new version is in place, so no more is offered in this run.
     installed: bool,
 }
@@ -1333,11 +1336,12 @@ impl Shell {
                 cx.background_executor().timer(DOWNLOAD_TICK).await;
                 let going = this.update(cx, |this, cx| {
                     let updates = &mut this.panels.updates;
-                    if updates.working {
+                    let downloading = updates.working && updates.waiting.is_none();
+                    if downloading {
                         updates.result = Some(wanted.downloading(from.arrived()).into());
                         cx.notify();
                     }
-                    updates.working
+                    downloading
                 });
                 if !matches!(going, Ok(true)) {
                     break;
@@ -1348,31 +1352,66 @@ impl Shell {
         let prepare =
             cx.background_spawn(async move { update::prepare(&source, &offer, &program) });
         cx.spawn(async move |this, cx| {
-            let done = match prepare.await {
-                Ok(staged) => match this.update(cx, |this, _| this.files.idle()) {
-                    Ok(idle) => cx.background_spawn(async move { staged.swap(idle) }).await,
-                    Err(_) => return,
-                },
-                Err(failure) => Err(failure),
-            };
-            let _ = this.update(cx, |this, cx| {
-                let updates = &mut this.panels.updates;
-                updates.working = false;
-                updates.installed = done.is_ok();
-                let said = match done {
-                    Ok(()) => {
-                        log::info!("update: Spine {version} is installed");
-                        format!("Spine {version} is installed. Start Spine again to use it")
-                    }
-                    Err(failure) => {
-                        format!("Spine {version} was not installed: {}", failure.logged())
-                    }
-                };
-                updates.result = Some(said.into());
-                cx.notify();
+            let done = prepare.await;
+            let _ = this.update(cx, |this, cx| match done {
+                Ok(staged) => this.swap_update(version, staged, cx),
+                Err(failure) => this.update_over(version, Err(failure), cx),
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Swaps the downloaded program in, or keeps it while a file step runs.
+    fn swap_update(&mut self, version: update::Version, staged: Staged, cx: &mut Context<Self>) {
+        let idle = self.files.idle();
+        let swap = cx.background_spawn(async move { staged.swap(idle) });
+        cx.spawn(async move |this, cx| {
+            let done = swap.await;
+            let _ = this.update(cx, |this, cx| match done {
+                Ok(None) => this.update_over(version, Ok(()), cx),
+                Ok(Some(staged)) => {
+                    let updates = &mut this.panels.updates;
+                    updates.waiting = Some((version, staged));
+                    let said = format!("Spine {version} is installed when the files are done");
+                    updates.result = Some(said.into());
+                    // The last step may have ended in the meantime.
+                    if this.files.idle() && !this.asking_to_close() {
+                        this.install_waiting(cx);
+                    }
+                    cx.notify();
+                }
+                Err(failure) => this.update_over(version, Err(failure), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// For when the last file step has ended.
+    pub(super) fn install_waiting(&mut self, cx: &mut Context<Self>) {
+        if let Some((version, staged)) = self.panels.updates.waiting.take() {
+            self.swap_update(version, staged, cx);
+        }
+    }
+
+    /// Says what became of installing `version`.
+    fn update_over(
+        &mut self,
+        version: update::Version,
+        done: Result<(), update::Failure>,
+        cx: &mut Context<Self>,
+    ) {
+        let updates = &mut self.panels.updates;
+        updates.working = false;
+        updates.installed = done.is_ok();
+        let said = match done {
+            Ok(()) => {
+                log::info!("update: Spine {version} is installed");
+                format!("Spine {version} is installed. Start Spine again to use it")
+            }
+            Err(failure) => format!("Spine {version} was not installed: {}", failure.logged()),
+        };
+        updates.result = Some(said.into());
         cx.notify();
     }
 

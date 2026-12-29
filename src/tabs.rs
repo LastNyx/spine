@@ -853,7 +853,7 @@ impl Tabs {
             return true;
         }
         if ix < self.tabs.len() {
-            let mut tab = self.tabs.remove(ix);
+            let tab = self.tabs.remove(ix);
             // Its read stops, and it waits to be opened again.
             tab.ticket.stop();
             if self.closed.len() == REOPEN {

@@ -159,11 +159,24 @@ if [[ $exec_path =~ $reserved ]]; then
     exec_path=\"${exec_path//"$backslash"/"$backslash$backslash"}\"
 fi
 
+# No MimeType line is written, so that installing never makes Spine the program
+# folders open in. The button in Settings adds it, and one that is there stays.
+kinds=
+if [[ -f $desktop ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line != MimeType=* ]] || kinds=$line
+    done <"$desktop"
+fi
+
 entry() {
     local line
     while IFS= read -r line; do
-        [[ $line != Exec=* ]] || line="Exec=$exec_path %U"
-        printf '%s\n' "$line"
+        if [[ $line == Exec=* ]]; then
+            printf 'Exec=%s %%U\n' "$exec_path"
+            [[ -z $kinds ]] || printf '%s\n' "$kinds"
+        else
+            printf '%s\n' "$line"
+        fi
     done <"$from_desktop"
 }
 

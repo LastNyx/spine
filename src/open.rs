@@ -19,6 +19,8 @@ use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create
 pub const NO_PROGRAMS: &str = "Spine does not run programs yet";
 /// The most that is kept of what `gio` says.
 const REASON: u64 = 4096;
+/// How much of a file is looked at to tell whether it is a script of text.
+const SCRIPT_HEAD: u64 = 64 * 1024;
 /// Name endings of what runs when opened.
 const PROGRAM_NAMES: [&str; 8] = [
     "desktop", "appimage", "jar", "msi", "bat", "cmd", "com", "lnk",
@@ -69,11 +71,17 @@ fn start(mut gio: Command, path: &Path) -> Result<(), String> {
 
 /// Refuses what would run, and what cannot be read to tell.
 fn check(path: &Path) -> Result<(), String> {
+    check_as(path, false)
+}
+
+/// As `check`, but with `named` for a program the user has picked: a script
+/// that is text then goes through, so that it can be opened in an editor.
+fn check_as(path: &Path, named: bool) -> Result<(), String> {
     let error = |e: std::io::Error| format!("{}: {e}", path.display());
     if !fs::metadata(path).map_err(error)?.is_file() {
         return Err(format!("{}: not a file", path.display()));
     }
-    if is_program(path).map_err(error)? {
+    if is_program(path, named).map_err(error)? {
         return Err(NO_PROGRAMS.into());
     }
     Ok(())
@@ -81,8 +89,9 @@ fn check(path: &Path) -> Result<(), String> {
 
 /// Whether the file at `path` would run when opened: told by its first bytes,
 /// or by its name or that of what a link leads to. The executable bit alone
-/// says nothing, as every file on an NTFS drive has it.
-fn is_program(path: &Path) -> std::io::Result<bool> {
+/// says nothing, as every file on an NTFS drive has it. With `scripts`, a
+/// script whose start is text is not one.
+fn is_program(path: &Path, scripts: bool) -> std::io::Result<bool> {
     let real = fs::canonicalize(path)?;
     let named = |path: &Path| {
         path.extension().is_some_and(|extension| {
@@ -101,10 +110,10 @@ fn is_program(path: &Path) -> std::io::Result<bool> {
         .open(&real)?;
     let executable = file.metadata()?.mode() & 0o111 != 0;
     let mut head = Vec::new();
-    file.take(4).read_to_end(&mut head)?;
-    Ok(head.starts_with(b"\x7fELF")
-        || head.starts_with(b"MZ")
-        || executable && head.starts_with(b"#!"))
+    file.take(SCRIPT_HEAD).read_to_end(&mut head)?;
+    // An installer that carries its payload behind a script is not text.
+    let script = executable && head.starts_with(b"#!") && !(scripts && !head.contains(&0));
+    Ok(head.starts_with(b"\x7fELF") || head.starts_with(b"MZ") || script)
 }
 
 /// A file in memory for stderr. The program `gio` starts inherits it, so a pipe
@@ -398,11 +407,12 @@ fn parse_mime(answer: &str) -> (Option<&str>, Vec<&str>) {
 }
 
 /// The programs that open the file at `path`. What `open` refuses is refused
-/// here too: a program for its kind may well run it.
+/// here too, as a program for its kind may well run it; only a script of text
+/// is let through, for the user names the program.
 pub fn programs(system: &System, path: &Path) -> Result<Programs, String> {
     let error = |e: std::io::Error| format!("{}: {e}", path.display());
     let path = std::path::absolute(path).map_err(error)?;
-    check(&path)?;
+    check_as(&path, true)?;
     let deadline = Instant::now() + system.limit;
     let asked = ["info", "-a", "standard::content-type"].map(OsStr::new);
     let info = system.ask(&[asked[0], asked[1], asked[2], path.as_os_str()], deadline)?;
@@ -432,7 +442,7 @@ pub fn programs(system: &System, path: &Path) -> Result<Programs, String> {
 pub fn launch(system: &System, desktop: &Path, path: &Path) -> Result<(), String> {
     let error = |e: std::io::Error| format!("{}: {e}", path.display());
     let path = std::path::absolute(path).map_err(error)?;
-    check(&path)?;
+    check_as(&path, true)?;
     let mut gio = system.gio()?;
     gio.arg("launch").arg(desktop).arg(&path);
     start(gio, &path)
@@ -642,6 +652,45 @@ esac
             launch(&system(dir), Path::new("/x.desktop"), &program),
             refused
         );
+        assert!(!dir.join("bin/gio.args").exists());
+    }
+
+    #[test]
+    fn open_with_takes_an_executable_script_that_is_text() {
+        let temp = Sample::create().unwrap();
+        let dir = temp.dir();
+        mime(dir, "");
+        let entry = dir.join("an editor.desktop");
+        for (name, bytes) in [
+            ("build.sh", &b"#!/bin/sh\necho\n"[..]),
+            ("tool.py", "#!/usr/bin/env python3\n# ü\n".as_bytes()),
+        ] {
+            let script = file(dir, name, bytes, 0o755);
+            assert!(programs(&system(dir), &script).is_ok(), "{name}");
+            launch(&system(dir), &entry, &script).unwrap();
+            assert!(dir.join("bin/gio.args").exists());
+            fs::remove_file(dir.join("bin/gio.args")).unwrap();
+            // Plain Open still refuses it.
+            let asked = open_with(fake(dir, RECORD), &script);
+            assert_eq!(asked, Err(NO_PROGRAMS.to_string()), "{name}");
+        }
+        // What is not text, and the other kinds, stay refused.
+        for (name, bytes) in [
+            ("elf", &b"\x7fELF\x02\x01"[..]),
+            ("windows.txt", b"MZ\x90\0"),
+            ("payload.run", b"#!/bin/sh\nexit\n\x1f\x8b\0\0"),
+            ("a.desktop", b"#!/bin/sh\n"),
+            ("a.jar", b"#!/bin/sh\n"),
+        ] {
+            let program = file(dir, name, bytes, 0o755);
+            let refused = Err(NO_PROGRAMS.to_string());
+            assert_eq!(
+                programs(&system(dir), &program).map(drop),
+                refused,
+                "{name}"
+            );
+            assert_eq!(launch(&system(dir), &entry, &program), refused, "{name}");
+        }
         assert!(!dir.join("bin/gio.args").exists());
     }
 

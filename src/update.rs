@@ -85,7 +85,6 @@ const NOT_AS_SIGNED: &str = "the download is not the signed one";
 const NOT_UNPACKED: &str = "the download could not be unpacked";
 const NOT_STARTED: &str = "the new program does not start";
 const NOT_WRITTEN: &str = "the new program could not be written";
-const BUSY: &str = "wait until the files are done";
 const CHANGED: &str = "Spine was already replaced; start it again";
 const NONE_BEFORE: &str = "there is no version before this one";
 
@@ -554,6 +553,7 @@ impl Program {
 }
 
 /// A folder beside the program, removed when dropped.
+#[derive(Debug)]
 struct Staging(PathBuf);
 
 impl Staging {
@@ -593,6 +593,7 @@ impl Drop for Staging {
 }
 
 /// A new program that was checked and is ready to take the old one's place.
+#[derive(Debug)]
 pub struct Staged {
     folder: Staging,
     program: Program,
@@ -766,10 +767,11 @@ fn starts(program: &Path, version: Version) -> Result<(), Failure> {
 
 impl Staged {
     /// Keeps the old program as `spine.previous` and renames the new one over
-    /// it. `idle` says that no step is running.
-    pub fn swap(self, idle: bool) -> Result<(), Failure> {
+    /// it. `idle` says that no step is running; while one is, the download is
+    /// handed back to be swapped in later.
+    pub fn swap(self, idle: bool) -> Result<Option<Staged>, Failure> {
         if !idle {
-            return Err(Failure::new(BUSY, "a step is running"));
+            return Ok(Some(self));
         }
         let Staged { folder, program } = self;
         if identity(&program.path) != Some(program.identity) {
@@ -781,7 +783,7 @@ impl Staged {
         fs::rename(&old, program.previous()).map_err(written)?;
         fs::rename(folder.0.join("spine"), &program.path).map_err(written)?;
         sync_folder(&program.path);
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1098,7 +1100,9 @@ mod tests {
         fn install(&self) -> Result<(), Failure> {
             let offer = self.check().expect("an offer");
             let program = Program::installed(&self.program).expect("installed");
-            prepare(&self.source, &offer, &program)?.swap(true)
+            prepare(&self.source, &offer, &program)?
+                .swap(true)
+                .map(drop)
         }
 
         /// The names beside the program.
@@ -1345,6 +1349,26 @@ mod tests {
     }
 
     #[test]
+    fn update_slow_download_is_kept_while_a_step_runs() {
+        let mut world = World::new();
+        let program = long_program();
+        world.release("0.2.0", &world.archive(&program));
+        world.server.pace(ARCHIVE, Pace::Trickle);
+        world.source.stall = 2;
+        let offer = world.check().unwrap();
+        let installed = Program::installed(&world.program).unwrap();
+        let staged = prepare(&world.source, &offer, &installed).unwrap();
+        // A step runs: nothing is installed, and nothing is thrown away.
+        let kept = staged.swap(false).unwrap().expect("kept");
+        assert_eq!(fs::read_to_string(&world.program).unwrap(), OLD);
+        let requests = world.server.heard().len();
+        // The last step ends.
+        assert!(kept.swap(true).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&world.program).unwrap(), program);
+        assert_eq!(world.server.heard().len(), requests);
+    }
+
+    #[test]
     fn update_redirect_to_http_is_refused() {
         let world = World::new();
         world.server.serve("elsewhere", &world.archive(NEW));
@@ -1517,7 +1541,10 @@ mod tests {
         let offer = world.check().unwrap();
         let program = Program::installed(&world.program).unwrap();
         let staged = prepare(&world.source, &offer, &program).unwrap();
-        assert_eq!(staged.swap(false).unwrap_err().plain, BUSY);
+        let kept = staged.swap(false).unwrap();
+        assert!(kept.is_some());
+        // Closing Spine before the steps end: nothing is installed or left.
+        drop(kept);
         world.untouched();
     }
 
