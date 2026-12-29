@@ -8,12 +8,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, FontWeight, Modifiers, RenderImage, ScrollHandle, ScrollStrategy,
-    SharedString, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
+    ClickEvent, Context, FontWeight, Modifiers, MouseButton, MouseDownEvent, RenderImage,
+    ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, prelude::*,
+    px, rgb, uniform_list,
 };
 use image::Frame;
 
 use super::files::button;
+use super::menu;
 use super::{ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, Shown, folder_name, item_count, picture_view};
 use crate::clash::{self, Ask, Duel, From, Newer, Weight};
 use crate::history::Strip;
@@ -248,7 +250,7 @@ fn me() -> u32 {
 
 impl Shell {
     pub(super) fn switch_properties(&mut self, cx: &mut Context<Self>) {
-        if !self.close_properties(cx) && !self.choosing() && !self.in_trash() {
+        if !self.close_properties(cx) && !self.choosing() {
             self.panels.properties = Some(Properties {
                 panel: props::Panel::new(Vec::new(), me()),
                 asked: 0,
@@ -269,22 +271,34 @@ impl Shell {
         open
     }
 
+    pub(super) fn properties_open(&self) -> bool {
+        self.panels.properties.is_some()
+    }
+
     /// Has the panel follow the selection, and look again after changes. The
     /// disk is read off the UI thread.
     pub(super) fn sync_properties(&mut self, cx: &mut Context<Self>) {
-        // The clash choosing and the Trash have the stage to themselves.
-        if self.choosing() || self.in_trash() {
+        // The clash choosing has the stage to itself.
+        if self.choosing() {
             self.panels.properties = None;
         }
         if self.panels.properties.is_none() {
             return;
         }
-        let paths: Vec<PathBuf> = if self.showing_results() {
+        let paths: Vec<PathBuf> = if self.in_trash() {
+            let picked = self.trash_picked();
+            picked.into_iter().map(|item| item.file).collect()
+        } else if self.showing_results() {
             let hit = self.search.selected();
             hit.map(|hit| hit.path.clone()).into_iter().collect()
         } else {
             let files = self.selected_files();
-            files.into_iter().map(|item| item.path).collect()
+            let mut paths: Vec<PathBuf> = files.into_iter().map(|item| item.path).collect();
+            // With nothing selected, the folder's own.
+            if paths.is_empty() {
+                paths.push(self.tabs.active().path().to_path_buf());
+            }
+            paths
         };
         let changes = self.changes;
         let Some(open) = &mut self.panels.properties else {
@@ -386,7 +400,8 @@ impl Shell {
                 .items_start()
                 .child(div().flex_1().min_w_0().child(plain(&value)))
         });
-        let switches = panel.switches().then(|| {
+        // What lies in the Trash is left as it is.
+        let switches = (panel.switches() && !self.in_trash()).then(|| {
             let rows = SWITCHES.iter().map(|&(who, bits)| {
                 row(who).children(bits.map(|(bit, label, differs)| {
                     let switch = panel.switch(bit);
@@ -1393,6 +1408,7 @@ impl Shell {
         self.leave_search();
         self.end_rename(window, cx);
         self.leave_wide(cx);
+        self.close_properties(cx);
         self.panels.trash = Some(TrashView::default());
         self.panels.trash_scroll = UniformListScrollHandle::new();
         self.read_trash(cx);
@@ -1400,7 +1416,46 @@ impl Shell {
     }
 
     pub(super) fn leave_trash(&mut self) {
-        self.panels.trash = None;
+        // A panel over the Trash was about what lies in it.
+        if self.panels.trash.take().is_some() {
+            self.panels.properties = None;
+        }
+    }
+
+    /// The selected items of the Trash.
+    pub(super) fn trash_picked(&self) -> Vec<Item> {
+        let Some(view) = &self.panels.trash else {
+            return Vec::new();
+        };
+        let all = self.trash_items();
+        (0..all.len())
+            .filter(|ix| view.picked.contains(ix))
+            .map(|ix| all[ix].clone())
+            .collect()
+    }
+
+    /// Selects `items` again. False if one of them is not there any more.
+    pub(super) fn pick_trashed(&mut self, items: &[Item]) -> bool {
+        let same = |a: &Item, b: &Item| {
+            a.file == b.file && a.original == b.original && a.deleted == b.deleted
+        };
+        let Some(found) = menu::positions(self.trash_items(), items, same) else {
+            return false;
+        };
+        if let (Some(view), Some(&first)) = (&mut self.panels.trash, found.first()) {
+            view.cursor = first;
+            view.picked = found.into_iter().collect();
+        }
+        true
+    }
+
+    /// The selected row the keyboard is on, and the list it is in.
+    pub(super) fn trash_at(&self) -> Option<(usize, UniformListScrollHandle)> {
+        let view = self.panels.trash.as_ref()?;
+        let ix = Some(view.cursor)
+            .filter(|ix| view.picked.contains(ix))
+            .or_else(|| view.picked.iter().min().copied())?;
+        Some((ix, self.panels.trash_scroll.clone()))
     }
 
     /// Reads the Trash off the UI thread, while it is on show.
@@ -1463,7 +1518,13 @@ impl Shell {
             }
             return true;
         }
-        if held.control || held.alt || held.platform {
+        // The menu keys do here what they do elsewhere.
+        if held.control
+            || held.alt
+            || held.platform
+            || key == "menu"
+            || (key == "f10" && held.shift)
+        {
             return false;
         }
         match key {
@@ -1472,8 +1533,11 @@ impl Shell {
             "home" => self.trash_cursor(isize::MIN, cx),
             "end" => self.trash_cursor(isize::MAX, cx),
             "escape" => {
-                self.leave_trash();
-                cx.notify();
+                // The first only closes the panel.
+                if !self.close_properties(cx) {
+                    self.leave_trash();
+                    cx.notify();
+                }
             }
             "f5" => self.read_trash(cx),
             // Nothing else: no key here may act on the folder behind.
@@ -1482,7 +1546,7 @@ impl Shell {
         true
     }
 
-    fn put_back_picked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn put_back_picked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = &self.panels.trash else {
             return;
         };
@@ -1632,6 +1696,17 @@ impl Shell {
                 .child(div().flex_1().min_w_0().truncate().child(name))
                 .child(column(140., plain(&was_in)))
                 .child(column(82., deleted_when(&item.deleted, now)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        if let Some(view) = &mut this.panels.trash {
+                            menu::take_trashed(&mut view.picked, &mut view.cursor, ix);
+                            let at = event.position;
+                            this.menu_on_trash((f32::from(at.x), f32::from(at.y)), cx);
+                            cx.notify();
+                        }
+                    }),
+                )
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     let keys = event.modifiers();
                     if let Some(view) = &mut this.panels.trash {
@@ -1655,7 +1730,7 @@ impl Shell {
     }
 
     /// Beside the Trash: where the item looked at was, in full.
-    pub(super) fn trash_stage(&self) -> Option<gpui::Div> {
+    pub(super) fn trash_stage(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let view = self.panels.trash.as_ref()?;
         let item = self.trash_items().get(view.cursor);
         let facts = item.map(|item| {
@@ -1680,7 +1755,9 @@ impl Shell {
                 .overflow_hidden()
                 .bg(rgb(theme::now().raised))
                 .text_color(rgb(theme::now().dim))
-                .children(facts),
+                .relative()
+                .children(facts)
+                .children(self.properties_view(cx)),
         )
     }
 }

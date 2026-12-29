@@ -1,6 +1,7 @@
 //! The window's views.
 
 mod files;
+mod menu;
 mod panels;
 mod search_view;
 
@@ -457,6 +458,8 @@ enum Command {
     Redo,
     /// The panel over the stage, opened or closed.
     Properties,
+    /// The menu of the selected row, or of the folder.
+    Menu,
 }
 
 impl Command {
@@ -525,6 +528,8 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
         (false, false, "f5") => Command::Reload,
         (false, false, "enter") => Command::Open,
         (false, true, "enter") if !shift => Command::Properties,
+        (false, false, "menu") if !shift => Command::Menu,
+        (false, false, "f10") if shift => Command::Menu,
         (false, false, "up") => Command::Move(Motion::Up, shift),
         (false, false, "down") => Command::Move(Motion::Down, shift),
         (false, false, "pageup") => Command::Move(Motion::PageUp, shift),
@@ -558,6 +563,8 @@ pub struct Shell {
     files: Files,
     /// The strip, the reports, the clash choosing and the Trash view.
     panels: Panels,
+    /// The right-click menu, while it is open.
+    menu: Option<menu::Menu>,
     pub(crate) stage: Stage<Shown>,
     /// The stage over the places column and the list. The window's, not a
     /// tab's, and not remembered.
@@ -676,6 +683,7 @@ impl Shell {
             focus,
             files: Files::default(),
             panels: Panels::default(),
+            menu: None,
             stage: Stage::default(),
             wide: Wide::default(),
             travel: Travel::default(),
@@ -757,6 +765,13 @@ impl Shell {
                 .update(cx, |this, cx| this.may_close(cx))
                 .unwrap_or(true)
         });
+        // The menu does not stay over a window that is left.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.close_menu(cx);
+            }
+        })
+        .detach();
         shell.read_mounts(cx);
         shell.read_cut_off(cx);
         shell.start_reads(window, cx);
@@ -2766,6 +2781,7 @@ impl Shell {
             Command::Undo => self.travel(To::Undo, None, Default::default(), window, cx),
             Command::Redo => self.travel(To::Redo, None, Default::default(), window, cx),
             Command::Properties => self.switch_properties(cx),
+            Command::Menu => self.menu_from_keys(cx),
         }
     }
 
@@ -2777,6 +2793,11 @@ impl Shell {
             if key == "escape" {
                 self.stay_open(cx);
             }
+            cx.stop_propagation();
+            return;
+        }
+        if self.menu.is_some() {
+            self.menu_key(key, event.is_held, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -3005,6 +3026,18 @@ impl Shell {
                     let tab = this.tabs.active();
                     if let Some(ix) = tab.index_of(id).filter(|_| tab.visit() == visit) {
                         this.change(window, cx, |tabs| tabs.open_in_background(ix));
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    // Not on to the empty space behind.
+                    cx.stop_propagation();
+                    let tab = this.tabs.active();
+                    if let Some(ix) = tab.index_of(id).filter(|_| tab.visit() == visit) {
+                        let at = event.position;
+                        this.menu_on_row(ix, (f32::from(at.x), f32::from(at.y)), cx);
                     }
                 }),
             )
@@ -3321,6 +3354,7 @@ impl Render for Shell {
         self.restore_scroll();
         self.sync_files(window, cx);
         self.sync_looks(window, cx);
+        self.sync_menu();
         self.sync_properties(cx);
         // A folder that was left gets no more small versions made.
         self.warm.open(self.tabs.active().visit());
@@ -3375,7 +3409,16 @@ impl Render for Shell {
         let forward = cx.listener(|this, _: &MouseDownEvent, window, cx| {
             this.run(Command::Forward, window, cx);
         });
-        let column = div().id("column").flex_1().min_h_0().child(list);
+        let empty_space = cx.listener(|this, event: &MouseDownEvent, _, cx| {
+            let at = event.position;
+            this.menu_on_space((f32::from(at.x), f32::from(at.y)), cx);
+        });
+        let column = div()
+            .id("column")
+            .flex_1()
+            .min_h_0()
+            .on_mouse_down(MouseButton::Right, empty_space)
+            .child(list);
         let column = if results || self.generated.is_some() || self.in_trash() {
             column
         } else {
@@ -3479,7 +3522,7 @@ impl Render for Shell {
                         .map(|d| {
                             if let Some(duel) = self.duel_stage(window, cx) {
                                 d.child(duel)
-                            } else if let Some(trash) = self.trash_stage() {
+                            } else if let Some(trash) = self.trash_stage(cx) {
                                 d.child(trash)
                             } else {
                                 d.child(self.stage_area(window, cx))
@@ -3490,6 +3533,7 @@ impl Render for Shell {
             .children(self.strip_view(cx))
             .children(self.drag_line(window))
             .children(self.close_question(cx))
+            .children(self.menu_view(window, cx))
             // Last, so that it lies over everything.
             .when(resizable, |d| d.child(frame::resize_zone()))
     }

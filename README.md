@@ -152,6 +152,7 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | F2, Ctrl+Shift+N | rename, new folder |
 | Delete | move to the Trash |
 | Alt+Enter, then Alt+Enter or Escape | properties and permissions of the selection, and close them |
+| Menu key, Shift+F10 | the right-click menu of the selection, or of the folder |
 | Ctrl+Z, Ctrl+Shift+Z | undo, redo |
 
 Each tab keeps its own history, selection and scroll position.

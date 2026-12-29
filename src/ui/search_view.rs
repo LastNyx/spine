@@ -336,7 +336,7 @@ impl Shell {
     }
 
     /// Opens what Enter was pressed on.
-    fn act(&mut self, how: How, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn act(&mut self, how: How, window: &mut Window, cx: &mut Context<Self>) {
         // What is shown may still answer an older text.
         if !self.search.ready() {
             self.held = Some(how);
@@ -822,6 +822,7 @@ impl Shell {
         });
         let place = place.replace(char::is_control, " ");
         let (click, behind) = (hit.path.clone(), hit.path.clone());
+        let menu = hit.path.clone();
         div()
             .id(("hit", row.id as usize))
             .w_full()
@@ -855,6 +856,13 @@ impl Shell {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| this.open_behind(&behind, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    let at = event.position;
+                    this.menu_on_result(&menu, (f32::from(at.x), f32::from(at.y)), cx);
+                }),
             )
             .child(mini)
             .child(
@@ -998,8 +1006,8 @@ impl EntityInputHandler for Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // No typing goes anywhere while these fill the column.
-        if self.choosing() || self.in_trash() {
+        // No typing goes anywhere while these fill the column, or under the menu.
+        if self.choosing() || self.in_trash() || self.menu.is_some() {
             return;
         }
         if self.files.rename.is_some() {
@@ -1016,7 +1024,7 @@ impl EntityInputHandler for Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.choosing() || self.in_trash() {
+        if self.choosing() || self.in_trash() || self.menu.is_some() {
             return;
         }
         if self.files.rename.is_some() {
