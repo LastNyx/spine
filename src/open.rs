@@ -115,7 +115,7 @@ fn reason_file() -> std::io::Result<fs::File> {
 }
 
 /// A file in memory of `size` zeros that cannot grow.
-fn memory_file(size: u64) -> std::io::Result<fs::File> {
+pub(crate) fn memory_file(size: u64) -> std::io::Result<fs::File> {
     let file = memfd_create(
         "spine-open",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
@@ -153,13 +153,13 @@ pub struct System {
     /// `PATH`.
     path: OsString,
     /// `XDG_DATA_HOME`, then `XDG_DATA_DIRS`.
-    data: Vec<PathBuf>,
+    pub(crate) data: Vec<PathBuf>,
     /// `XDG_CONFIG_HOME`, then `XDG_CONFIG_DIRS`.
     config: Vec<PathBuf>,
     /// `$TERMINAL`.
     terminal: Option<OsString>,
     /// The locale of messages, as "de_DE.UTF-8".
-    language: String,
+    pub(crate) language: String,
     limit: Duration,
 }
 
@@ -320,7 +320,7 @@ fn group<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = (&'a str, &'a
 }
 
 /// The start of the settings file at `path`, if it is a file.
-fn read_settings(path: &Path) -> Option<String> {
+pub(crate) fn read_settings(path: &Path) -> Option<String> {
     if !fs::metadata(path).ok()?.is_file() {
         return None;
     }
@@ -331,7 +331,7 @@ fn read_settings(path: &Path) -> Option<String> {
 }
 
 /// The desktop file of `id` in `folder`; a "-" in it may stand for a folder.
-fn desktop_file(folder: &Path, id: &str) -> Option<PathBuf> {
+pub(crate) fn desktop_file(folder: &Path, id: &str) -> Option<PathBuf> {
     let direct = folder.join(id);
     if direct.is_file() {
         return Some(direct);
@@ -342,7 +342,7 @@ fn desktop_file(folder: &Path, id: &str) -> Option<PathBuf> {
 
 /// The name to list a desktop file under, in `language` if it has it; `None`
 /// if it is not to be shown.
-fn shown_name(text: &str, language: &str) -> Option<String> {
+pub(crate) fn shown_name(text: &str, language: &str) -> Option<String> {
     let entry: Vec<(&str, &str)> = group(text, "[Desktop Entry]").collect();
     let value = |wanted: &str| {
         let found = entry.iter().find(|(key, _)| *key == wanted);

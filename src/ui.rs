@@ -681,8 +681,26 @@ impl Shell {
         window.focus(&focus, cx);
         // Breadcrumbs need every parent of a relative path.
         let path = std::path::absolute(&args.path).unwrap_or(args.path);
+        // What was given as a file or an address is already looked at.
+        let mut started = args.start.tabs.into_iter();
+        let tabs = match started.next() {
+            Some(first) => {
+                let mut tabs = Tabs::new(first.folder);
+                if let Some(name) = first.select {
+                    tabs.select_on_arrival(name);
+                }
+                for next in started {
+                    match next.select {
+                        Some(name) => tabs.open_in_background_at(next.folder, name),
+                        None => tabs.open_path_in_background(next.folder),
+                    }
+                }
+                tabs
+            }
+            None => Tabs::new(path),
+        };
         let mut shell = Shell {
-            tabs: Tabs::new(path),
+            tabs,
             watches: Arc::new(Watches::new()),
             index: None,
             generated: args.rows,
@@ -760,6 +778,9 @@ impl Shell {
         shell.trim_previews(cx);
         shell.tabs.set_show_hidden(settings::hidden());
         shell.panels.updates.off = settings::updates_off();
+        if args.start.refused {
+            shell.say(crate::default_app::NOT_HERE, cx);
+        }
         // Before the first frame, for "Like the system", and on every change.
         theme::set_system_light(light_appearance(window.appearance()));
         cx.observe_window_appearance(window, |_, window, cx| {

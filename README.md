@@ -104,7 +104,7 @@ It needs an x86_64 PC, glibc 2.39 or newer (Ubuntu 24.04 or newer) and a GPU wit
 
 This puts Spine into `~/.local` for your user: the program, a menu entry and the icon. It needs no root and downloads nothing. After [building it yourself](#build-it), run `./packaging/install.sh` instead.
 
-Run it again from a newer release or build to update; a Spine that is open goes on until you close it. `--prefix DIR` installs into another folder, and `--remove` (with the same `--prefix`) takes those three files away again, and the `spine.previous` an update has kept. Where an icon cache is already there (`share/icons/hicolor/icon-theme.cache`), an install and `--remove` refresh it, or else touch the `hicolor` folder so that the old cache is ignored. Your settings, journals and logs in `~/.local/state/spine` stay. Spine does not become your default file manager.
+Run it again from a newer release or build to update; a Spine that is open goes on until you close it. `--prefix DIR` installs into another folder, and `--remove` (with the same `--prefix`) takes those three files away again, and the `spine.previous` an update has kept. Where an icon cache is already there (`share/icons/hicolor/icon-theme.cache`), an install and `--remove` refresh it, or else touch the `hicolor` folder so that the old cache is ignored. Your settings, journals and logs in `~/.local/state/spine` stay. Installing never makes Spine your default file manager; [Settings](#settings) can. `--remove` gives folders back to the program that had them if Spine has them at that time, and says so.
 
 ## Settings
 
@@ -115,6 +115,9 @@ Run it again from a newer release or build to update; a Spine that is open goes 
 - **Theme:** dark, light, or like the system, which follows the desktop at once when it changes.
 - **Hidden files:** whether names that start with a dot show from the start. Ctrl+H switches them for now only.
 - **Log:** opens the log folder in a new tab.
+- **Default program:** **Open folders in Spine** makes Spine the program that folders open in, and **Use … again** gives them back to the one before. It uses `xdg-mime`, and shows only what `xdg-mime` then reports. It needs a Spine put there by `install.sh`, in a folder the desktop looks for menu entries in (`~/.local` is one) and whose path has no spaces or signs such as `$`. A menu entry from an older Spine is completed first. Nothing changes until you press the button.
+
+Spine takes paths and `file://` addresses, one tab each; for a file it opens the folder and selects it. Other addresses, such as `trash:` or `smb:`, are not opened.
 
 ## New versions
 

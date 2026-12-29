@@ -508,6 +508,12 @@ impl Tabs {
         self.view_active();
     }
 
+    /// Selects `name` once the active tab's folder is read. For a file Spine
+    /// is started with.
+    pub fn select_on_arrival(&mut self, name: OsString) {
+        self.active_mut().place.selection.only(name);
+    }
+
     /// The stored choice, at the start and when it is made.
     pub fn set_show_hidden(&mut self, show: bool) {
         self.show_hidden = show;

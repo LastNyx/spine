@@ -64,13 +64,16 @@ fn files(folder: &Path) -> Vec<String> {
 }
 
 /// The program path of the `Exec` line, unquoted as the Desktop Entry
-/// Specification says: first as a string value, then as a quoted argument.
+/// Specification says: first as a string value, then as a quoted argument. A
+/// path that needs no quotes has none.
 fn program(desktop: &Path) -> String {
     let text = read(desktop);
     let value = text
         .lines()
         .find_map(|line| line.strip_prefix("Exec="))
-        .expect("an Exec line");
+        .expect("an Exec line")
+        .strip_suffix(" %U")
+        .expect("it takes addresses");
     let unescape = |text: &str| {
         let mut plain = String::new();
         let mut chars = text.chars();
@@ -80,11 +83,11 @@ fn program(desktop: &Path) -> String {
         plain
     };
     let argument = unescape(value);
-    let quoted = argument
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .expect("a quoted program");
-    unescape(quoted)
+    let Some(quoted) = argument.strip_prefix('"') else {
+        assert!(!argument.contains([' ', '$', '\'', '\\']), "{argument}");
+        return argument;
+    };
+    unescape(quoted.strip_suffix('"').expect("a closing quote"))
 }
 
 fn validate(desktop: &Path) {
@@ -143,7 +146,9 @@ impl Sandbox {
             .current_dir(&self.0)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", self.home());
+            .env("HOME", self.home())
+            // Never the tools of this PC: `--remove` may run `xdg-mime`.
+            .env("SPINE_TOOLS", self.0.join("no tools"));
         command
     }
 
@@ -180,7 +185,7 @@ fn install_puts_three_files_below_the_home_folder() {
     );
     let desktop = prefix.join(INSTALLED[1]);
     assert_eq!(program(&desktop), binary.to_str().unwrap());
-    assert!(!read(&desktop).contains("MimeType"));
+    assert!(read(&desktop).contains("\nMimeType=inode/directory;\n"));
     validate(&desktop);
 }
 
@@ -562,4 +567,109 @@ fn icon_cache_is_never_created() {
         assert!(!icons.cache().exists(), "{args:?}");
         assert_eq!(changed(&icons.folder()), before, "{args:?}");
     }
+}
+
+/// A stand-in for `xdg-mime`: it keeps the default in a file and notes every
+/// call.
+struct Mime(Sandbox);
+
+const DOLPHIN: &str = "org.kde.dolphin.desktop";
+
+impl Mime {
+    fn new() -> Self {
+        let sandbox = Sandbox::new();
+        let tool = sandbox.0.join("tools/xdg-mime");
+        let at = |name: &str| sandbox.0.join(name).display().to_string();
+        write(
+            &tool,
+            &format!(
+                "#!/usr/bin/bash\necho \"$*\" >>'{calls}'\ncase $1 in\n\
+                 query) cat '{default}' ;;\ndefault) echo \"$2\" >'{default}' ;;\nesac\n",
+                calls = at("calls"),
+                default = at("default"),
+            ),
+        );
+        fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).unwrap();
+        write(&sandbox.0.join("default"), &format!("{DOLPHIN}\n"));
+        write(
+            &sandbox
+                .home()
+                .join(".local/share/applications")
+                .join(DOLPHIN),
+            "[Desktop Entry]\n",
+        );
+        Mime(sandbox)
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        ok(self
+            .0
+            .command(&self.0.archive().join("install.sh"))
+            .args(args)
+            .env("SPINE_TOOLS", self.0.0.join("tools"))
+            .output()
+            .unwrap())
+    }
+
+    /// What Spine does when it is made the default.
+    fn take(&self, before: &str) {
+        write(&self.0.0.join("default"), "spine.desktop\n");
+        write(
+            &self.0.home().join(".local/state/spine/folders-before"),
+            &format!("{before}\n"),
+        );
+    }
+
+    fn default(&self) -> String {
+        read(&self.0.0.join("default")).trim().to_owned()
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.0.0.join("calls")).unwrap_or_default()
+    }
+}
+
+#[test]
+fn default_app_install_never_sets_it() {
+    let mime = Mime::new();
+    mime.run(&[]);
+    mime.run(&[]);
+    assert_eq!(mime.calls(), "");
+    assert_eq!(mime.default(), DOLPHIN);
+}
+
+#[test]
+fn default_app_remove_gives_folders_back() {
+    let mime = Mime::new();
+    mime.run(&[]);
+    mime.take(DOLPHIN);
+    let text = mime.run(&["--remove"]);
+    assert_eq!(mime.default(), DOLPHIN);
+    assert!(
+        text.contains("Folders open in org.kde.dolphin again."),
+        "{text}"
+    );
+}
+
+#[test]
+fn default_app_remove_leaves_another_default() {
+    let mime = Mime::new();
+    mime.run(&[]);
+    mime.take(DOLPHIN);
+    write(&mime.0.0.join("default"), "other.desktop\n");
+    let text = mime.run(&["--remove"]);
+    assert_eq!(mime.default(), "other.desktop");
+    assert!(!mime.calls().contains("default spine"), "{}", mime.calls());
+    assert!(!mime.calls().contains(DOLPHIN), "{}", mime.calls());
+    assert!(!text.contains("Folders"), "{text}");
+}
+
+#[test]
+fn default_app_remove_says_when_the_one_before_is_gone() {
+    let mime = Mime::new();
+    mime.run(&[]);
+    mime.take("gone.desktop");
+    let text = mime.run(&["--remove"]);
+    assert_eq!(mime.default(), "spine.desktop");
+    assert!(text.contains("system settings"), "{text}");
 }

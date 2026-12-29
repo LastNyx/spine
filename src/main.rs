@@ -2,6 +2,7 @@ mod archive;
 mod bench;
 mod clash;
 mod clipboard;
+mod default_app;
 mod dnd;
 mod frame;
 mod history;
@@ -45,7 +46,7 @@ use gpui_platform::application;
 use crate::index::query::Searcher;
 use crate::ui::Shell;
 
-const USAGE: &str = "usage: spine [PATH | --sample] [--rows N] [--bench-scroll] [--bench-stage [--cold] (with --sample)]\n       spine --bench-open PATH\n       spine --bench-select PATH\n       spine --bench-search \"words\"\n       spine --index-build ROOT\n       spine --index-query ROOT \"words\"\n       spine --index-stats\n       spine --version\n       spine --previous";
+const USAGE: &str = "usage: spine [PATH... | --sample] [--rows N] [--bench-scroll] [--bench-stage [--cold] (with --sample)]\n       spine --bench-open PATH\n       spine --bench-select PATH\n       spine --bench-search \"words\"\n       spine --index-build ROOT\n       spine --index-query ROOT \"words\"\n       spine --index-stats\n       spine --version\n       spine --previous";
 
 /// Runs of the query that `--index-query` takes the median of.
 const QUERY_RUNS: usize = 20;
@@ -173,6 +174,10 @@ pub struct Args {
     pub bench_select: bool,
     /// The words `--bench-search` types.
     pub bench_search: Option<String>,
+    /// The paths and addresses as given.
+    pub given: Vec<OsString>,
+    /// What they come to, once `main` has looked at them.
+    pub start: default_app::Start,
 }
 
 fn parse_args(
@@ -180,7 +185,7 @@ fn parse_args(
     home: Option<OsString>,
 ) -> Result<Args, String> {
     let mut args = args.into_iter();
-    let (mut path, mut rows, mut bench_scroll) = (None, None, false);
+    let (mut given, mut rows, mut bench_scroll) = (Vec::new(), None, false);
     let (mut sample, mut bench_stage, mut cold) = (false, false, false);
     let (mut bench_open, mut bench_select) = (None, None);
     let mut bench_search = None;
@@ -201,9 +206,13 @@ fn parse_args(
                 bench_search = Some(words.ok_or(USAGE)?);
             }
             Some(flag) if flag.starts_with("--") => return Err(USAGE.into()),
-            _ if path.is_none() => path = Some(PathBuf::from(arg)),
-            _ => return Err(USAGE.into()),
+            _ => given.push(arg),
         }
+    }
+    let mut path = given.first().map(PathBuf::from);
+    // Several are a tab each, which nothing is measured with.
+    if given.len() > 1 && (rows.is_some() || bench_scroll) {
+        return Err(USAGE.into());
     }
     // The sample folder is the path; the stage bench needs its pictures.
     if (sample && (path.is_some() || rows.is_some()))
@@ -245,6 +254,8 @@ fn parse_args(
         bench_open: opens,
         bench_select: selects,
         bench_search,
+        given,
+        start: default_app::Start::default(),
     })
 }
 
@@ -310,6 +321,9 @@ fn main() {
         }
     };
     log_file::start(log_file::folder());
+    default_app::default_app_remember();
+    let home = std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from);
+    args.start = default_app::default_app_start(&args.given, &home);
     if let Ok(folder) = ops::journal::Journal::folder() {
         jobs::journals_in(folder);
     }
@@ -423,6 +437,8 @@ mod tests {
                 bench_open: false,
                 bench_select: false,
                 bench_search: None,
+                given: Vec::new(),
+                start: default_app::Start::default(),
             })
         };
         let search = parse(&["--bench-search", "main rs"]).unwrap();
@@ -467,11 +483,24 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
         assert_eq!(parse(&[]), args("/home/someone", None, false));
+        let with = |mut args: Result<Args, String>, given: &[&str]| {
+            args.as_mut().unwrap().given = given.iter().map(OsString::from).collect();
+            args
+        };
         assert_eq!(
             parse(&["/srv", "--rows", "100000", "--bench-scroll"]),
-            args("/srv", Some(100_000), true)
+            with(args("/srv", Some(100_000), true), &["/srv"])
         );
-        for bad in [&["--rows"][..], &["--rows", "x"], &["--nope"], &["a", "b"]] {
+        assert_eq!(
+            parse(&["a", "file:///b"]),
+            with(args("a", None, false), &["a", "file:///b"])
+        );
+        for bad in [
+            &["--rows"][..],
+            &["--rows", "x"],
+            &["--nope"],
+            &["a", "b", "--rows", "1"],
+        ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
     }

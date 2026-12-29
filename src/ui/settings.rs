@@ -14,6 +14,7 @@ use gpui::{
 use super::Shell;
 use super::files::button;
 use super::panels::stamp;
+use crate::default_app::{self, Folders};
 use crate::listing::Date;
 use crate::log_file;
 use crate::theme::{self, Choice};
@@ -132,6 +133,18 @@ fn looked(then: Date, now: Option<Date>) -> String {
     }
 }
 
+/// The part on the program folders open in.
+#[derive(Default)]
+struct DefaultApp {
+    /// What was read back last. `None` until there is an answer.
+    folders: Option<Result<Folders, String>>,
+    /// Why the last press did not do it.
+    failed: Option<String>,
+    working: bool,
+    /// Which question the next answer has to be to.
+    asked: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Settings {
     open: bool,
@@ -140,6 +153,7 @@ pub(super) struct Settings {
     refocus: bool,
     narrow: bool,
     pub(super) looking: Looking,
+    default_app: DefaultApp,
 }
 
 /// What a key does to the panel.
@@ -208,6 +222,76 @@ impl Shell {
         self.leave_wide(cx);
         self.close_properties(cx);
         self.settings.open = true;
+        self.ask_default_app(cx);
+        cx.notify();
+    }
+
+    /// Asked each time the panel opens: it can be changed elsewhere.
+    fn ask_default_app(&mut self, cx: &mut Context<Self>) {
+        let part = &mut self.settings.default_app;
+        // A press answers for itself.
+        if part.working {
+            return;
+        }
+        part.failed = None;
+        part.asked += 1;
+        let asked = part.asked;
+        let look = cx.background_spawn(async {
+            let Some(desktop) = default_app::default_app_here() else {
+                return Err("there is no home folder".to_string());
+            };
+            default_app::default_app_look(&desktop)
+        });
+        cx.spawn(async move |this, cx| {
+            let folders = look.await;
+            let _ = this.update(cx, |this, cx| {
+                let part = &mut this.settings.default_app;
+                if part.asked == asked {
+                    part.folders = Some(folders);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// "Open folders in Spine", or `back` to the program before.
+    fn press_default_app(&mut self, back: bool, cx: &mut Context<Self>) {
+        let part = &mut self.settings.default_app;
+        if std::mem::replace(&mut part.working, true) {
+            return;
+        }
+        part.failed = None;
+        part.asked += 1;
+        let done = cx.background_spawn(async move {
+            let Some(desktop) = default_app::default_app_here() else {
+                return (Err("there is no home folder".to_string()), None);
+            };
+            let done = if back {
+                default_app::default_app_give_back(&desktop)
+            } else {
+                default_app::default_app_take(&desktop)
+            };
+            match done {
+                Ok(folders) => (Ok(folders), None),
+                // What is so now is asked again, not guessed.
+                Err(why) => (default_app::default_app_look(&desktop), Some(why)),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let (folders, failed) = done.await;
+            let _ = this.update(cx, |this, cx| {
+                let part = &mut this.settings.default_app;
+                if let Some(why) = &failed {
+                    log::warn!("default program: {why}");
+                }
+                part.folders = Some(folders);
+                part.failed = failed;
+                part.working = false;
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -406,6 +490,50 @@ impl Shell {
                 "Names that start with a dot, like .config. Ctrl+H shows them for now only.".into(),
             ));
 
+        let part_of_default = &self.settings.default_app;
+        let folders_in = |name: &str| format!("Folders open in {name}");
+        let take = || {
+            buttons().child(
+                choice("set-default-take", "Open folders in Spine", false).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.press_default_app(false, cx)),
+                ),
+            )
+        };
+        let opening = match &part_of_default.folders {
+            None => body().child(note("Asking the system…".into())),
+            Some(Err(why)) => body().child(note(
+                format!("Could not ask which program opens folders: {why}.").into(),
+            )),
+            Some(Ok(Folders::NotInstalled)) => body().child(note(
+                "Spine can open folders only as an installed Spine, put there by install.sh."
+                    .into(),
+            )),
+            Some(Ok(Folders::Other(name))) => body()
+                .child(match name {
+                    Some(name) => folders_in(name),
+                    None => "No program is set to open folders".into(),
+                })
+                .child(take()),
+            Some(Ok(Folders::Ours(Some(before)))) => body().child(folders_in("Spine")).child(
+                buttons().child(
+                    choice("set-default-back", "", false)
+                        .child(format!("Use {before} again"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.press_default_app(true, cx);
+                        })),
+                ),
+            ),
+            Some(Ok(Folders::Ours(None))) => body().child(folders_in("Spine")).child(note(
+                "To use another program, choose it in the system settings.".into(),
+            )),
+        }
+        .children(
+            part_of_default
+                .failed
+                .as_ref()
+                .map(|why| note(format!("{why}.").into())),
+        );
+
         let log =
             body()
                 .child(
@@ -460,6 +588,7 @@ impl Shell {
                 .child(line(part("New versions")).child(versions))
                 .child(line(part("Theme")).child(looks))
                 .child(line(part("Hidden files")).child(dots))
+                .child(line(part("Default program")).child(opening))
                 .child(line(part("Log")).child(log)),
         )
     }
