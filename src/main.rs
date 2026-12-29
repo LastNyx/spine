@@ -8,6 +8,7 @@ mod frame;
 mod history;
 mod index;
 mod jobs;
+mod kept_tabs;
 mod listing;
 mod log_file;
 mod mosaic;
@@ -259,6 +260,23 @@ fn parse_args(
     })
 }
 
+impl Args {
+    /// Whether this is a plain start: no path or address was given, and
+    /// nothing is measured. Only a plain start opens and keeps the tabs of the
+    /// last time.
+    pub fn plain_start(&self) -> bool {
+        self.given.is_empty()
+            && self.rows.is_none()
+            && !self.sample
+            && !self.bench_scroll
+            && !self.bench_stage
+            && !self.cold
+            && !self.bench_open
+            && !self.bench_select
+            && self.bench_search.is_none()
+    }
+}
+
 fn main() {
     log_file::install();
     let line: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -324,6 +342,8 @@ fn main() {
     default_app::default_app_remember();
     let home = std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from);
     args.start = default_app::default_app_start(&args.given, &home);
+    // Only a plain start opens and keeps the tabs of the last time.
+    let kept = kept_tabs::take(kept_tabs::file(), args.plain_start());
     if let Ok(folder) = ops::journal::Journal::folder() {
         jobs::journals_in(folder);
     }
@@ -374,7 +394,7 @@ fn main() {
                 ),
                 None => log::info!("GPU not told"),
             }
-            cx.new(|cx| Shell::new(args, window, cx))
+            cx.new(|cx| Shell::new(args, kept, window, cx))
         })
         .detach_and_log_err(cx);
         cx.activate(true);
@@ -422,6 +442,24 @@ mod tests {
         assert_eq!(line(&["--index-query", "/srv"]), Some(Err(USAGE)));
         assert_eq!(line(&["/srv"]), None);
         assert_eq!(line(&[]), None);
+    }
+
+    #[test]
+    fn kept_tabs_a_plain_start_only_without_a_path_or_a_measure() {
+        assert!(parse(&[]).unwrap().plain_start());
+        for not_plain in [
+            &["/srv"][..],
+            &["file:///srv"],
+            &["trash:"],
+            &["--rows", "1"],
+            &["--bench-scroll"],
+            &["--sample", "--bench-stage"],
+            &["--bench-open", "/srv"],
+            &["--bench-select", "/srv"],
+            &["--bench-search", "words"],
+        ] {
+            assert!(!parse(not_plain).unwrap().plain_start(), "{not_plain:?}");
+        }
     }
 
     #[test]

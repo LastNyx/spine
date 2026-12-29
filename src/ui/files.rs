@@ -546,7 +546,10 @@ impl Shell {
                             // Not answered: there is nothing left to ask about,
                             // and what the steps said is still to be read.
                             Closing::Asked => this.stay_open(cx),
-                            Closing::Waiting | Closing::Cancelling => window.remove_window(),
+                            Closing::Waiting | Closing::Cancelling => {
+                                this.flush_kept();
+                                window.remove_window();
+                            }
                         }
                     }
                     going
@@ -1221,6 +1224,8 @@ impl Shell {
     /// Whether the window may close now. If steps run, asks first.
     pub(super) fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.files.jobs.idle() {
+            // The tabs the window closes with are written before it goes.
+            self.flush_kept();
             return true;
         }
         if self.files.closing == Closing::No {

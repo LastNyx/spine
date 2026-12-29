@@ -44,7 +44,9 @@ use crate::stage::{
 };
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
-use crate::{Args, archive, dnd, frame, listing, open, preview, stage, theme, title, video, watch};
+use crate::{
+    Args, archive, dnd, frame, kept_tabs, listing, open, preview, stage, theme, title, video, watch,
+};
 use files::{Files, RowDrag};
 use panels::Panels;
 use search_view::How;
@@ -54,6 +56,8 @@ use settings::Settings;
 const MINI: (f32, f32) = (28.0, 20.0);
 /// How long the line at the bottom stays.
 const MESSAGE_FOR: Duration = Duration::from_secs(5);
+/// How often at most the kept tabs are written while Spine runs.
+const KEPT_EVERY: Duration = Duration::from_secs(1);
 /// Height of a line of text in a tile, and the space above the first.
 const TILE_LINE: f32 = 19.0;
 const TILE_TOP: f32 = 44.0;
@@ -444,6 +448,8 @@ enum Command {
     Back,
     Forward,
     NewTab,
+    /// The tab closed last, again, at its place.
+    ReopenTab,
     CloseTab,
     NextTab,
     PreviousTab,
@@ -527,6 +533,7 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
         // With shift it would ask for a delete for good, which there is not.
         (false, false, "delete") if !shift => Command::Trash,
         (true, false, "h") if !shift => Command::ToggleHidden,
+        (true, false, "t") if shift => Command::ReopenTab,
         (true, false, "t") if !shift => Command::NewTab,
         (true, false, "w") if !shift => Command::CloseTab,
         (true, false, "tab") if shift => Command::PreviousTab,
@@ -553,6 +560,12 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
 
 pub struct Shell {
     pub(crate) tabs: Tabs,
+    /// The kept tabs file, when this plain start owns it.
+    kept: Option<kept_tabs::Owner>,
+    /// The tabs last written to it.
+    kept_written: Option<kept_tabs::Kept>,
+    /// A write of the kept tabs waits for its second to pass.
+    kept_waiting: bool,
     watches: Arc<Watches>,
     /// The name index of home and the local drives.
     index: Option<Service>,
@@ -676,13 +689,20 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn new(args: Args, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        args: Args,
+        kept: Option<kept_tabs::Owner>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         // Breadcrumbs need every parent of a relative path.
         let path = std::path::absolute(&args.path).unwrap_or(args.path);
         // What was given as a file or an address is already looked at.
         let mut started = args.start.tabs.into_iter();
+        // The tabs a plain start opens again, or nothing for the home folder.
+        let opened = kept.as_ref().and_then(|owner| owner.kept()).cloned();
         let tabs = match started.next() {
             Some(first) => {
                 let mut tabs = Tabs::new(first.folder);
@@ -697,10 +717,16 @@ impl Shell {
                 }
                 tabs
             }
-            None => Tabs::new(path),
+            None => match &opened {
+                Some(kept) => Tabs::from_kept(kept),
+                None => Tabs::new(path),
+            },
         };
         let mut shell = Shell {
             tabs,
+            kept,
+            kept_written: opened,
+            kept_waiting: false,
             watches: Arc::new(Watches::new()),
             index: None,
             generated: args.rows,
@@ -2676,6 +2702,7 @@ impl Shell {
         }
         self.put_scroll();
         self.start_reads(window, cx);
+        self.note_kept(cx);
         cx.notify();
     }
 
@@ -2684,6 +2711,57 @@ impl Shell {
         self.change(window, cx, |tabs| last = tabs.close(ix));
         if last {
             self.close_window(window, cx);
+        }
+    }
+
+    /// Writes the kept tabs soon after they change, at most once a second.
+    /// Nothing for a window that does not keep them.
+    fn note_kept(&mut self, cx: &mut Context<Self>) {
+        let Some(owner) = self.kept.clone() else {
+            return;
+        };
+        let tabs = self.tabs.kept();
+        if self.kept_written.as_ref() == Some(&tabs) || self.kept_waiting {
+            return;
+        }
+        self.kept_waiting = true;
+        // The number is given when the tabs are taken, not when they land.
+        let ask = owner.ask();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(KEPT_EVERY).await;
+            let written = tabs.clone();
+            let write = cx.background_spawn(async move { owner.store(&written, ask) });
+            let done = write.await;
+            this.update(cx, |this, cx| {
+                this.kept_waiting = false;
+                match done {
+                    Ok(true) => this.kept_written = Some(tabs),
+                    Ok(false) => {}
+                    Err(error) => {
+                        log::error!("kept tabs: {error}");
+                        this.kept_written = Some(tabs);
+                    }
+                }
+                this.note_kept(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Writes the kept tabs at once, for a window that is closing.
+    fn flush_kept(&mut self) {
+        let Some(owner) = self.kept.clone() else {
+            return;
+        };
+        let tabs = self.tabs.kept();
+        if self.kept_written.as_ref() == Some(&tabs) {
+            return;
+        }
+        let ask = owner.ask();
+        match owner.store(&tabs, ask) {
+            Ok(_) => self.kept_written = Some(tabs),
+            Err(error) => log::error!("kept tabs: {error}"),
         }
     }
 
@@ -2777,6 +2855,14 @@ impl Shell {
                 tabs.forward();
             }),
             Command::NewTab => self.change(window, cx, Tabs::duplicate),
+            Command::ReopenTab => {
+                // Nothing closed to open: nothing happens.
+                if self.tabs.can_reopen() {
+                    self.change(window, cx, |tabs| {
+                        tabs.reopen();
+                    });
+                }
+            }
             Command::CloseTab => self.close_tab(self.tabs.active_index(), window, cx),
             Command::NextTab => self.change(window, cx, |tabs| tabs.cycle(1)),
             Command::PreviousTab => self.change(window, cx, |tabs| tabs.cycle(-1)),
@@ -3651,6 +3737,7 @@ mod tests {
         assert_eq!(ctrl("h", false), Some(Command::ToggleHidden));
         assert_eq!(ctrl("f", false), Some(Command::Search));
         assert_eq!(ctrl("t", false), Some(Command::NewTab));
+        assert_eq!(ctrl("t", true), Some(Command::ReopenTab));
         assert_eq!(ctrl("w", false), Some(Command::CloseTab));
         assert_eq!(ctrl("tab", false), Some(Command::NextTab));
         assert_eq!(ctrl("tab", true), Some(Command::PreviousTab));

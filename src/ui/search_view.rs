@@ -425,6 +425,7 @@ impl Shell {
             self.tabs
                 .open_in_background_at(folder.to_path_buf(), name.into());
             self.start_reads(window, cx);
+            self.note_kept(cx);
             cx.notify();
         }
     }

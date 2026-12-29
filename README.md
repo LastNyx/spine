@@ -119,6 +119,8 @@ Run it again from a newer release or build to update; a Spine that is open goes 
 
 Spine takes paths and `file://` addresses, one tab each; for a file it opens the folder and selects it. Other addresses, such as `trash:` or `smb:`, are not opened.
 
+Started with no path or address, Spine opens the tabs it was closed with again, each on the folder it showed and the same one in front.
+
 ## New versions
 
 Looking for new versions is on. A minute after the start and at most once a day, Spine asks the newest release of this repository on GitHub, at `https://github.com/LastNyx/spine/releases/latest/download`, for two small files: its manifest (version, file name, size and SHA-256) and the signature of it. It sends the plain request and nothing else: no id and no file names. As with any request, the server, and any server GitHub redirects to, sees your IP address. It downloads with `/usr/bin/curl`, over https only, and without `curl` it does not look. **New versions**, **Off** in [Settings](#settings), turns this off. If no release can be found, Spine shows nothing, writes a line to the program log and asks again a day later. **Check now** in Settings asks at once, also when this is off or the day's look is made, and says what it found or why it could not.
@@ -161,6 +163,7 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Backspace, Alt+Up | parent folder |
 | Alt+Left, Alt+Right, mouse side buttons | back, forward |
 | Ctrl+T, Ctrl+W, Ctrl+Tab | new tab, close, switch |
+| Ctrl+Shift+T | open the tab closed last again, at its place, up to 20 back |
 | Middle click on a folder | open in a new tab |
 | Ctrl+H, F5 | hidden files, read again |
 | Ctrl+comma | open and close Settings |
@@ -180,7 +183,7 @@ Each tab keeps its own history, selection and scroll position.
 - A list of files from another program's clipboard is pasted only if every entry is a plain file on this PC. It is moved only if the list is marked as cut; in doubt it is copied. What is on the clipboard is never logged.
 - Network and FUSE folders are never read for a preview you did not ask for.
 - Permissions change only for files you own, and never through a link: the file is held open, checked to be the one you looked at, and that one is changed. setuid, setgid and sticky are kept as they are. Undo puts the old permissions back only if nobody has changed them since.
-- Besides the files you tell it to change, Spine writes to `~/.cache/spine` (small previews and the search index, readable by you alone), to `~/.local/state/spine/journal` (a record of each step, removed after 30 days once there is nothing left to tell), to `~/.local/state/spine/theme` (one word, `dark`, `light` or `system`, as last chosen in [Settings](#settings)), to `~/.local/state/spine/hidden` (`show` or `hide`, chosen there too), to `~/.local/state/spine/update` and the two files of the newest release beside it (see [New versions](#new-versions)) and to `~/.local/state/spine/log` (errors, crashes and steps of the last 10 runs, never sent anywhere).
+- Besides the files you tell it to change, Spine writes to `~/.cache/spine` (small previews and the search index, readable by you alone), to `~/.local/state/spine/journal` (a record of each step, removed after 30 days once there is nothing left to tell), to `~/.local/state/spine/theme` (one word, `dark`, `light` or `system`, as last chosen in [Settings](#settings)), to `~/.local/state/spine/hidden` (`show` or `hide`, chosen there too), to `~/.local/state/spine/tabs` (the folder of each open tab and which one is in front, readable by you alone, with `tabs.lock` beside it), to `~/.local/state/spine/update` and the two files of the newest release beside it (see [New versions](#new-versions)) and to `~/.local/state/spine/log` (errors, crashes and steps of the last 10 runs, never sent anywhere).
 - If Spine ends in the middle of a step (a crash, a power cut), the next start says which step was cut off, how far it came, where the item it stopped at is now, and which temporary files were left. Nothing is finished, undone or removed by itself. Network and FUSE folders are not looked at.
 - To send a log with a bug report, look through it first: it holds file and folder names.
 
