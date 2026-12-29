@@ -10,6 +10,7 @@ mod index;
 mod jobs;
 mod kept_tabs;
 mod listing;
+mod lock;
 mod log_file;
 mod mosaic;
 mod naming;

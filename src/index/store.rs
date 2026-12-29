@@ -1,7 +1,7 @@
 //! The index on disk: every root in one file, with a version and a checksum,
 //! and the lock that lets one process at a time refresh it.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use std::sync::Arc;
 use rustix::fs::{FlockOperation, flock};
 
 use super::{DEAD, Entry, FOLDER, Index, ROOT, SKIPPED, Stamp};
+use crate::lock::Locked;
 
 const MAGIC: &[u8; 8] = b"spineidx";
 /// Of the format below; raise it with any change to it or to the skip rules.
@@ -207,9 +208,9 @@ pub fn load(file: &Path, home: &Path) -> Option<Vec<Index>> {
     (indexes.first()?.root() == home).then_some(indexes)
 }
 
-/// The lock of the cache folder `dir`, held until the file is dropped. `None`
+/// The lock of the cache folder `dir`, held until the guard is dropped. `None`
 /// if someone else has it.
-pub fn lock(dir: &Path) -> Option<File> {
+pub fn lock(dir: &Path) -> Option<Locked> {
     make(dir).ok()?;
     let file = OpenOptions::new()
         .write(true)
@@ -219,7 +220,7 @@ pub fn lock(dir: &Path) -> Option<File> {
         .open(dir.join("lock"))
         .ok()?;
     flock(&file, FlockOperation::NonBlockingLockExclusive).ok()?;
-    Some(file)
+    Some(Locked::new(file))
 }
 
 #[cfg(test)]
@@ -245,6 +246,17 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn lock_ends_of_the_index_with_its_guard() {
+        let temp = Temp::new("lock-ends");
+        let held = lock(&temp.0).unwrap();
+        let copy = held.try_clone().unwrap();
+        assert!(lock(&temp.0).is_none());
+        drop(held);
+        assert!(lock(&temp.0).is_some());
+        drop(copy);
     }
 
     fn indexes() -> Vec<Arc<Index>> {

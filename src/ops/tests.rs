@@ -15,6 +15,7 @@ use rustix::io::Errno;
 
 use super::fs::{self as ops, Op, inject, remove_moved_source};
 use super::*;
+use crate::lock::Locked;
 
 /// A folder of the test's own, removed with it.
 pub(super) struct Temp(PathBuf);
@@ -697,14 +698,29 @@ fn leftovers_of_a_dead_process_are_listed_and_kept() {
     fs::write(t.at(".spine-0123456789abcdef.part"), "half").unwrap();
     fs::write(t.at("other.part"), "theirs").unwrap();
     let held = t.at(".spine-fedcba9876543210.part");
-    let file = File::create(&held).unwrap();
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let file = Locked::new(File::create(&held).unwrap());
+    rustix::fs::flock(&*file, rustix::fs::FlockOperation::LockExclusive).unwrap();
     assert_eq!(
         ops::leftovers(&t.0).unwrap(),
         [t.at(".spine-0123456789abcdef.part")]
     );
     drop(file);
     assert_eq!(ops::leftovers(&t.0).unwrap().len(), 2);
+}
+
+#[test]
+fn lock_ends_of_a_copy_once_it_has_its_name() {
+    let t = Temp::new();
+    let (mut copy, mut held) = (None, false);
+    let out = ops::place_new(&t.at("new"), &Control::default(), |file| {
+        copy = Some(file.try_clone()?);
+        held = ops::leftovers(&t.0)?.is_empty();
+        Ok(())
+    });
+    assert!(out.error.is_none() && held, "{out:?}");
+    let other = File::open(t.at("new")).unwrap();
+    rustix::fs::flock(&other, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    drop(copy);
 }
 
 /// An access control list is an attribute too, and must arrive with the file.

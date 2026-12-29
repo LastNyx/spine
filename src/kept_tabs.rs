@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rustix::fs::{FlockOperation, flock};
 
+use crate::lock::Locked;
+
 /// The most tabs that are kept.
 const MOST: usize = 100;
 /// The most that is read of the file: room for 100 long paths.
@@ -90,7 +92,7 @@ pub struct Owner {
 struct Held {
     path: PathBuf,
     /// Held open for as long as this window keeps the tabs.
-    _lock: File,
+    _lock: Locked,
     /// The tabs read when the window began.
     kept: Option<Kept>,
     /// The number of the last write asked for.
@@ -167,7 +169,7 @@ pub fn take(path: Option<PathBuf>, plain: bool) -> Option<Owner> {
     Some(Owner {
         inner: Arc::new(Held {
             path,
-            _lock: lock,
+            _lock: Locked::new(lock),
             kept,
             newest: AtomicU64::new(0),
             writing: Mutex::new(()),
@@ -306,6 +308,20 @@ mod tests {
     /// Writes `written` the way the window does: asked for, then stored.
     fn save(owner: &Owner, written: &Kept) -> io::Result<bool> {
         owner.store(written, owner.ask())
+    }
+
+    #[test]
+    fn lock_ends_with_the_last_clone_of_the_kept_tabs() {
+        let temp = Temp::new("kept-lock");
+        let path = temp.0.join("spine/tabs");
+        let owner = take(Some(path.clone()), true).unwrap();
+        let copy = owner.inner._lock.try_clone().unwrap();
+        let other = owner.clone();
+        drop(owner);
+        assert!(take(Some(path.clone()), true).is_none());
+        drop(other);
+        assert!(take(Some(path), true).is_some());
+        drop(copy);
     }
 
     #[test]
