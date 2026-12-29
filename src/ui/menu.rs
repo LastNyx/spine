@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use gpui::{
-    Context, DispatchPhase, FontWeight, MouseButton, MouseDownEvent, ScrollEvent, ScrollStrategy,
-    Task, UniformListScrollHandle, Window, canvas, div, prelude::*, px, rgb, rgba,
+    ClipboardItem, Context, DispatchPhase, FontWeight, MouseButton, MouseDownEvent, ScrollEvent,
+    ScrollHandle, ScrollStrategy, Task, UniformListScrollHandle, Window, canvas, div, prelude::*,
+    px, rgb, rgba,
 };
 
 use super::search_view::How;
 use super::{Command, PLACES, Shell, item_count};
+use crate::open::{self, Program, Programs, System};
 use crate::ops::plan::Mode;
 use crate::ops::trash::Item as Trashed;
 use crate::shelf::Item as Held;
@@ -30,6 +32,12 @@ const PAD: f32 = 6.0;
 /// How near the menu comes to the edge of the window.
 const EDGE: f32 = 8.0;
 const SIDE: f32 = 14.0;
+/// A line of text that may take two.
+const NOTE: f32 = 48.0;
+/// The most programs in sight; more of them scroll.
+const PROGRAMS: usize = 12;
+const NO_PROGRAM: &str = "No program is installed for this kind of file";
+const NOT_TEXT: &str = "This name cannot be copied as text";
 /// The height of a row of the Trash.
 const TRASH_ROW: f32 = 30.0;
 /// From a row's left and top to where the keyboard opens the menu.
@@ -46,10 +54,19 @@ pub(super) enum Entry {
     PutBack,
     NewFolder,
     Paste,
+    /// Turns the menu into the list of programs.
+    OpenWith,
+    /// The program at `ix` of that list.
+    With {
+        ix: usize,
+        default: bool,
+    },
+    CopyPath,
+    Terminal,
 }
 
 impl Entry {
-    /// What its key asks for; Put back has no key.
+    /// What its key asks for; not all have a key.
     fn command(self) -> Option<Command> {
         Some(match self {
             Entry::Open => Command::Open,
@@ -60,7 +77,11 @@ impl Entry {
             Entry::Properties => Command::Properties,
             Entry::NewFolder => Command::NewFolder,
             Entry::Paste => Command::Paste,
-            Entry::PutBack => return None,
+            Entry::PutBack
+            | Entry::OpenWith
+            | Entry::With { .. }
+            | Entry::CopyPath
+            | Entry::Terminal => return None,
         })
     }
 
@@ -74,7 +95,12 @@ impl Entry {
             Entry::Properties => "Alt Enter",
             Entry::NewFolder => "Ctrl Shift N",
             Entry::Paste => "Ctrl V",
-            Entry::PutBack => "",
+            Entry::With { default: true, .. } => "Default",
+            Entry::PutBack
+            | Entry::OpenWith
+            | Entry::With { .. }
+            | Entry::CopyPath
+            | Entry::Terminal => "",
         }
     }
 
@@ -89,6 +115,11 @@ impl Entry {
             Entry::PutBack => "Put back",
             Entry::NewFolder => "New folder",
             Entry::Paste => "Paste",
+            Entry::OpenWith => "Open with...",
+            // Named by the program.
+            Entry::With { .. } => "",
+            Entry::CopyPath => "Copy path",
+            Entry::Terminal => "Open terminal here",
         }
     }
 }
@@ -98,6 +129,8 @@ enum Item {
     /// How many are selected.
     Head(String),
     Line,
+    /// Said in place of entries.
+    Note(&'static str),
     Entry {
         entry: Entry,
         label: String,
@@ -149,20 +182,35 @@ fn paste_entry(pasted: Pasted) -> Item {
     }
 }
 
-/// The menu of `count` selected rows.
-fn row_items(place: Place, count: usize) -> Vec<Item> {
+/// The menu of `count` selected rows; `folder` if it is one folder.
+fn row_items(place: Place, count: usize, folder: bool) -> Vec<Item> {
     if place == Place::Trash {
         return vec![entry(Entry::PutBack), Item::Line, entry(Entry::Properties)];
     }
     let mut items = if count == 1 {
-        vec![entry(Entry::Open)]
+        let second = if folder {
+            Entry::Terminal
+        } else {
+            Entry::OpenWith
+        };
+        vec![entry(Entry::Open), entry(second)]
     } else {
         vec![Item::Head(format!("{count} selected"))]
+    };
+    let copy_path = Item::Entry {
+        entry: Entry::CopyPath,
+        label: if count == 1 {
+            Entry::CopyPath.label().into()
+        } else {
+            "Copy paths".into()
+        },
+        off: false,
     };
     items.extend([
         Item::Line,
         entry(Entry::Copy),
         entry(Entry::Cut),
+        copy_path,
         Item::Line,
     ]);
     if count == 1 {
@@ -179,18 +227,78 @@ fn space_items(place: Place, pasted: Pasted) -> Option<Vec<Item>> {
             entry(Entry::NewFolder),
             paste_entry(pasted),
             Item::Line,
+            entry(Entry::Terminal),
+            entry(Entry::CopyPath),
+            Item::Line,
             entry(Entry::Properties),
         ]
     })
 }
 
-fn height(items: &[Item]) -> f32 {
+/// The list of programs for the file `name`; `None` while they are looked for.
+fn program_items(name: &str, found: Option<&Programs>) -> Vec<Item> {
+    let mut items = vec![Item::Head(format!("Open {name} with")), Item::Line];
+    match found {
+        None => items.push(Item::Note("Looking...")),
+        Some(found) if found.list.is_empty() => items.push(Item::Note(NO_PROGRAM)),
+        Some(found) => {
+            let programs = found.list.iter().enumerate();
+            items.extend(programs.map(|(ix, program)| Item::Entry {
+                entry: Entry::With {
+                    ix,
+                    default: ix == 0 && found.default,
+                },
+                label: program.name.clone(),
+                off: false,
+            }));
+        }
+    }
+    items
+}
+
+/// Where the programs of a list start among `items`.
+fn first_program(items: &[Item]) -> Option<usize> {
+    items.iter().position(|item| {
+        matches!(
+            item,
+            Item::Entry {
+                entry: Entry::With { .. },
+                ..
+            }
+        )
+    })
+}
+
+fn rows_height(items: &[Item]) -> f32 {
     let rows = items.iter().map(|item| match item {
         Item::Head(_) => HEAD,
         Item::Line => 2.0 * GAP + 1.0,
+        Item::Note(_) => NOTE,
         Item::Entry { .. } => ROW,
     });
-    2.0 * PAD + rows.sum::<f32>()
+    rows.sum::<f32>()
+}
+
+/// How high the programs that start at `first` are shown in a window `room`
+/// high.
+fn list_height(items: &[Item], first: usize, room: f32) -> f32 {
+    let shown = (items.len() - first).min(PROGRAMS) as f32 * ROW;
+    let left = room - rows_height(&items[..first]) - 2.0 * (PAD + EDGE);
+    shown.min(left).max(ROW)
+}
+
+fn height(items: &[Item], room: f32) -> f32 {
+    let rows = match first_program(items) {
+        Some(first) => rows_height(&items[..first]) + list_height(items, first, room),
+        None => rows_height(items),
+    };
+    2.0 * PAD + rows
+}
+
+/// The paths as text, one to a line; `None` if one is not UTF-8.
+fn path_text(paths: &[PathBuf]) -> Option<String> {
+    let lines: Option<Vec<&str>> = paths.iter().map(|path| path.to_str()).collect();
+    Some(lines?.join("\n"))
 }
 
 /// Where the top left corner goes: at the pointer, inside the window.
@@ -329,6 +437,13 @@ pub(super) struct Menu {
     cursor: Option<usize>,
     view: View,
     target: Target,
+    /// The entries to go back to from the list of programs.
+    back: Option<(Vec<Item>, Option<usize>)>,
+    /// The programs of that list.
+    programs: Vec<Program>,
+    /// Looking for them; dropped with the list.
+    _asking: Option<Task<()>>,
+    scroll: ScrollHandle,
 }
 
 /// Where the keyboard opens the menu of row `ix`, which is brought into view.
@@ -399,16 +514,26 @@ impl Shell {
             cursor,
             view,
             target,
+            back: None,
+            programs: Vec::new(),
+            _asking: None,
+            scroll: ScrollHandle::new(),
         });
         cx.notify();
     }
 
-    /// The menu of the files `paths`.
-    fn open_files_menu(&mut self, at: (f32, f32), paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    /// The menu of the files `paths`; `folder` if it is one folder.
+    fn open_files_menu(
+        &mut self,
+        at: (f32, f32),
+        paths: Vec<PathBuf>,
+        folder: bool,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
             return;
         }
-        let items = row_items(self.menu_view_now().place, paths.len());
+        let items = row_items(self.menu_view_now().place, paths.len(), folder);
         let asked = paths.clone();
         let seen = cx.background_spawn(async move { marks(&asked) });
         self.open_menu(at, items, Target::Files { paths, seen }, cx);
@@ -416,8 +541,9 @@ impl Shell {
 
     fn selected_menu(&mut self, at: (f32, f32), cx: &mut Context<Self>) {
         let files = self.selected_files();
+        let folder = files.len() == 1 && files[0].is_dir;
         let paths = files.into_iter().map(|item| item.path).collect();
-        self.open_files_menu(at, paths, cx);
+        self.open_files_menu(at, paths, folder, cx);
     }
 
     /// A right click on row `ix` of the folder.
@@ -452,9 +578,10 @@ impl Shell {
         let Some(ix) = hits.iter().position(|hit| hit.path == path) else {
             return;
         };
+        let folder = hits[ix].row.is_dir;
         self.search.cursor = ix;
         self.moved = true;
-        self.open_files_menu(at, vec![path.to_path_buf()], cx);
+        self.open_files_menu(at, vec![path.to_path_buf()], folder, cx);
         cx.notify();
     }
 
@@ -464,7 +591,7 @@ impl Shell {
         if items.is_empty() {
             return;
         }
-        let entries = row_items(Place::Trash, items.len());
+        let entries = row_items(Place::Trash, items.len(), false);
         self.open_menu(at, entries, Target::Trashed(items), cx);
     }
 
@@ -540,7 +667,17 @@ impl Shell {
             return;
         };
         match key {
-            "escape" => self.close_menu(cx),
+            // From the list of programs back to the menu, then out.
+            "escape" => match menu.back.take() {
+                Some((items, cursor)) => {
+                    menu.items = items;
+                    menu.cursor = cursor;
+                    menu.programs.clear();
+                    menu._asking = None;
+                    cx.notify();
+                }
+                None => self.close_menu(cx),
+            },
             "enter" => {
                 if let Some(ix) = menu.cursor.filter(|_| !repeated) {
                     self.activate(ix, window, cx);
@@ -549,10 +686,96 @@ impl Shell {
             _ => {
                 if let Some(ix) = step(&menu.items, menu.cursor, key) {
                     menu.cursor = Some(ix);
+                    if let Some(first) = first_program(&menu.items) {
+                        menu.scroll.scroll_to_item(ix.saturating_sub(first));
+                    }
                     cx.notify();
                 }
             }
         }
+    }
+
+    /// Turns the menu of a file into the list of programs for it.
+    fn open_programs(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = &mut self.menu else {
+            return;
+        };
+        let Target::Files { paths, .. } = &menu.target else {
+            return;
+        };
+        let Some(path) = paths.first().cloned() else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .replace(char::is_control, " ");
+        let items = program_items(&name, None);
+        menu.back = Some((
+            std::mem::replace(&mut menu.items, items),
+            menu.cursor.take(),
+        ));
+        menu._asking = Some(cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move { open::programs(&System::here(), &path) })
+                .await;
+            this.update(cx, |this, cx| this.menu_programs(&name, found, cx))
+                .ok();
+        }));
+        cx.notify();
+    }
+
+    fn menu_programs(
+        &mut self,
+        name: &str,
+        found: Result<Programs, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match found {
+            Ok(found) => {
+                if let Some(menu) = &mut self.menu {
+                    menu.items = program_items(name, Some(&found));
+                    menu.cursor = step(&menu.items, None, "home");
+                    menu.programs = found.list;
+                }
+            }
+            Err(reason) => {
+                self.menu = None;
+                self.say(&reason, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Starts something off the UI thread, and says why if it does not start.
+    fn start_outside(
+        &mut self,
+        run: impl FnOnce() -> Result<(), String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let run = cx.background_spawn(async move { run() });
+        cx.spawn(async move |this, cx| {
+            if let Err(reason) = run.await {
+                this.update(cx, |this, cx| this.say(&reason, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn open_terminal(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.start_outside(move || open::terminal(&System::here(), &folder), cx);
+    }
+
+    /// Puts the paths on the clipboard as text. Files that were picked up are
+    /// given up, as when another program takes the clipboard.
+    fn copy_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let Some(text) = path_text(paths) else {
+            return self.say(NOT_TEXT, cx);
+        };
+        self.files.shelf.lose();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.notify();
     }
 
     fn show_properties(&mut self, cx: &mut Context<Self>) {
@@ -571,8 +794,16 @@ impl Shell {
         else {
             return;
         };
+        // The menu stays, as the list.
+        if entry == Entry::OpenWith {
+            return self.open_programs(cx);
+        }
         let Some(menu) = self.menu.take() else {
             return;
+        };
+        let program = match entry {
+            Entry::With { ix, .. } => menu.programs.get(ix).cloned(),
+            _ => None,
         };
         cx.notify();
         let view = menu.view;
@@ -584,6 +815,11 @@ impl Shell {
                 if entry == Entry::Properties {
                     self.tabs.select_none();
                     self.show_properties(cx);
+                } else if entry == Entry::Terminal {
+                    self.open_terminal(self.tabs.active().path().to_path_buf(), cx);
+                } else if entry == Entry::CopyPath {
+                    let folder = self.tabs.active().path().to_path_buf();
+                    self.copy_paths(&[folder], cx);
                 } else if let Some(command) = entry.command() {
                     self.run(command, window, cx);
                 }
@@ -610,8 +846,24 @@ impl Shell {
                         if !still(&seen, &now) {
                             return this.say(gone(paths.len()), cx);
                         }
-                        match view.place {
-                            Place::Results => this.run_on_result(entry, &paths, window, cx),
+                        // These need no row, only the path.
+                        match (entry, paths.first().cloned()) {
+                            (Entry::With { .. }, Some(path)) => {
+                                if let Some(program) = program {
+                                    this.start_outside(
+                                        move || {
+                                            let system = System::here();
+                                            open::launch(&system, &program.desktop, &path)
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }
+                            (Entry::Terminal, Some(path)) => this.open_terminal(path, cx),
+                            (Entry::CopyPath, _) => this.copy_paths(&paths, cx),
+                            _ if view.place == Place::Results => {
+                                this.run_on_result(entry, &paths, window, cx)
+                            }
                             _ => this.run_on_files(entry, &paths, window, cx),
                         }
                     })
@@ -684,7 +936,14 @@ impl Shell {
                     self.rename_once_listed(path.clone());
                 }
             }
-            Entry::PutBack | Entry::NewFolder | Entry::Paste => {}
+            // Not of a result, or done before this.
+            Entry::PutBack
+            | Entry::NewFolder
+            | Entry::Paste
+            | Entry::OpenWith
+            | Entry::With { .. }
+            | Entry::CopyPath
+            | Entry::Terminal => {}
         }
         cx.notify();
     }
@@ -694,7 +953,9 @@ impl Shell {
         let menu = self.menu.as_ref()?;
         let size = window.viewport_size();
         let size = (f32::from(size.width), f32::from(size.height));
-        let (left, top) = placed(menu.at, height(&menu.items), size);
+        let tall = height(&menu.items, size.1);
+        let (left, top) = placed(menu.at, tall, size);
+        let listed = first_program(&menu.items);
         // Light on dark, and dark on light.
         let (paper, ink) = (theme::now().text, theme::now().background);
         let entity = cx.entity();
@@ -712,11 +973,19 @@ impl Shell {
                 .my(px(GAP))
                 .bg(rgba((ink << 8) | 0x38))
                 .into_any_element(),
+            Item::Note(text) => div()
+                .h(px(NOTE))
+                .px(px(SIDE))
+                .flex()
+                .items_center()
+                .child(*text)
+                .into_any_element(),
             Item::Entry { entry, label, off } => {
                 let off = *off;
                 div()
                     .id(("menu-entry", ix))
                     .h(px(ROW))
+                    .flex_shrink_0()
                     .px(px(SIDE))
                     .flex()
                     .items_center()
@@ -747,13 +1016,30 @@ impl Shell {
             }
         });
         // Collected here: the rows borrow `cx`.
-        let rows: Vec<gpui::AnyElement> = rows.collect();
-        // A scroll anywhere closes it, and scrolls all the same.
+        let mut rows: Vec<gpui::AnyElement> = rows.collect();
+        // The programs are a list of their own, which scrolls.
+        let programs = listed.map(|first| {
+            div()
+                .id("menu-programs")
+                .max_h(px(list_height(&menu.items, first, size.1)))
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .track_scroll(&menu.scroll)
+                .children(rows.split_off(first))
+        });
+        // A scroll anywhere closes it, and scrolls all the same; one over a
+        // list of programs scrolls that.
+        let own = listed.map(|_| (left..left + WIDTH, top..top + tall));
         let scrolled = canvas(
             |_, _, _| (),
             move |_, (), window, _| {
-                window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Capture {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
+                    let (x, y) = (event.position.x, event.position.y);
+                    let inside = own.as_ref().is_some_and(|(across, down)| {
+                        across.contains(&f32::from(x)) && down.contains(&f32::from(y))
+                    });
+                    if phase == DispatchPhase::Capture && !inside {
                         entity.update(cx, |this, cx| this.close_menu(cx));
                     }
                 });
@@ -784,6 +1070,7 @@ impl Shell {
                     }
                 }))
                 .children(rows)
+                .children(programs)
                 .child(scrolled),
         )
     }
@@ -845,13 +1132,19 @@ mod tests {
     fn menu_of_one_row_and_of_several() {
         use Entry::*;
         for place in [Place::Folder, Place::Results] {
-            let one = row_items(place, 1);
-            assert_eq!(entries(&one), [Open, Copy, Cut, Rename, Trash, Properties]);
+            let one = row_items(place, 1, false);
+            let file = [
+                Open, OpenWith, Copy, Cut, CopyPath, Rename, Trash, Properties,
+            ];
+            assert_eq!(entries(&one), file);
             assert_eq!(lines(&one), 3);
         }
-        let several = row_items(Place::Folder, 3);
+        let folder = row_items(Place::Folder, 1, true);
+        assert_eq!(entries(&folder)[..2], [Open, Terminal]);
+        assert!(!entries(&folder).contains(&OpenWith));
+        let several = row_items(Place::Folder, 3, false);
         assert_eq!(several[0], Item::Head("3 selected".into()));
-        assert_eq!(entries(&several), [Copy, Cut, Trash, Properties]);
+        assert_eq!(entries(&several), [Copy, Cut, CopyPath, Trash, Properties]);
         assert_eq!(lines(&several), 3);
     }
 
@@ -859,15 +1152,16 @@ mod tests {
     fn menu_of_the_empty_space_is_only_the_folders() {
         use Entry::*;
         let items = space_items(Place::Folder, Pasted::Files(3)).unwrap();
-        assert_eq!(entries(&items), [NewFolder, Paste, Properties]);
-        assert_eq!(lines(&items), 1);
+        let all = [NewFolder, Paste, Terminal, CopyPath, Properties];
+        assert_eq!(entries(&items), all);
+        assert_eq!(lines(&items), 2);
         assert_eq!(space_items(Place::Trash, Pasted::Files(3)), None);
         assert_eq!(space_items(Place::Results, Pasted::Files(3)), None);
     }
 
     #[test]
     fn menu_in_the_trash_puts_back() {
-        let items = row_items(Place::Trash, 2);
+        let items = row_items(Place::Trash, 2, false);
         assert_eq!(entries(&items), [Entry::PutBack, Entry::Properties]);
     }
 
@@ -910,12 +1204,13 @@ mod tests {
     #[test]
     fn menu_keys_step_over_what_cannot_be_chosen() {
         let items = space_items(Place::Folder, Pasted::Nothing).unwrap();
-        // New folder, the greyed Paste, a line, Properties.
+        // New folder, the greyed Paste, a line, terminal, path, a line,
+        // Properties.
         assert_eq!(step(&items, None, "home"), Some(0));
         assert_eq!(step(&items, Some(0), "down"), Some(3));
-        assert_eq!(step(&items, Some(3), "down"), Some(0));
-        assert_eq!(step(&items, Some(0), "up"), Some(3));
-        assert_eq!(step(&items, Some(0), "end"), Some(3));
+        assert_eq!(step(&items, Some(6), "down"), Some(0));
+        assert_eq!(step(&items, Some(0), "up"), Some(6));
+        assert_eq!(step(&items, Some(0), "end"), Some(6));
         assert_eq!(step(&items, Some(0), "a"), None);
     }
 
@@ -933,8 +1228,70 @@ mod tests {
 
     #[test]
     fn menu_height_adds_up_its_rows() {
-        let items = row_items(Place::Trash, 1);
-        assert_eq!(height(&items), 2.0 * PAD + 2.0 * ROW + 2.0 * GAP + 1.0);
+        let items = row_items(Place::Trash, 1, false);
+        let want = 2.0 * PAD + 2.0 * ROW + 2.0 * GAP + 1.0;
+        assert_eq!(height(&items, 600.0), want);
+    }
+
+    fn found(count: usize, default: bool) -> Programs {
+        let program = |ix: usize| Program {
+            name: format!("p{ix}"),
+            desktop: format!("/p{ix}.desktop").into(),
+        };
+        Programs {
+            list: (0..count).map(program).collect(),
+            default,
+        }
+    }
+
+    #[test]
+    fn open_with_list_has_a_heading_and_marks_the_default() {
+        let items = program_items("a.png", Some(&found(2, true)));
+        assert_eq!(
+            items[..2],
+            [Item::Head("Open a.png with".into()), Item::Line]
+        );
+        let marks: Vec<_> = entries(&items).iter().map(|e| e.shortcut()).collect();
+        assert_eq!(marks, ["Default", ""]);
+        let items = program_items("a.png", Some(&found(2, false)));
+        assert!(entries(&items).iter().all(|e| e.shortcut().is_empty()));
+        let none = program_items("a.png", Some(&found(0, false)));
+        assert_eq!(none[2], Item::Note(NO_PROGRAM));
+        assert_eq!(step(&none, None, "home"), None);
+    }
+
+    #[test]
+    fn open_with_list_scrolls_after_twelve() {
+        let height_of = |count, room| height(&program_items("a", Some(&found(count, true))), room);
+        assert_eq!(height_of(13, 900.0), height_of(12, 900.0));
+        assert_eq!(height_of(40, 900.0), height_of(12, 900.0));
+        assert_eq!(height_of(12, 900.0) - height_of(11, 900.0), ROW);
+        // A low window keeps all of it inside.
+        assert!(height_of(40, 200.0) <= 200.0 - 2.0 * EDGE);
+    }
+
+    #[test]
+    fn open_with_copy_path_for_one_several_and_no_text() {
+        use std::os::unix::ffi::OsStringExt;
+        let one = PathBuf::from("/a/b c");
+        let two = PathBuf::from("/a/-d");
+        assert_eq!(path_text(std::slice::from_ref(&one)).unwrap(), "/a/b c");
+        assert_eq!(path_text(&[one.clone(), two]).unwrap(), "/a/b c\n/a/-d");
+        let odd = PathBuf::from(OsString::from_vec(b"/a/\xff".to_vec()));
+        assert_eq!(path_text(&[one, odd]), None);
+        let label = |count| {
+            let items = row_items(Place::Folder, count, false);
+            items.into_iter().find_map(|item| match item {
+                Item::Entry {
+                    entry: Entry::CopyPath,
+                    label,
+                    ..
+                } => Some(label),
+                _ => None,
+            })
+        };
+        assert_eq!(label(1).as_deref(), Some("Copy path"));
+        assert_eq!(label(2).as_deref(), Some("Copy paths"));
     }
 
     #[test]

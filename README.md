@@ -70,6 +70,8 @@ The insides of hidden folders, `node_modules`, `.git`, caches, build folders and
 
 Copy, move, rename, new folder, Trash and permission changes are steps you can undo and redo. Files copied or cut in Dolphin paste in Spine, and the other way round. Alt+Enter shows the properties of the selection and changes its permissions.
 
+The right-click menu also opens a file with another installed program, copies paths as text, and opens your terminal in a folder.
+
 ## Measured
 
 On an 8-thread laptop with Intel UHD 630 graphics, on 28 December 2026, release build.
