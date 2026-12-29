@@ -41,9 +41,22 @@ binary=$prefix/bin/spine
 desktop=$prefix/share/applications/spine.desktop
 icon=$prefix/share/icons/hicolor/scalable/apps/spine.svg
 
+# GTK believes an icon cache that is not older than its folder, even if it does
+# not list the icon. A cache that is there is refreshed, or else made older than
+# the folder. None is created, and nothing here stops the script.
+refresh_icons() {
+    local icons=$prefix/share/icons/hicolor tool
+    [[ -f $icons/icon-theme.cache ]] || return 0
+    for tool in gtk-update-icon-cache gtk4-update-icon-cache; do
+        ! "$tool" -q -f -t "$icons" >/dev/null 2>&1 || return 0
+    done
+    touch -- "$icons" 2>/dev/null || true
+}
+
 if [[ -n $remove ]]; then
     # spine.previous is the program an update has kept.
     rm -f -- "$binary" "$binary.previous" "$desktop" "$icon"
+    refresh_icons
     # The folder Spine itself uses: XDG_STATE_HOME if it is a full path.
     state=${XDG_STATE_HOME-}
     [[ $state == /* ]] || state=${HOME:-~}/.local/state
@@ -107,6 +120,7 @@ entry() {
 put 755 "$from_binary" "$binary"
 put 644 "$from_icon" "$icon"
 put 644 <(entry) "$desktop"
+refresh_icons
 
 printf 'Installed Spine in %s\n' "${prefix:-/}"
 

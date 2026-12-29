@@ -96,7 +96,7 @@ After [building it](#build-it), this puts Spine into `~/.local` for your user: t
 ./packaging/install.sh
 ```
 
-Run it again after a new build to update; a Spine that is open goes on until you close it. `--prefix DIR` installs into another folder, and `--remove` (with the same `--prefix`) takes those three files away again, and the `spine.previous` an update has kept. Your settings, journals and logs in `~/.local/state/spine` stay. Spine does not become your default file manager.
+Run it again after a new build to update; a Spine that is open goes on until you close it. `--prefix DIR` installs into another folder, and `--remove` (with the same `--prefix`) takes those three files away again, and the `spine.previous` an update has kept. Where an icon cache is already there (`share/icons/hicolor/icon-theme.cache`), an install and `--remove` refresh it, or else touch the `hicolor` folder so that the old cache is ignored. Your settings, journals and logs in `~/.local/state/spine` stay. Spine does not become your default file manager.
 
 ## New versions
 
