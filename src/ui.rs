@@ -1,8 +1,10 @@
 //! The window's views.
 
 mod files;
+mod menu;
 mod panels;
 mod search_view;
+pub mod settings;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -14,10 +16,11 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, Decorations, ExternalPaths, FocusHandle, Font, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, NavigationDirection, ObjectFit, RenderImage,
-    ScrollEvent, ScrollStrategy, SharedString, TextRun, UniformListScrollHandle, Window, div, font,
-    img, point, prelude::*, px, relative, rgb, uniform_list,
+    ClickEvent, Context, CursorStyle, Decorations, DispatchPhase, Entity, ExternalPaths,
+    FocusHandle, Font, FontWeight, HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, ObjectFit, Pixels, Point, RenderImage,
+    ScrollEvent, ScrollStrategy, SharedString, TextRun, UniformListScrollHandle, Window,
+    WindowAppearance, canvas, div, font, img, point, prelude::*, px, relative, rgb, uniform_list,
 };
 use image::Frame;
 
@@ -41,15 +44,20 @@ use crate::stage::{
 };
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
-use crate::{Args, archive, dnd, frame, listing, open, preview, stage, theme, title, video, watch};
+use crate::{
+    Args, archive, dnd, frame, kept_tabs, listing, open, preview, stage, theme, title, video, watch,
+};
 use files::{Files, RowDrag};
 use panels::Panels;
 use search_view::How;
+use settings::Settings;
 
 /// The size of a row's miniature.
 const MINI: (f32, f32) = (28.0, 20.0);
 /// How long the line at the bottom stays.
 const MESSAGE_FOR: Duration = Duration::from_secs(5);
+/// How often at most the kept tabs are written while Spine runs.
+const KEPT_EVERY: Duration = Duration::from_secs(1);
 /// Height of a line of text in a tile, and the space above the first.
 const TILE_LINE: f32 = 19.0;
 const TILE_TOP: f32 = 44.0;
@@ -120,15 +128,15 @@ fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
 /// Kept free around a sheet on the stage.
 const SHEET_MARGIN: f32 = 32.0;
 
-/// How long a video is selected before its frames are made without the
-/// pointer.
+/// How long a video is selected before its frames are made without a
+/// press.
 const DWELL: Duration = Duration::from_millis(500);
-/// How thick the line is that shows where the pointer is in a video.
+/// How thick the line is that shows where a video was dragged to.
 const SCRUB_LINE: f32 = 3.0;
 /// The artist and length of a sound.
 const SONG_TEXT: f32 = 19.0;
 
-/// The length of a video, or with the pointer `across` it the time there too.
+/// The length of a video, or once dragged `across` it the time there too.
 fn time_at(across: Option<f32>, length: f64) -> String {
     match across {
         Some(across) => format!(
@@ -138,6 +146,52 @@ fn time_at(across: Option<f32>, length: f64) -> String {
         ),
         None => video::clock(length),
     }
+}
+
+/// Lies over a video: a press starts to scrub it, and the drag is followed
+/// wherever the pointer goes until the button is up.
+fn scrub_zone(shell: Entity<Shell>) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hitbox, window, _| {
+            window.set_cursor_style(CursorStyle::ResizeLeftRight, &hitbox);
+            let across =
+                move |position: Point<Pixels>| (position.x - bounds.left()) / bounds.size.width;
+            let entity = shell.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble {
+                    let held = event.pressed_button == Some(MouseButton::Left);
+                    entity.update(cx, |this, cx| {
+                        if this.stage.drag(across(event.position), held) {
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+            let entity = shell.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                entity.update(cx, |this, cx| match phase {
+                    // A new press anywhere: a release has been lost.
+                    DispatchPhase::Capture => this.stage.release(),
+                    DispatchPhase::Bubble => {
+                        if event.button == MouseButton::Left
+                            && hitbox.is_hovered(window)
+                            && this.stage.press(across(event.position))
+                        {
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, _, _, cx| {
+                if event.button == MouseButton::Left {
+                    shell.update(cx, |this, _| this.stage.release());
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// A note in the lower right corner of the stage.
@@ -394,6 +448,8 @@ enum Command {
     Back,
     Forward,
     NewTab,
+    /// The tab closed last, again, at its place.
+    ReopenTab,
     CloseTab,
     NextTab,
     PreviousTab,
@@ -410,6 +466,8 @@ enum Command {
     Redo,
     /// The panel over the stage, opened or closed.
     Properties,
+    /// The menu of the selected row, or of the folder.
+    Menu,
 }
 
 impl Command {
@@ -428,6 +486,13 @@ impl Command {
                 | Command::Redo
         )
     }
+}
+
+fn light_appearance(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Light | WindowAppearance::VibrantLight
+    )
 }
 
 /// What Space does.
@@ -468,6 +533,7 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
         // With shift it would ask for a delete for good, which there is not.
         (false, false, "delete") if !shift => Command::Trash,
         (true, false, "h") if !shift => Command::ToggleHidden,
+        (true, false, "t") if shift => Command::ReopenTab,
         (true, false, "t") if !shift => Command::NewTab,
         (true, false, "w") if !shift => Command::CloseTab,
         (true, false, "tab") if shift => Command::PreviousTab,
@@ -478,6 +544,8 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
         (false, false, "f5") => Command::Reload,
         (false, false, "enter") => Command::Open,
         (false, true, "enter") if !shift => Command::Properties,
+        (false, false, "menu") if !shift => Command::Menu,
+        (false, false, "f10") if shift => Command::Menu,
         (false, false, "up") => Command::Move(Motion::Up, shift),
         (false, false, "down") => Command::Move(Motion::Down, shift),
         (false, false, "pageup") => Command::Move(Motion::PageUp, shift),
@@ -492,6 +560,12 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
 
 pub struct Shell {
     pub(crate) tabs: Tabs,
+    /// The kept tabs file, when this plain start owns it.
+    kept: Option<kept_tabs::Owner>,
+    /// The tabs last written to it.
+    kept_written: Option<kept_tabs::Kept>,
+    /// A write of the kept tabs waits for its second to pass.
+    kept_waiting: bool,
     watches: Arc<Watches>,
     /// The name index of home and the local drives.
     index: Option<Service>,
@@ -511,6 +585,10 @@ pub struct Shell {
     files: Files,
     /// The strip, the reports, the clash choosing and the Trash view.
     panels: Panels,
+    /// The right-click menu, while it is open.
+    menu: Option<menu::Menu>,
+    /// The Settings panel.
+    settings: Settings,
     pub(crate) stage: Stage<Shown>,
     /// The stage over the places column and the list. The window's, not a
     /// tab's, and not remembered.
@@ -611,13 +689,44 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn new(args: Args, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        args: Args,
+        kept: Option<kept_tabs::Owner>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         // Breadcrumbs need every parent of a relative path.
         let path = std::path::absolute(&args.path).unwrap_or(args.path);
+        // What was given as a file or an address is already looked at.
+        let mut started = args.start.tabs.into_iter();
+        // The tabs a plain start opens again, or nothing for the home folder.
+        let opened = kept.as_ref().and_then(|owner| owner.kept()).cloned();
+        let tabs = match started.next() {
+            Some(first) => {
+                let mut tabs = Tabs::new(first.folder);
+                if let Some(name) = first.select {
+                    tabs.select_on_arrival(name);
+                }
+                for next in started {
+                    match next.select {
+                        Some(name) => tabs.open_in_background_at(next.folder, name),
+                        None => tabs.open_path_in_background(next.folder),
+                    }
+                }
+                tabs
+            }
+            None => match &opened {
+                Some(kept) => Tabs::from_kept(kept),
+                None => Tabs::new(path),
+            },
+        };
         let mut shell = Shell {
-            tabs: Tabs::new(path),
+            tabs,
+            kept,
+            kept_written: opened,
+            kept_waiting: false,
             watches: Arc::new(Watches::new()),
             index: None,
             generated: args.rows,
@@ -629,6 +738,8 @@ impl Shell {
             focus,
             files: Files::default(),
             panels: Panels::default(),
+            menu: None,
+            settings: Settings::default(),
             stage: Stage::default(),
             wide: Wide::default(),
             travel: Travel::default(),
@@ -691,6 +802,18 @@ impl Shell {
             shell.cache_home = shell.tabs.active().path().join(".cache");
         }
         shell.trim_previews(cx);
+        shell.tabs.set_show_hidden(settings::hidden());
+        shell.panels.updates.off = settings::updates_off();
+        if args.start.refused {
+            shell.say(crate::default_app::NOT_HERE, cx);
+        }
+        // Before the first frame, for "Like the system", and on every change.
+        theme::set_system_light(light_appearance(window.appearance()));
+        cx.observe_window_appearance(window, |_, window, cx| {
+            theme::set_system_light(light_appearance(window.appearance()));
+            cx.notify();
+        })
+        .detach();
         // Not while measuring, and not for made-up files.
         let measuring =
             args.bench_scroll || args.bench_stage || args.bench_open || args.bench_select;
@@ -710,6 +833,13 @@ impl Shell {
                 .update(cx, |this, cx| this.may_close(cx))
                 .unwrap_or(true)
         });
+        // The menu does not stay over a window that is left.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.close_menu(cx);
+            }
+        })
+        .detach();
         shell.read_mounts(cx);
         shell.read_cut_off(cx);
         shell.start_reads(window, cx);
@@ -902,6 +1032,7 @@ impl Shell {
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
                         // The current place too: it ends a search.
+                        this.close_settings(cx);
                         let path = here.clone();
                         this.change(window, cx, |tabs| {
                             if tabs.active().path() != path {
@@ -935,23 +1066,6 @@ impl Shell {
             column = column.child(self.drop_target(row, target, false, cx));
         }
         let in_trash = self.in_trash();
-        let go = if theme::is_light() {
-            "Go dark"
-        } else {
-            "Go light"
-        };
-        let switch = div()
-            .id("theme")
-            .min_h(px(28.))
-            .flex()
-            .items_center()
-            .text_color(rgb(theme::now().dim))
-            .hover(|d| d.text_color(rgb(theme::now().text)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.switch_theme(cx)),
-            )
-            .child(go);
         let column = column.child(
             div()
                 .id("trash-place")
@@ -973,43 +1087,26 @@ impl Shell {
                 )
                 .child("Trash"),
         );
-        let updates = &self.panels.updates;
-        let look = updates.source.as_ref().map(|_| {
-            div()
-                .id("look-for-versions")
-                .min_h(px(28.))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .text_color(rgb(theme::now().dim))
-                .hover(|d| d.text_color(rgb(theme::now().text)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.switch_updates(cx)),
-                )
-                .child("Look for new versions")
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .child(if updates.off { "Off" } else { "On" }),
-                )
-        });
+        let open = self.settings_open();
+        let settings = div()
+            .id("settings-place")
+            .min_h(px(28.))
+            .flex()
+            .items_center()
+            .text_color(rgb(if open {
+                theme::now().text
+            } else {
+                theme::now().dim
+            }))
+            .when(open, |d| d.font_weight(FontWeight::BOLD))
+            .hover(|d| d.text_color(rgb(theme::now().text)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.switch_settings(window, cx)),
+            )
+            .child("Settings");
         // At the bottom, or below the places where they fill the column.
-        column.child(
-            div()
-                .mt_auto()
-                .pt(px(16.))
-                .flex_shrink_0()
-                .children(look)
-                .child(switch),
-        )
-    }
-
-    /// Draws everything in the other theme and keeps that choice.
-    fn switch_theme(&mut self, cx: &mut Context<Self>) {
-        theme::set_light(!theme::is_light());
-        cx.background_spawn(async { theme::keep() }).detach();
-        cx.notify();
+        column.child(div().mt_auto().pt(px(16.)).flex_shrink_0().child(settings))
     }
 
     /// Reads, off the UI thread, every folder the tabs have asked for, and then
@@ -1914,7 +2011,7 @@ impl Shell {
             )
     }
 
-    /// Over a video: the frame under the pointer, a line that shows where that
+    /// Over a video: the frame last dragged to, a line that shows where that
     /// is, and the time there or else the length.
     fn video_view(&self, area: gpui::Div, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let scale = window.scale_factor();
@@ -1922,20 +2019,6 @@ impl Shell {
             .stage
             .frame()
             .map(|frame| picture_view(frame, scale).absolute().inset_0());
-        let pointer = cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-            let width = this.stage_size(window).0;
-            // The stage ends at the window's right edge.
-            let left = f32::from(window.viewport_size().width) - width;
-            let across = (f32::from(event.position.x) - left) / width;
-            if this.stage.point(Some(across)) {
-                cx.notify();
-            }
-        });
-        let left = cx.listener(|this, over: &bool, _, cx| {
-            if !over && this.stage.point(None) {
-                cx.notify();
-            }
-        });
         let across = self.stage.pointed();
         let line = across.map(|across| {
             div()
@@ -1956,14 +2039,7 @@ impl Shell {
         area.children(frame)
             .children(time.map(corner))
             .children(line.filter(|_| self.stage.length().is_some()))
-            .child(
-                div()
-                    .id("video")
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_move(pointer)
-                    .on_hover(left),
-            )
+            .child(scrub_zone(cx.entity()))
     }
 
     /// What a folder tile without a frame shows: its pictures, or else how
@@ -2530,7 +2606,9 @@ impl Shell {
                     }),
             );
         }
-        area = area.children(self.properties_view(cx));
+        area = area
+            .children(self.properties_view(cx))
+            .children(self.settings_view(cx));
         area.child(
             div()
                 // A group of its own, so that it gets a hitbox to be styled by.
@@ -2616,9 +2694,15 @@ impl Shell {
         self.leave_trash();
         self.end_rename(window, cx);
         self.save_scroll();
+        let visit = self.tabs.active().visit();
         change(&mut self.tabs);
+        // Another folder or tab is what the user wants to see.
+        if self.tabs.active().visit() != visit {
+            self.close_settings(cx);
+        }
         self.put_scroll();
         self.start_reads(window, cx);
+        self.note_kept(cx);
         cx.notify();
     }
 
@@ -2627,6 +2711,57 @@ impl Shell {
         self.change(window, cx, |tabs| last = tabs.close(ix));
         if last {
             self.close_window(window, cx);
+        }
+    }
+
+    /// Writes the kept tabs soon after they change, at most once a second.
+    /// Nothing for a window that does not keep them.
+    fn note_kept(&mut self, cx: &mut Context<Self>) {
+        let Some(owner) = self.kept.clone() else {
+            return;
+        };
+        let tabs = self.tabs.kept();
+        if self.kept_written.as_ref() == Some(&tabs) || self.kept_waiting {
+            return;
+        }
+        self.kept_waiting = true;
+        // The number is given when the tabs are taken, not when they land.
+        let ask = owner.ask();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(KEPT_EVERY).await;
+            let written = tabs.clone();
+            let write = cx.background_spawn(async move { owner.store(&written, ask) });
+            let done = write.await;
+            this.update(cx, |this, cx| {
+                this.kept_waiting = false;
+                match done {
+                    Ok(true) => this.kept_written = Some(tabs),
+                    Ok(false) => {}
+                    Err(error) => {
+                        log::error!("kept tabs: {error}");
+                        this.kept_written = Some(tabs);
+                    }
+                }
+                this.note_kept(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Writes the kept tabs at once, for a window that is closing.
+    fn flush_kept(&mut self) {
+        let Some(owner) = self.kept.clone() else {
+            return;
+        };
+        let tabs = self.tabs.kept();
+        if self.kept_written.as_ref() == Some(&tabs) {
+            return;
+        }
+        let ask = owner.ask();
+        match owner.store(&tabs, ask) {
+            Ok(_) => self.kept_written = Some(tabs),
+            Err(error) => log::error!("kept tabs: {error}"),
         }
     }
 
@@ -2700,6 +2835,7 @@ impl Shell {
         match command {
             Command::Move(motion, extend) => self.travel_to(motion, extend, cx),
             Command::SelectAll => {
+                self.close_settings(cx);
                 self.tabs.select_all();
                 cx.notify();
             }
@@ -2719,6 +2855,14 @@ impl Shell {
                 tabs.forward();
             }),
             Command::NewTab => self.change(window, cx, Tabs::duplicate),
+            Command::ReopenTab => {
+                // Nothing closed to open: nothing happens.
+                if self.tabs.can_reopen() {
+                    self.change(window, cx, |tabs| {
+                        tabs.reopen();
+                    });
+                }
+            }
             Command::CloseTab => self.close_tab(self.tabs.active_index(), window, cx),
             Command::NextTab => self.change(window, cx, |tabs| tabs.cycle(1)),
             Command::PreviousTab => self.change(window, cx, |tabs| tabs.cycle(-1)),
@@ -2740,6 +2884,7 @@ impl Shell {
             Command::Undo => self.travel(To::Undo, None, Default::default(), window, cx),
             Command::Redo => self.travel(To::Redo, None, Default::default(), window, cx),
             Command::Properties => self.switch_properties(cx),
+            Command::Menu => self.menu_from_keys(cx),
         }
     }
 
@@ -2751,6 +2896,16 @@ impl Shell {
             if key == "escape" {
                 self.stay_open(cx);
             }
+            cx.stop_propagation();
+            return;
+        }
+        if self.menu.is_some() {
+            self.menu_key(key, event.is_held, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Ctrl+comma, and the keys of the Settings panel while it is open.
+        if self.settings_key(key, held, event.is_held, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -2954,6 +3109,7 @@ impl Shell {
                     }
                     // Used where it is: do not move it later.
                     this.shown = Some(visit);
+                    this.close_settings(cx);
                     if event.modifiers.control {
                         this.tabs.toggle(ix);
                     } else if event.modifiers.shift {
@@ -2979,6 +3135,19 @@ impl Shell {
                     let tab = this.tabs.active();
                     if let Some(ix) = tab.index_of(id).filter(|_| tab.visit() == visit) {
                         this.change(window, cx, |tabs| tabs.open_in_background(ix));
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    // Not on to the empty space behind.
+                    cx.stop_propagation();
+                    let tab = this.tabs.active();
+                    if let Some(ix) = tab.index_of(id).filter(|_| tab.visit() == visit) {
+                        let at = event.position;
+                        this.close_settings(cx);
+                        this.menu_on_row(ix, (f32::from(at.x), f32::from(at.y)), cx);
                     }
                 }),
             )
@@ -3295,6 +3464,8 @@ impl Render for Shell {
         self.restore_scroll();
         self.sync_files(window, cx);
         self.sync_looks(window, cx);
+        self.sync_menu();
+        self.sync_settings(window, cx);
         self.sync_properties(cx);
         // A folder that was left gets no more small versions made.
         self.warm.open(self.tabs.active().visit());
@@ -3349,7 +3520,16 @@ impl Render for Shell {
         let forward = cx.listener(|this, _: &MouseDownEvent, window, cx| {
             this.run(Command::Forward, window, cx);
         });
-        let column = div().id("column").flex_1().min_h_0().child(list);
+        let empty_space = cx.listener(|this, event: &MouseDownEvent, _, cx| {
+            let at = event.position;
+            this.menu_on_space((f32::from(at.x), f32::from(at.y)), cx);
+        });
+        let column = div()
+            .id("column")
+            .flex_1()
+            .min_h_0()
+            .on_mouse_down(MouseButton::Right, empty_space)
+            .child(list);
         let column = if results || self.generated.is_some() || self.in_trash() {
             column
         } else {
@@ -3453,7 +3633,7 @@ impl Render for Shell {
                         .map(|d| {
                             if let Some(duel) = self.duel_stage(window, cx) {
                                 d.child(duel)
-                            } else if let Some(trash) = self.trash_stage() {
+                            } else if let Some(trash) = self.trash_stage(cx) {
                                 d.child(trash)
                             } else {
                                 d.child(self.stage_area(window, cx))
@@ -3464,6 +3644,7 @@ impl Render for Shell {
             .children(self.strip_view(cx))
             .children(self.drag_line(window))
             .children(self.close_question(cx))
+            .children(self.menu_view(window, cx))
             // Last, so that it lies over everything.
             .when(resizable, |d| d.child(frame::resize_zone()))
     }
@@ -3556,6 +3737,7 @@ mod tests {
         assert_eq!(ctrl("h", false), Some(Command::ToggleHidden));
         assert_eq!(ctrl("f", false), Some(Command::Search));
         assert_eq!(ctrl("t", false), Some(Command::NewTab));
+        assert_eq!(ctrl("t", true), Some(Command::ReopenTab));
         assert_eq!(ctrl("w", false), Some(Command::CloseTab));
         assert_eq!(ctrl("tab", false), Some(Command::NextTab));
         assert_eq!(ctrl("tab", true), Some(Command::PreviousTab));

@@ -15,6 +15,7 @@ use rustix::io::Errno;
 
 use super::fs::{self as ops, Op, inject, remove_moved_source};
 use super::*;
+use crate::lock::Locked;
 
 /// A folder of the test's own, removed with it.
 pub(super) struct Temp(PathBuf);
@@ -697,14 +698,29 @@ fn leftovers_of_a_dead_process_are_listed_and_kept() {
     fs::write(t.at(".spine-0123456789abcdef.part"), "half").unwrap();
     fs::write(t.at("other.part"), "theirs").unwrap();
     let held = t.at(".spine-fedcba9876543210.part");
-    let file = File::create(&held).unwrap();
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let file = Locked::new(File::create(&held).unwrap());
+    rustix::fs::flock(&*file, rustix::fs::FlockOperation::LockExclusive).unwrap();
     assert_eq!(
         ops::leftovers(&t.0).unwrap(),
         [t.at(".spine-0123456789abcdef.part")]
     );
     drop(file);
     assert_eq!(ops::leftovers(&t.0).unwrap().len(), 2);
+}
+
+#[test]
+fn lock_ends_of_a_copy_once_it_has_its_name() {
+    let t = Temp::new();
+    let (mut copy, mut held) = (None, false);
+    let out = ops::place_new(&t.at("new"), &Control::default(), |file| {
+        copy = Some(file.try_clone()?);
+        held = ops::leftovers(&t.0)?.is_empty();
+        Ok(())
+    });
+    assert!(out.error.is_none() && held, "{out:?}");
+    let other = File::open(t.at("new")).unwrap();
+    rustix::fs::flock(&other, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    drop(copy);
 }
 
 /// An access control list is an attribute too, and must arrive with the file.
@@ -780,7 +796,7 @@ fn only_ops_the_caches_and_tests_change_files() {
     ];
     // Spine's own files.
     const CACHES: [&str; 3] = ["preview_cache.rs", "index/store.rs", "log_file.rs"];
-    const ALLOWED: [(&str, &str); 18] = [
+    const ALLOWED: [(&str, &str); 27] = [
         // Spine's own program, the one kept before it, the folder beside them
         // in which a new one is checked, and the updater's state files.
         ("update.rs", "DirBuilder::"),
@@ -796,6 +812,18 @@ fn only_ops_the_caches_and_tests_change_files() {
         ("theme.rs", "DirBuilder::"),
         ("theme.rs", "fs::write"),
         ("theme.rs", "fs::rename"),
+        // Spine's own menu entry, written anew beside its place when asked to
+        // be the default, and its note of the program folders opened in before.
+        ("default_app.rs", "File::create"),
+        ("default_app.rs", "fs::rename"),
+        ("default_app.rs", "remove_file"),
+        ("default_app.rs", "set_permissions"),
+        // Spine's own file of the open tabs and its lock, in its state folder.
+        ("kept_tabs.rs", "DirBuilder::"),
+        ("kept_tabs.rs", "File::options"),
+        ("kept_tabs.rs", "OpenOptions"),
+        ("kept_tabs.rs", "fs::rename"),
+        ("kept_tabs.rs", "remove_file"),
         // The sample folder of `--sample`, which it made itself.
         ("dnd.rs", "fs::write"),
         ("dnd.rs", "remove_dir"),
@@ -839,7 +867,8 @@ fn only_ops_the_caches_and_tests_change_files() {
                 && ["rename", "write", "copy", "symlink"]
                     .iter()
                     .any(|word| line.contains(word));
-            if ALLOWED.contains(&(name, "OpenOptions")) {
+            // Not the kept tabs: that file and its lock are written.
+            if ALLOWED.contains(&(name, "OpenOptions")) && name != "kept_tabs.rs" {
                 hit |= [".write(", ".append(", ".create", ".truncate("]
                     .iter()
                     .any(|word| line.contains(word));

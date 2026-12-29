@@ -14,6 +14,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,12 @@ const SMALL: u64 = 4096;
 const LARGEST_SIGNATURE: u64 = 16 << 10;
 const LARGEST_ARCHIVE: u64 = 200 << 20;
 const LARGEST_PROGRAM: u64 = 500 << 20;
+/// The archive is given up when fewer bytes than this arrive in a second, for
+/// `STALL` seconds.
+const SLOWEST: u32 = 1024;
+const STALL: u32 = 60;
+/// The most seconds the whole archive may take.
+const LONGEST: u32 = 6 * 60 * 60;
 const DAY: u64 = 24 * 60 * 60;
 const LATER: u64 = 7 * DAY;
 /// How long the new program may take to say its version.
@@ -78,7 +85,6 @@ const NOT_AS_SIGNED: &str = "the download is not the signed one";
 const NOT_UNPACKED: &str = "the download could not be unpacked";
 const NOT_STARTED: &str = "the new program does not start";
 const NOT_WRITTEN: &str = "the new program could not be written";
-const BUSY: &str = "wait until the files are done";
 const CHANGED: &str = "Spine was already replaced; start it again";
 const NONE_BEFORE: &str = "there is no version before this one";
 
@@ -87,6 +93,10 @@ pub struct Source {
     feed: String,
     key: String,
     curl: PathBuf,
+    /// The seconds the archive may stall; a test takes fewer.
+    stall: u32,
+    /// The bytes of the archive that have arrived.
+    arrived: AtomicU64,
     /// The new program is written to `/dev/full`.
     #[cfg(test)]
     full_disk: bool,
@@ -99,6 +109,8 @@ impl Source {
             feed: feed.trim_end_matches('/').to_string(),
             key: key.to_string(),
             curl: "/usr/bin/curl".into(),
+            stall: STALL,
+            arrived: AtomicU64::new(0),
             #[cfg(test)]
             full_disk: false,
         })
@@ -123,6 +135,11 @@ impl Source {
         self.curl.is_file()
     }
 
+    /// How much of the archive [`prepare`] has downloaded so far.
+    pub fn arrived(&self) -> u64 {
+        self.arrived.load(Ordering::Relaxed)
+    }
+
     /// The page that says what is new in `version`.
     pub fn page(&self, version: Version) -> String {
         match self.feed.strip_suffix("/latest/download") {
@@ -132,12 +149,14 @@ impl Source {
     }
 
     /// Writes what is at `name` below the address to `out`, at most `limit`
-    /// bytes of it.
+    /// bytes of it, in at most `seconds`. With `stall` it is given up sooner
+    /// if it stays below `SLOWEST` for that many seconds.
     fn fetch(
         &self,
         name: &str,
         limit: u64,
         seconds: u32,
+        stall: Option<u32>,
         out: &mut impl Write,
     ) -> Result<(), Failure> {
         let url = format!("{}/{name}", self.feed);
@@ -156,6 +175,13 @@ impl Source {
             .arg(seconds.to_string())
             .arg("--max-filesize")
             .arg(limit.to_string());
+        if let Some(stall) = stall {
+            command
+                .arg("--speed-limit")
+                .arg(SLOWEST.to_string())
+                .arg("--speed-time")
+                .arg(stall.to_string());
+        }
         if local {
             command.args(["--noproxy", "127.0.0.1"]);
         }
@@ -198,6 +224,24 @@ fn copy(from: impl Read, to: &mut impl Write, limit: u64) -> io::Result<()> {
     to.flush()
 }
 
+/// Writes to `to` and counts what got there.
+struct Counted<'a, W> {
+    to: W,
+    count: &'a AtomicU64,
+}
+
+impl<W: Write> Write for Counted<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.to.write(bytes)?;
+        self.count.fetch_add(written as u64, Ordering::Relaxed);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.to.flush()
+    }
+}
+
 fn stop(child: &mut Child) {
     // Either fails only if it has ended.
     let _ = child.kill();
@@ -235,6 +279,17 @@ pub struct Offer {
 }
 
 impl Offer {
+    /// What the notice says while `arrived` bytes of the archive are there.
+    pub fn downloading(&self, arrived: u64) -> String {
+        const MB: u64 = 1_000_000;
+        format!(
+            "Downloading Spine {}… {} of {} MB",
+            self.version,
+            arrived / MB,
+            self.size.div_ceil(MB)
+        )
+    }
+
     fn parse(manifest: &str) -> Option<Offer> {
         let value = |key: &str| {
             manifest
@@ -283,7 +338,7 @@ fn offered(
 /// What is kept in the state folder between runs.
 #[derive(Default, Debug, PartialEq)]
 pub struct Kept {
-    /// "Look for new versions" is switched off.
+    /// The daily look for new versions is switched off.
     pub off: bool,
     /// When the newest release was last asked for.
     checked: u64,
@@ -392,15 +447,35 @@ fn write_state(state: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
 
 /// Asks for the newest manifest and its signature, and keeps both if the
 /// signature is right.
-fn ask(source: &Source, state: &Path, ours: &str) -> Result<(), Failure> {
+fn ask(source: &Source, state: &Path, ours: &str) -> Result<Option<Offer>, Failure> {
+    // "Check now" and the daily look would write the same files.
+    static WRITING: Mutex<()> = Mutex::new(());
     let signature_name = format!("{MANIFEST}.minisig");
     let (mut manifest, mut signature) = (Vec::new(), Vec::new());
-    source.fetch(MANIFEST, SMALL, 60, &mut manifest)?;
-    source.fetch(&signature_name, LARGEST_SIGNATURE, 60, &mut signature)?;
-    offered(&source.key, &manifest, &signature, ours)?;
+    source.fetch(MANIFEST, SMALL, 60, None, &mut manifest)?;
+    source.fetch(&signature_name, LARGEST_SIGNATURE, 60, None, &mut signature)?;
+    let offer = offered(&source.key, &manifest, &signature, ours)?;
+    let _one = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     write_state(state, MANIFEST, &manifest)
         .and_then(|()| write_state(state, &signature_name, &signature))
-        .map_err(|error| Failure::new(NOT_ASKED, error))
+        .map_err(|error| Failure::new(NOT_ASKED, error))?;
+    Ok(offer)
+}
+
+/// "Check now": asks at once, whether the daily look is switched off or was
+/// already made. A newer version that was put off is told of again.
+pub fn check_now(
+    source: &Source,
+    state: &Path,
+    ours: &str,
+    now: u64,
+) -> Result<Option<Offer>, Failure> {
+    Kept::change(state, |kept| kept.checked = now);
+    let offer = ask(source, state, ours)?;
+    if offer.is_some() {
+        Kept::change(state, |kept| kept.later = None);
+    }
+    Ok(offer)
 }
 
 /// The newer version to tell of, asking for it if a day has passed. What was
@@ -478,6 +553,7 @@ impl Program {
 }
 
 /// A folder beside the program, removed when dropped.
+#[derive(Debug)]
 struct Staging(PathBuf);
 
 impl Staging {
@@ -517,6 +593,7 @@ impl Drop for Staging {
 }
 
 /// A new program that was checked and is ready to take the old one's place.
+#[derive(Debug)]
 pub struct Staged {
     folder: Staging,
     program: Program,
@@ -528,7 +605,13 @@ pub fn prepare(source: &Source, offer: &Offer, program: &Program) -> Result<Stag
     let folder = Staging::new(&program.path).map_err(written)?;
     let archive = folder.0.join("archive");
     let mut file = File::create_new(&archive).map_err(written)?;
-    source.fetch(&offer.file, offer.size, 900, &mut file)?;
+    source.arrived.store(0, Ordering::Relaxed);
+    let counted = &mut Counted {
+        to: &mut file,
+        count: &source.arrived,
+    };
+    let stall = Some(source.stall);
+    source.fetch(&offer.file, offer.size, LONGEST, stall, counted)?;
     file.sync_all().map_err(written)?;
     let size = file.metadata().map_err(written)?.len();
     if size != offer.size {
@@ -684,10 +767,11 @@ fn starts(program: &Path, version: Version) -> Result<(), Failure> {
 
 impl Staged {
     /// Keeps the old program as `spine.previous` and renames the new one over
-    /// it. `idle` says that no step is running.
-    pub fn swap(self, idle: bool) -> Result<(), Failure> {
+    /// it. `idle` says that no step is running; while one is, the download is
+    /// handed back to be swapped in later.
+    pub fn swap(self, idle: bool) -> Result<Option<Staged>, Failure> {
         if !idle {
-            return Err(Failure::new(BUSY, "a step is running"));
+            return Ok(Some(self));
         }
         let Staged { folder, program } = self;
         if identity(&program.path) != Some(program.identity) {
@@ -699,7 +783,7 @@ impl Staged {
         fs::rename(&old, program.previous()).map_err(written)?;
         fs::rename(folder.0.join("spine"), &program.path).map_err(written)?;
         sync_folder(&program.path);
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -835,10 +919,22 @@ mod tests {
 
     type Answers = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
+    /// How an answer that is not sent at once goes out.
+    #[derive(Clone, Copy)]
+    enum Pace {
+        /// 400 bytes every 100 ms, about 4,000 a second.
+        Trickle,
+        /// All but the last 100 bytes, then nothing.
+        Stall,
+    }
+
+    type Paces = Arc<Mutex<HashMap<String, Pace>>>;
+
     /// A server on this PC that says what it is told, and notes what it hears.
     struct Server {
         address: String,
         answers: Answers,
+        paces: Paces,
         heard: Arc<Mutex<Vec<String>>>,
     }
 
@@ -847,8 +943,10 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = format!("http://{}", listener.local_addr().unwrap());
             let answers = Answers::default();
+            let paces = Paces::default();
             let heard = Arc::new(Mutex::new(Vec::new()));
             let (told, noted) = (answers.clone(), heard.clone());
+            let paced = paces.clone();
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let mut stream = stream.unwrap();
@@ -865,12 +963,30 @@ mod tests {
                     let answer =
                         answer.unwrap_or_else(|| b"HTTP/1.1 404 Not Found\r\n\r\n".to_vec());
                     // The client may have hung up.
-                    let _ = stream.write_all(&answer);
+                    let pace = paced.lock().unwrap().get(path).copied();
+                    match pace {
+                        None => {
+                            let _ = stream.write_all(&answer);
+                        }
+                        Some(Pace::Trickle) => {
+                            for part in answer.chunks(400) {
+                                if stream.write_all(part).is_err() {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                        Some(Pace::Stall) => {
+                            let _ = stream.write_all(&answer[..answer.len() - 100]);
+                            std::thread::sleep(Duration::from_secs(30));
+                        }
+                    }
                 }
             });
             Server {
                 address,
                 answers,
+                paces,
                 heard,
             }
         }
@@ -885,6 +1001,10 @@ mod tests {
                 body.len()
             );
             self.answer(name, [head.as_bytes(), body].concat());
+        }
+
+        fn pace(&self, name: &str, pace: Pace) {
+            self.paces.lock().unwrap().insert(format!("/{name}"), pace);
         }
 
         fn heard(&self) -> Vec<String> {
@@ -980,7 +1100,9 @@ mod tests {
         fn install(&self) -> Result<(), Failure> {
             let offer = self.check().expect("an offer");
             let program = Program::installed(&self.program).expect("installed");
-            prepare(&self.source, &offer, &program)?.swap(true)
+            prepare(&self.source, &offer, &program)?
+                .swap(true)
+                .map(drop)
         }
 
         /// The names beside the program.
@@ -1187,6 +1309,65 @@ mod tests {
         world.refused(NOT_DOWNLOADED);
     }
 
+    /// A program whose archive takes a few seconds to trickle in: the
+    /// comment after it does not pack well.
+    fn long_program() -> String {
+        let mut program = format!("{NEW}exit 0\n");
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..2048 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            program.push_str(&format!("#{x:016x}\n"));
+        }
+        program
+    }
+
+    #[test]
+    fn update_slow_but_steady_download_goes_through() {
+        let mut world = World::new();
+        let program = long_program();
+        let archive = world.archive(&program);
+        // At 4,000 bytes a second this is more than the stall time.
+        assert!(archive.len() > 12_000, "{}", archive.len());
+        world.release("0.2.0", &archive);
+        world.server.pace(ARCHIVE, Pace::Trickle);
+        world.source.stall = 2;
+        world.install().unwrap();
+        assert_eq!(fs::read_to_string(&world.program).unwrap(), program);
+        assert_eq!(world.source.arrived(), archive.len() as u64);
+    }
+
+    #[test]
+    fn update_slow_download_that_stalls_is_given_up() {
+        let mut world = World::new();
+        world.server.pace(ARCHIVE, Pace::Stall);
+        world.source.stall = 2;
+        let failure = world.refused(NOT_DOWNLOADED);
+        // curl's "operation too slow", not the server hanging up.
+        assert!(failure.reason.contains("(28)"), "{failure:?}");
+    }
+
+    #[test]
+    fn update_slow_download_is_kept_while_a_step_runs() {
+        let mut world = World::new();
+        let program = long_program();
+        world.release("0.2.0", &world.archive(&program));
+        world.server.pace(ARCHIVE, Pace::Trickle);
+        world.source.stall = 2;
+        let offer = world.check().unwrap();
+        let installed = Program::installed(&world.program).unwrap();
+        let staged = prepare(&world.source, &offer, &installed).unwrap();
+        // A step runs: nothing is installed, and nothing is thrown away.
+        let kept = staged.swap(false).unwrap().expect("kept");
+        assert_eq!(fs::read_to_string(&world.program).unwrap(), OLD);
+        let requests = world.server.heard().len();
+        // The last step ends.
+        assert!(kept.swap(true).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&world.program).unwrap(), program);
+        assert_eq!(world.server.heard().len(), requests);
+    }
+
     #[test]
     fn update_redirect_to_http_is_refused() {
         let world = World::new();
@@ -1360,7 +1541,10 @@ mod tests {
         let offer = world.check().unwrap();
         let program = Program::installed(&world.program).unwrap();
         let staged = prepare(&world.source, &offer, &program).unwrap();
-        assert_eq!(staged.swap(false).unwrap_err().plain, BUSY);
+        let kept = staged.swap(false).unwrap();
+        assert!(kept.is_some());
+        // Closing Spine before the steps end: nothing is installed or left.
+        drop(kept);
         world.untouched();
     }
 
@@ -1401,6 +1585,41 @@ mod tests {
         world.release("0.3.0", &world.archive(NEW));
         Kept::put_off(&world.state, offer.version, NOW + 10 * DAY);
         assert_eq!(at(NOW + 10 * DAY).unwrap().version, Version(0, 3, 0));
+    }
+
+    #[test]
+    fn settings_check_now_works_with_the_daily_look_off() {
+        let world = World::new();
+        Kept::switch(&world.state, true);
+        assert!(Kept::load(&world.state).off);
+        assert_eq!(world.check(), None);
+        let found = check_now(&world.source, &world.state, "0.1.0", NOW).unwrap();
+        assert_eq!(found.unwrap().version, Version(0, 2, 0));
+        // The switch is still off.
+        assert!(Kept::load(&world.state).off);
+    }
+
+    #[test]
+    fn settings_check_now_asks_again_and_ends_a_later() {
+        let world = World::new();
+        let offer = world.check().unwrap();
+        Kept::put_off(&world.state, offer.version, NOW);
+        assert_eq!(world.check(), None);
+        world.release("0.3.0", &world.archive(NEW));
+        // The same day, and the newest there is.
+        let found = check_now(&world.source, &world.state, "0.1.0", NOW).unwrap();
+        assert_eq!(found.unwrap().version, Version(0, 3, 0));
+        assert_eq!(Kept::load(&world.state).later, None);
+        let newest = check_now(&world.source, &world.state, "0.3.0", NOW).unwrap();
+        assert_eq!(newest, None);
+    }
+
+    #[test]
+    fn settings_check_now_says_why_it_failed() {
+        let world = World::new();
+        world.server.serve(&format!("{MANIFEST}.minisig"), b"junk");
+        let failure = check_now(&world.source, &world.state, "0.1.0", NOW).unwrap_err();
+        assert_eq!(failure.plain, NOT_SIGNED);
     }
 
     #[test]

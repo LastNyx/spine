@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{Index, store, walk};
+use crate::lock::Locked;
 use crate::places;
 
 /// From the start of Spine to the first refresh.
@@ -170,7 +171,7 @@ pub struct Library {
     /// The mounted drives.
     drives: Mutex<HashSet<PathBuf>>,
     /// While this process is the one that refreshes.
-    owner: Mutex<Option<File>>,
+    owner: Mutex<Option<Locked>>,
     /// The file as last read: its inode and time.
     read: Mutex<Option<(u64, i64, i64)>>,
     /// What has been applied while a walk runs, to apply to its result too.

@@ -20,6 +20,7 @@ use rustix::io::Errno;
 use super::trash::{Trash, take_back};
 use super::undo::Why;
 use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
+use crate::lock::Locked;
 
 /// Bytes between two looks at pause and cancel.
 const CHUNK: u64 = 4 << 20;
@@ -281,7 +282,8 @@ fn write_file(
         .map_err(failed("create a file in", parent(target)))?;
     // Held while we live, so that `leftovers` passes over it. Some
     // filesystems have no locks, and the file is as good without.
-    let _ = rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive);
+    let file = Locked::new(file);
+    let _ = rustix::fs::flock(&*file, FlockOperation::NonBlockingLockExclusive);
     let filled = fill(&file, &temp, &mut out.problems).and_then(|keep| {
         if keep {
             gate(Op::Sync, &temp)
@@ -1093,7 +1095,8 @@ pub fn leftovers(folder: &Path) -> io::Result<Vec<PathBuf>> {
                 .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
                 .open(entry.path())
                 .is_ok_and(|file| {
-                    rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive)
+                    let file = Locked::new(file);
+                    rustix::fs::flock(&*file, FlockOperation::NonBlockingLockExclusive)
                         == Err(Errno::WOULDBLOCK)
                 });
         if !held {

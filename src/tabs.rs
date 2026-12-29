@@ -10,6 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::kept_tabs::Kept;
 use crate::listing::{self, Key, Listing, Order, Row, Stat};
 use crate::reader::{Ticket, Update};
 use crate::selection::Selection;
@@ -97,6 +98,23 @@ impl Drop for Tab {
 }
 
 impl Tab {
+    fn new(place: Place) -> Tab {
+        Tab {
+            place,
+            back: Vec::new(),
+            forward: Vec::new(),
+            visit: 0,
+            rows: None,
+            selected: None,
+            cursor: None,
+            count: 0,
+            tally: Tally::default(),
+            revision: 0,
+            ticket: Arc::default(),
+            hold: false,
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.place.path
     }
@@ -336,19 +354,43 @@ pub struct Tabs {
     /// One sort and one hidden setting for the whole window.
     order: Order,
     show_hidden: bool,
+    /// Tabs closed this run, each with the index it had, the last closed last.
+    closed: Vec<(usize, Tab)>,
 }
+
+/// How many closed tabs Ctrl+Shift+T can open again.
+const REOPEN: usize = 20;
 
 impl Tabs {
     pub fn new(path: PathBuf) -> Self {
-        let mut tabs = Tabs {
+        let mut tabs = Tabs::empty();
+        tabs.insert(0, Place::new(path, None));
+        tabs
+    }
+
+    fn empty() -> Self {
+        Tabs {
             tabs: Vec::new(),
             active: 0,
             visits: 0,
             reads: Vec::new(),
             order: Order::default(),
             show_hidden: false,
-        };
-        tabs.insert(0, Place::new(path, None));
+            closed: Vec::new(),
+        }
+    }
+
+    /// The tabs a window was closed with: their folders in order, with the
+    /// same one in front. Only the tab in front is read at once; the others
+    /// are read when they are first shown.
+    pub fn from_kept(kept: &Kept) -> Self {
+        assert!(!kept.tabs.is_empty(), "kept tabs are never empty");
+        let mut tabs = Tabs::empty();
+        for path in &kept.tabs {
+            tabs.tabs.push(Tab::new(Place::new(path.clone(), None)));
+        }
+        tabs.active = kept.front.min(tabs.tabs.len() - 1);
+        tabs.arrive(tabs.active);
         tabs
     }
 
@@ -362,6 +404,19 @@ impl Tabs {
 
     pub fn active_index(&self) -> usize {
         self.active
+    }
+
+    /// The folder of every tab and which tab is in front: what the next plain
+    /// start opens.
+    pub fn kept(&self) -> Kept {
+        Kept {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|tab| tab.path().to_path_buf())
+                .collect(),
+            front: self.active,
+        }
     }
 
     pub fn active(&self) -> &Tab {
@@ -508,8 +563,24 @@ impl Tabs {
         self.view_active();
     }
 
+    /// Selects `name` once the active tab's folder is read. For a file Spine
+    /// is started with.
+    pub fn select_on_arrival(&mut self, name: OsString) {
+        self.active_mut().place.selection.only(name);
+    }
+
+    /// The stored choice, at the start and when it is made.
+    pub fn set_show_hidden(&mut self, show: bool) {
+        self.show_hidden = show;
+        self.view_active();
+    }
+
     /// Other tabs catch up when they are shown.
     fn view_active(&mut self) {
+        // A tab of a kept list that has not been shown yet is read now.
+        if self.tabs[self.active].visit == 0 {
+            self.arrive(self.active);
+        }
         let (order, show_hidden) = (self.order, self.show_hidden);
         self.active_mut().view(order, show_hidden);
     }
@@ -527,21 +598,7 @@ impl Tabs {
     }
 
     fn insert(&mut self, at: usize, place: Place) {
-        let tab = Tab {
-            place,
-            back: Vec::new(),
-            forward: Vec::new(),
-            visit: 0,
-            rows: None,
-            selected: None,
-            cursor: None,
-            count: 0,
-            tally: Tally::default(),
-            revision: 0,
-            ticket: Arc::default(),
-            hold: false,
-        };
-        self.tabs.insert(at, tab);
+        self.tabs.insert(at, Tab::new(place));
         self.arrive(at);
     }
 
@@ -796,7 +853,13 @@ impl Tabs {
             return true;
         }
         if ix < self.tabs.len() {
-            self.tabs.remove(ix);
+            let tab = self.tabs.remove(ix);
+            // Its read stops, and it waits to be opened again.
+            tab.ticket.stop();
+            if self.closed.len() == REOPEN {
+                self.closed.remove(0);
+            }
+            self.closed.push((ix, tab));
             // The right neighbour takes a closed active tab's index.
             if ix < self.active || self.active == self.tabs.len() {
                 self.active -= 1;
@@ -804,6 +867,25 @@ impl Tabs {
             self.view_active();
         }
         false
+    }
+
+    /// Whether Ctrl+Shift+T has a tab to open again.
+    pub fn can_reopen(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
+    /// Opens the tab closed last again, at the place it had, in front, as it
+    /// was. False when there is none to open.
+    pub fn reopen(&mut self) -> bool {
+        let Some((ix, tab)) = self.closed.pop() else {
+            return false;
+        };
+        let ix = ix.min(self.tabs.len());
+        self.tabs.insert(ix, tab);
+        self.active = ix;
+        self.arrive(ix);
+        self.view_active();
+        true
     }
 }
 

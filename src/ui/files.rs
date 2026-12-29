@@ -15,6 +15,7 @@ use gpui::{
     Pixels, Point, SharedString, Stateful, Window, div, prelude::*, px, rgb,
 };
 
+use super::menu::Pasted;
 use super::{Mini, ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, folder_name, item_count};
 use crate::clash::Answers;
 use crate::clipboard::{Clipboard, Content as Found, Event};
@@ -249,6 +250,11 @@ impl Shell {
             return;
         }
         let items = self.selected_files();
+        self.hold(items, mode, cx);
+    }
+
+    /// Picks `items` up to be copied or moved.
+    pub(super) fn hold(&mut self, items: Vec<Item>, mode: Mode, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = items.iter().map(|item| item.path.clone()).collect();
         match self.files.shelf.hold(items, mode) {
             Some(list) => {
@@ -285,6 +291,31 @@ impl Shell {
         .detach();
     }
 
+    /// What a paste would find, as far as is known now. Another program's
+    /// files on the clipboard are asked for, and told to the menu later.
+    pub(super) fn paste_known(&mut self, cx: &mut Context<Self>) -> Pasted {
+        let held = self.files.shelf.held().map(|held| held.items.len());
+        let clipboard = self.files.clipboard.as_ref().filter(|it| it.on());
+        if clipboard.is_some_and(|clipboard| clipboard.read()) {
+            return Pasted::shelf(held);
+        }
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        match self.files.shelf.paste(text.as_deref()) {
+            None => Pasted::Nothing,
+            Some(Paste::Foreign(paths)) => Pasted::Files(paths.len()),
+            Some(Paste::Shelf(held)) => Pasted::Files(held.items.len()),
+        }
+    }
+
+    /// Selects `path` and opens the rename field on it, once it is listed.
+    pub(super) fn rename_once_listed(&mut self, path: PathBuf) {
+        self.files.select = Some(Select {
+            visit: self.tabs.active().visit(),
+            path,
+            rename: true,
+        });
+    }
+
     fn heard(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Taken { after } => {
@@ -295,6 +326,14 @@ impl Shell {
                 }
             }
             Event::Read(found) => {
+                let pasted = match &found {
+                    Found::Shelf => {
+                        Pasted::shelf(self.files.shelf.held().map(|held| held.items.len()))
+                    }
+                    Found::Files { paths, .. } => Pasted::Files(paths.len()),
+                    Found::Refused(_) | Found::Late => Pasted::Unknown,
+                };
+                self.menu_pasted(pasted, cx);
                 // Dropped if the view has moved on.
                 let visit = self.tabs.active().visit();
                 if let Some((asked, folder)) = self.files.pasting.take()
@@ -503,11 +542,17 @@ impl Shell {
                     this.files.polling = going;
                     if !going {
                         match this.files.closing {
-                            Closing::No => {}
+                            Closing::No => this.install_waiting(cx),
                             // Not answered: there is nothing left to ask about,
                             // and what the steps said is still to be read.
-                            Closing::Asked => this.stay_open(cx),
-                            Closing::Waiting | Closing::Cancelling => window.remove_window(),
+                            Closing::Asked => {
+                                this.stay_open(cx);
+                                this.install_waiting(cx);
+                            }
+                            Closing::Waiting | Closing::Cancelling => {
+                                this.flush_kept();
+                                window.remove_window();
+                            }
                         }
                     }
                     going
@@ -845,6 +890,15 @@ impl Shell {
             .into_iter()
             .map(|item| item.path)
             .collect();
+        self.trash_paths(paths, window, cx);
+    }
+
+    pub(super) fn trash_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(first) = paths.first() else {
             return;
         };
@@ -1173,6 +1227,8 @@ impl Shell {
     /// Whether the window may close now. If steps run, asks first.
     pub(super) fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.files.jobs.idle() {
+            // The tabs the window closes with are written before it goes.
+            self.flush_kept();
             return true;
         }
         if self.files.closing == Closing::No {

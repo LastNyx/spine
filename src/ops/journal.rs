@@ -23,6 +23,7 @@ use rustix::io::Errno;
 use super::fs::{Op, gate, leftovers, parent};
 use super::trash::encode;
 use super::{Change, Identity};
+use crate::lock::Locked;
 use crate::places;
 
 const EXTENSION: &str = "journal";
@@ -34,7 +35,7 @@ const KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 #[derive(Debug)]
 pub struct Journal {
     path: PathBuf,
-    file: File,
+    file: Locked,
     /// A write failed, which may have left half a line.
     torn: AtomicBool,
 }
@@ -91,12 +92,12 @@ impl Journal {
                     }
                     let journal = Journal {
                         path,
-                        file,
+                        file: Locked::new(file),
                         torn: AtomicBool::new(false),
                     };
                     // Waits out a start that is looking at it just now. Some
                     // filesystems have no locks, and the record is as good.
-                    let _ = flock(&journal.file, FlockOperation::LockExclusive);
+                    let _ = flock(&*journal.file, FlockOperation::LockExclusive);
                     journal.write(VERSION)?;
                     journal.file.sync_data()?;
                     return Ok(journal);
@@ -122,7 +123,7 @@ impl Journal {
 
     fn write(&self, line: &str) -> io::Result<()> {
         let start = if self.torn.load(SeqCst) { "\n" } else { "" };
-        let written = (&self.file).write_all(format!("{start}{line}").as_bytes());
+        let written = (&*self.file).write_all(format!("{start}{line}").as_bytes());
         self.torn.store(written.is_err(), SeqCst);
         written
     }
@@ -393,7 +394,7 @@ fn open(path: &Path, append: bool) -> io::Result<(File, Vec<u8>)> {
 /// The journals in `folder` that no running step holds, oldest first, each
 /// with its file, which is locked until dropped. One that cannot be read is
 /// passed over.
-fn journals(folder: &Path) -> io::Result<impl Iterator<Item = (PathBuf, File, Read)>> {
+fn journals(folder: &Path) -> io::Result<impl Iterator<Item = (PathBuf, Locked, Read)>> {
     let entries = match fs::read_dir(folder) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         entries => Some(entries?),
@@ -413,7 +414,8 @@ fn journals(folder: &Path) -> io::Result<impl Iterator<Item = (PathBuf, File, Re
             .open(&path)
             .and_then(|file| {
                 // Held by a running step, here or in another window.
-                let lock = flock(&file, FlockOperation::NonBlockingLockExclusive);
+                let file = Locked::new(file);
+                let lock = flock(&*file, FlockOperation::NonBlockingLockExclusive);
                 if lock == Err(Errno::WOULDBLOCK) {
                     return Ok(None);
                 }
@@ -421,7 +423,7 @@ fn journals(folder: &Path) -> io::Result<impl Iterator<Item = (PathBuf, File, Re
                 if !file.metadata()?.is_file() {
                     return Err(io::Error::other("not a file"));
                 }
-                (&file).read_to_end(&mut text)?;
+                (&*file).read_to_end(&mut text)?;
                 Ok(Some((file, Read::parse(&text))))
             });
         match opened {
@@ -840,4 +842,38 @@ pub fn read(path: &Path) -> io::Result<Vec<Record>> {
         .split_inclusive(|&b| b == b'\n')
         .filter_map(|line| parse(line.strip_suffix(b"\n")?))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::log_file::tests::Temp;
+
+    /// Whether a look at start gets a journal of `folder`.
+    fn free(folder: &Path) -> bool {
+        journals(folder).unwrap().next().is_some()
+    }
+
+    #[test]
+    fn lock_ends_of_a_journal_with_its_step() {
+        let temp = Temp::new("lock-step");
+        let journal = Journal::create(&temp.0).unwrap();
+        let copy = journal.file.try_clone().unwrap();
+        assert!(!free(&temp.0));
+        drop(journal);
+        assert!(free(&temp.0));
+        drop(copy);
+    }
+
+    #[test]
+    fn lock_ends_of_a_journal_after_the_look_at_start() {
+        let temp = Temp::new("lock-look");
+        drop(Journal::create(&temp.0).unwrap());
+        let (_, held, _) = journals(&temp.0).unwrap().next().unwrap();
+        let copy = held.try_clone().unwrap();
+        assert!(!free(&temp.0));
+        drop(held);
+        assert!(free(&temp.0));
+        drop(copy);
+    }
 }

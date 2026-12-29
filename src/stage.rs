@@ -298,8 +298,8 @@ pub struct Stage<T> {
     visit: u64,
     /// Its wait has been started.
     timed: bool,
-    /// The pointer has been over it, or it has been selected long enough: its
-    /// frames are wanted.
+    /// It has been pressed, or it has been selected long enough: its frames
+    /// are wanted.
     ripe: bool,
     /// Its frames, as far as they have arrived, each at its place.
     frames: Vec<Option<T>>,
@@ -307,8 +307,10 @@ pub struct Stage<T> {
     own: Vec<T>,
     /// Such pictures that are to be freed.
     spent: Vec<T>,
-    /// Where the pointer is over the video, from 0 to 1.
+    /// Where the video was last dragged to, from 0 to 1.
     across: Option<f32>,
+    /// The left button went down on the video and is still held.
+    dragging: bool,
     /// Not to be tried again while they stay wanted.
     failed: Vec<Picture>,
     /// Decodes and reads under way whose file has been touched since.
@@ -351,6 +353,7 @@ impl<T: Clone> Stage<T> {
             own: Vec::new(),
             spent: Vec::new(),
             across: None,
+            dragging: false,
             failed: Vec::new(),
             outdated: Vec::new(),
             outdated_reads: Vec::new(),
@@ -494,26 +497,42 @@ impl<T: Clone> Stage<T> {
             .filter(|_| is_video(&picture.path))
     }
 
-    /// Takes where the pointer is, from 0 at the left edge of the stage to 1
-    /// at the right, or `None` once it has left. True if that is elsewhere
-    /// than before. Over a video it asks for the frames.
-    pub fn point(&mut self, across: Option<f32>) -> bool {
-        let across = across
-            .filter(|_| self.film.is_some())
-            .map(|across| across.clamp(0.0, 1.0));
-        self.ripe |= across.is_some();
+    /// Takes a press of the left button on the video, from 0 at the left edge
+    /// of the stage to 1 at the right: it starts a drag and asks for the
+    /// frames. True if that place is another than before.
+    pub fn press(&mut self, across: f32) -> bool {
+        self.dragging = self.film.is_some();
+        self.ripe |= self.dragging;
+        self.drag(across, true)
+    }
+
+    /// Takes a move of the pointer, anywhere, and whether the left button is
+    /// held. Only a drag moves the place; a move without the button ends it,
+    /// also when its release was lost. True if the place is another than
+    /// before.
+    pub fn drag(&mut self, across: f32, held: bool) -> bool {
+        self.dragging &= held;
+        if !self.dragging {
+            return false;
+        }
+        let across = Some(across.clamp(0.0, 1.0));
         let changed = across != self.across;
         self.across = across;
         changed
     }
 
-    /// Where the pointer is over the video.
+    /// Takes that the button is up: the place stays.
+    pub fn release(&mut self) {
+        self.dragging = false;
+    }
+
+    /// Where the video was last dragged to.
     pub fn pointed(&self) -> Option<f32> {
         self.across
     }
 
     /// The frame to show over the video: of those there are, the nearest to
-    /// the pointer.
+    /// the place dragged to.
     pub fn frame(&self) -> Option<&T> {
         let last = video::FRAMES as usize - 1;
         let step = ((self.across? * video::FRAMES as f32) as usize).min(last);
@@ -715,7 +734,6 @@ impl<T: Clone> Stage<T> {
     /// Lets go of the pictures that are the target's alone.
     fn forget_own(&mut self) {
         self.framed = false;
-        self.across = None;
         self.spent.append(&mut self.own);
         self.spent.extend(self.frames.drain(..).flatten());
     }
@@ -732,6 +750,8 @@ impl<T: Clone> Stage<T> {
             self.visit += 1;
             self.timed = false;
             self.ripe = false;
+            self.across = None;
+            self.dragging = false;
         }
     }
 
@@ -1456,10 +1476,10 @@ mod tests {
         stage.finish(&picture(name), Small, answer).1
     }
 
-    /// Selects a video and puts the pointer over it: its frames are asked for.
-    fn pointed(stage: &mut Stage<u32>, name: &str) {
+    /// Selects a video and presses on it: its frames are asked for.
+    fn pressed(stage: &mut Stage<u32>, name: &str) {
         assert_eq!(filmed(stage, name), []);
-        assert!(stage.point(Some(0.5)));
+        assert!(stage.press(0.5));
         assert_eq!(want(stage, name), [Job::Frames(picture(name))]);
     }
 
@@ -1470,12 +1490,85 @@ mod tests {
     }
 
     #[test]
+    fn calm_a_move_without_a_button_changes_nothing() {
+        let mut stage = Stage::default();
+        assert_eq!(filmed(&mut stage, "a.mp4"), []);
+        assert!(!stage.drag(0.5, false));
+        assert!(!stage.drag(0.9, false));
+        assert_eq!((stage.pointed(), stage.frame()), (None, None));
+        // Nor does it ask for the frames.
+        assert_eq!(want(&mut stage, "a.mp4"), []);
+        // A button held from elsewhere is no drag either.
+        assert!(!stage.drag(0.5, true));
+        assert_eq!(stage.pointed(), None);
+    }
+
+    #[test]
+    fn calm_press_drag_and_release() {
+        let mut stage = Stage::default();
+        assert_eq!(filmed(&mut stage, "a.mp4"), []);
+        assert!(stage.press(0.0));
+        assert_eq!(want(&mut stage, "a.mp4"), [Job::Frames(picture("a.mp4"))]);
+        arrive(&mut stage, "a.mp4", &(0..12).collect::<Vec<_>>());
+        assert_eq!(stage.frame(), Some(&100));
+        assert!(stage.drag(0.5, true));
+        assert_eq!(stage.frame(), Some(&106));
+        stage.release();
+        assert!(!stage.drag(0.9, false));
+        assert_eq!((stage.pointed(), stage.frame()), (Some(0.5), Some(&106)));
+        // A button pressed elsewhere does not take it up again.
+        assert!(!stage.drag(0.9, true));
+        assert_eq!(stage.pointed(), Some(0.5));
+    }
+
+    #[test]
+    fn calm_a_drag_that_leaves_while_held_goes_on_clamped() {
+        let mut stage = Stage::default();
+        pressed(&mut stage, "a.mp4");
+        assert!(stage.drag(1.7, true));
+        assert_eq!(stage.pointed(), Some(1.0));
+        assert!(stage.drag(-0.4, true));
+        assert_eq!(stage.pointed(), Some(0.0));
+        assert!(stage.drag(0.25, true));
+        assert_eq!(stage.pointed(), Some(0.25));
+    }
+
+    #[test]
+    fn calm_a_lost_release_ends_the_drag() {
+        let mut stage = Stage::default();
+        pressed(&mut stage, "a.mp4");
+        assert!(!stage.drag(0.9, false));
+        assert!(!stage.drag(0.9, true));
+        assert_eq!(stage.pointed(), Some(0.5));
+    }
+
+    #[test]
+    fn calm_a_new_selection_starts_at_the_first_frame() {
+        let mut stage = Stage::default();
+        pressed(&mut stage, "a.mp4");
+        // The same selection at another size keeps the place.
+        let bigger = Picture {
+            size: (20, 20),
+            ..picture("a.mp4")
+        };
+        stage.want(Target::Picture(bigger), vec![], false);
+        assert_eq!(stage.pointed(), Some(0.5));
+        // Another one forgets it, and the drag with it.
+        assert_eq!(filmed(&mut stage, "b.mp4"), []);
+        assert_eq!((stage.pointed(), stage.frame()), (None, None));
+        assert!(!stage.drag(0.9, true));
+        want(&mut stage, "c");
+        assert!(!stage.press(0.5));
+        assert_eq!(stage.pointed(), None);
+    }
+
+    #[test]
     fn frames_arrive_and_the_step_shows_the_nearest_there_is() {
         let mut stage = Stage::default();
-        pointed(&mut stage, "a.mp4");
+        pressed(&mut stage, "a.mp4");
         assert_eq!(stage.frame(), None);
         let shows = |stage: &mut Stage<u32>, place: usize| {
-            stage.point(Some((place as f32 + 0.5) / 12.0));
+            stage.press((place as f32 + 0.5) / 12.0);
             stage.frame().copied()
         };
         arrive(&mut stage, "a.mp4", &[6]);
@@ -1520,7 +1613,7 @@ mod tests {
     #[test]
     fn frames_arrive_no_more_once_the_selection_moves_on() {
         let mut stage = Stage::default();
-        pointed(&mut stage, "a.mp4");
+        pressed(&mut stage, "a.mp4");
         arrive(&mut stage, "a.mp4", &[6]);
         let cancel = stage.cancel_of_frames(&picture("a.mp4"));
         want(&mut stage, "b.mp4");
@@ -1529,35 +1622,33 @@ mod tests {
         // A late one is freed, not shown.
         arrive(&mut stage, "a.mp4", &[3]);
         assert_eq!(stage.spent(), [103]);
-        stage.point(Some(0.5));
+        stage.press(0.5);
         assert_eq!(stage.frame(), None);
         assert_eq!(stage.finish_frames(&picture("a.mp4"), true), []);
     }
 
     #[test]
-    fn a_video_gets_its_frames_and_the_pointer_steps_through_them() {
+    fn a_video_gets_its_frames_and_a_drag_steps_through_them() {
         let mut stage = Stage::default();
-        pointed(&mut stage, "a.mp4");
+        pressed(&mut stage, "a.mp4");
         assert_eq!(stage.length(), Some(760.0));
         arrive(&mut stage, "a.mp4", &(0..12).collect::<Vec<_>>());
         stage.finish_frames(&picture("a.mp4"), false);
         assert_eq!(want(&mut stage, "a.mp4"), []);
         for (across, frame) in [(0.0, 100), (0.5, 106), (1.0, 111), (-1.0, 100)] {
-            stage.point(Some(across));
+            stage.press(across);
             assert_eq!(stage.frame(), Some(&frame), "{across}");
         }
-        assert!(stage.point(None));
-        assert_eq!(stage.frame(), None);
         assert!(stage.spent().is_empty());
         want(&mut stage, "b");
         assert_eq!(stage.spent(), (100..112).collect::<Vec<_>>());
-        assert!(!stage.point(Some(0.5)));
+        assert!(!stage.press(0.5));
     }
 
     #[test]
     fn frames_of_a_video_left_behind_are_stopped_and_freed() {
         let mut stage = Stage::default();
-        pointed(&mut stage, "a.mp4");
+        pressed(&mut stage, "a.mp4");
         let cancel = stage.cancel_of_frames(&picture("a.mp4"));
         want(&mut stage, "b.mp4");
         assert!(cancel.is_cancelled());
@@ -1567,7 +1658,7 @@ mod tests {
         // Not while an arrow key is held.
         let held = stage.want(target("a.mp4"), vec![], true);
         assert_eq!(held, []);
-        stage.point(Some(0.5));
+        stage.press(0.5);
         assert_eq!(stage.want(target("a.mp4"), vec![], true), []);
         assert_eq!(want(&mut stage, "a.mp4"), [Job::Frames(picture("a.mp4"))]);
     }

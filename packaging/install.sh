@@ -53,13 +53,59 @@ refresh_icons() {
     touch -- "$icons" 2>/dev/null || true
 }
 
+# The programs Spine runs come from /usr/bin only, so that is where they are
+# looked for.
+tools=${SPINE_TOOLS:-/usr/bin}
+
+# Whether the desktop takes spine.desktop from this prefix.
+entry_is_seen() {
+    local dir dirs
+    IFS=: read -ra dirs <<<"${XDG_DATA_HOME:-${HOME-}/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    for dir in "${dirs[@]}"; do
+        [[ ! -f $dir/applications/spine.desktop ]] || {
+            [[ $dir/applications/spine.desktop -ef $desktop ]]
+            return
+        }
+    done
+    return 1
+}
+
+folders_default() {
+    timeout 5 "$tools/xdg-mime" query default inode/directory 2>/dev/null || true
+}
+
+# Gives folders back to the program that had them, if Spine has them now. The
+# menu entry and the program must still be there, or Spine is not reported.
+give_folders_back() { # state folder
+    local note=$1/folders-before before= dir dirs found=
+    [[ -f $note && -x $tools/xdg-mime ]] && entry_is_seen || return 0
+    [[ $(folders_default) == spine.desktop ]] || return 0
+    read -r before <"$note" || true
+    IFS=: read -ra dirs <<<"${XDG_DATA_HOME:-${HOME-}/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    if [[ $before == *.desktop && $before != [-]* && $before != */* && $before != spine.desktop ]]; then
+        for dir in "${dirs[@]}"; do
+            # A "-" in the name may stand for a folder.
+            [[ ! -f $dir/applications/$before && ! -f $dir/applications/${before/-//} ]] || found=1
+        done
+    fi
+    if [[ -n $found ]]; then
+        timeout 5 "$tools/xdg-mime" default "$before" inode/directory >/dev/null 2>&1 || true
+        if [[ $(folders_default) == "$before" ]]; then
+            printf 'Folders open in %s again.\n' "${before%.desktop}"
+            return
+        fi
+    fi
+    printf 'Spine opened your folders. Choose another program for them in the system settings.\n'
+}
+
 if [[ -n $remove ]]; then
-    # spine.previous is the program an update has kept.
-    rm -f -- "$binary" "$binary.previous" "$desktop" "$icon"
-    refresh_icons
     # The folder Spine itself uses: XDG_STATE_HOME if it is a full path.
     state=${XDG_STATE_HOME-}
     [[ $state == /* ]] || state=${HOME:-~}/.local/state
+    give_folders_back "$state/spine"
+    # spine.previous is the program an update has kept.
+    rm -f -- "$binary" "$binary.previous" "$desktop" "$icon"
+    refresh_icons
     printf 'Removed Spine from %s\n' "${prefix:-/}"
     printf 'Settings, journals and logs in %s stay.\n' "$state/spine"
     exit 0
@@ -100,20 +146,37 @@ put() { # mode from to
     temporary=
 }
 
-# The program path as a quoted argument of an Exec line, which is then escaped
-# once more as every value in a desktop file is.
+# The program path as an argument of an Exec line. It is quoted only if it has
+# to be: xdg-mime does not take the quotes off, and so would not see Spine. A
+# quoted one is escaped once more, as every value in a desktop file is.
 backslash='\'
 exec_path=$binary
-for sign in "$backslash" '"' '`' '$'; do
-    exec_path=${exec_path//"$sign"/"$backslash$sign"}
-done
-exec_path=${exec_path//"$backslash"/"$backslash$backslash"}
+reserved='[[:space:]"'"'"'\\><~|&;$*?#()`]'
+if [[ $exec_path =~ $reserved ]]; then
+    for sign in "$backslash" '"' '`' '$'; do
+        exec_path=${exec_path//"$sign"/"$backslash$sign"}
+    done
+    exec_path=\"${exec_path//"$backslash"/"$backslash$backslash"}\"
+fi
+
+# No MimeType line is written, so that installing never makes Spine the program
+# folders open in. The button in Settings adds it, and one that is there stays.
+kinds=
+if [[ -f $desktop ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line != MimeType=* ]] || kinds=$line
+    done <"$desktop"
+fi
 
 entry() {
     local line
     while IFS= read -r line; do
-        [[ $line != Exec=* ]] || line="Exec=\"$exec_path\""
-        printf '%s\n' "$line"
+        if [[ $line == Exec=* ]]; then
+            printf 'Exec=%s %%U\n' "$exec_path"
+            [[ -z $kinds ]] || printf '%s\n' "$kinds"
+        else
+            printf '%s\n' "$line"
+        fi
     done <"$from_desktop"
 }
 
@@ -124,8 +187,6 @@ refresh_icons
 
 printf 'Installed Spine in %s\n' "${prefix:-/}"
 
-# Spine runs these from /usr/bin only, so that is where they are looked for.
-tools=${SPINE_TOOLS:-/usr/bin}
 need() { # name, what does not work without it
     [[ -x $tools/$1 ]] || printf '%s is missing: %s.\n' "$1" "$2"
 }

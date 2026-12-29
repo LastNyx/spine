@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::log_file;
@@ -67,7 +67,41 @@ pub const LIGHT: Theme = Theme {
     ..DARK
 };
 
-static LIGHT_ON: AtomicBool = AtomicBool::new(false);
+/// The theme the user asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Choice {
+    #[default]
+    Dark,
+    Light,
+    /// Like the system.
+    System,
+}
+
+impl Choice {
+    const ALL: [Choice; 3] = [Choice::Dark, Choice::Light, Choice::System];
+
+    /// As it is kept in the file.
+    fn word(self) -> &'static str {
+        match self {
+            Choice::Dark => "dark",
+            Choice::Light => "light",
+            Choice::System => "system",
+        }
+    }
+
+    /// Whether this draws light, under a desktop that is light or not.
+    fn light(self, system_light: bool) -> bool {
+        match self {
+            Choice::Dark => false,
+            Choice::Light => true,
+            Choice::System => system_light,
+        }
+    }
+}
+
+/// An index into `Choice::ALL`.
+static CHOSEN: AtomicU8 = AtomicU8::new(0);
+static SYSTEM_LIGHT: AtomicBool = AtomicBool::new(false);
 
 /// The theme to draw with.
 pub fn now() -> &'static Theme {
@@ -75,11 +109,21 @@ pub fn now() -> &'static Theme {
 }
 
 pub fn is_light() -> bool {
-    LIGHT_ON.load(Ordering::Relaxed)
+    choice().light(SYSTEM_LIGHT.load(Ordering::Relaxed))
 }
 
-pub fn set_light(light: bool) {
-    LIGHT_ON.store(light, Ordering::Relaxed);
+pub fn choice() -> Choice {
+    let chosen = usize::from(CHOSEN.load(Ordering::Relaxed));
+    Choice::ALL.get(chosen).copied().unwrap_or_default()
+}
+
+pub fn choose(choice: Choice) {
+    CHOSEN.store(choice as u8, Ordering::Relaxed);
+}
+
+/// Takes the window's appearance, which "Like the system" follows.
+pub fn set_system_light(light: bool) {
+    SYSTEM_LIGHT.store(light, Ordering::Relaxed);
 }
 
 /// `$XDG_STATE_HOME/spine/theme`, beside the log.
@@ -90,7 +134,7 @@ fn file() -> Option<PathBuf> {
 /// Takes the kept choice. For the start, before the window is there, so that
 /// its first frame is in the right colours.
 pub fn load() {
-    set_light(file().is_some_and(|path| read(&path)));
+    choose(file().map(|path| read(&path)).unwrap_or_default());
 }
 
 /// Writes the theme in use to its file. Not for the UI thread.
@@ -102,25 +146,61 @@ pub fn keep() {
         return;
     };
     let _one = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Err(error) = write(&path, is_light()) {
+    if let Err(error) = write(&path, choice()) {
         log::error!("theme: {error}");
     }
 }
 
-/// Whether the file at `path` asks for the light theme.
-fn read(path: &Path) -> bool {
-    const MOST: u64 = 16;
-    // Opening a pipe would wait for its other end.
-    if !fs::metadata(path).is_ok_and(|found| found.is_file()) {
-        return false;
-    }
-    let mut bytes = Vec::new();
-    let read = File::open(path).and_then(|file| file.take(MOST).read_to_end(&mut bytes));
-    read.is_ok() && (bytes.len() as u64) < MOST && bytes.trim_ascii() == b"light"
+/// The choice the file at `path` holds.
+fn read(path: &Path) -> Choice {
+    read_word(path, |word| {
+        Choice::ALL
+            .into_iter()
+            .find(|choice| choice.word().as_bytes() == word)
+    })
+    .unwrap_or_default()
 }
 
-/// Keeps the choice in the file at `path`, which is never left half written.
-fn write(path: &Path, light: bool) -> io::Result<()> {
+fn write(path: &Path, choice: Choice) -> io::Result<()> {
+    write_word(path, choice.word())
+}
+
+/// The word of a file of the state folder, as `parse` takes it. `None` without
+/// the file, and, with a line in the log, for one that cannot be read or holds
+/// something else.
+pub fn read_word<T>(path: &Path, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+    const MOST: u64 = 16;
+    let unread = |why: &dyn std::fmt::Display| log::warn!("{}: {why}", path.display());
+    // Opening a pipe would wait for its other end.
+    match fs::metadata(path) {
+        Ok(found) if found.is_file() => {}
+        Ok(_) => {
+            unread(&"not a file");
+            return None;
+        }
+        Err(error) => {
+            if error.kind() != io::ErrorKind::NotFound {
+                unread(&error);
+            }
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = File::open(path).and_then(|file| file.take(MOST).read_to_end(&mut bytes)) {
+        unread(&error);
+        return None;
+    }
+    let found = ((bytes.len() as u64) < MOST)
+        .then(|| parse(bytes.trim_ascii()))
+        .flatten();
+    if found.is_none() {
+        unread(&"not a known choice");
+    }
+    found
+}
+
+/// Keeps `word` in the file at `path`, which is never left half written.
+pub fn write_word(path: &Path, word: &str) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::DirBuilder::new()
             .recursive(true)
@@ -128,7 +208,7 @@ fn write(path: &Path, light: bool) -> io::Result<()> {
             .create(folder)?;
     }
     let new = path.with_extension(format!("new-{}", std::process::id()));
-    fs::write(&new, if light { "light" } else { "dark" })?;
+    fs::write(&new, word)?;
     fs::rename(&new, path)
 }
 
@@ -232,32 +312,47 @@ mod tests {
     }
 
     #[test]
-    fn light_the_saved_word_is_read_back() {
+    fn settings_theme_is_stored_and_read_back() {
         let temp = Temp::new("theme-word");
         // The folder is not there yet.
         let path = temp.0.join("spine/theme");
-        for (light, word) in [(true, "light"), (false, "dark"), (true, "light")] {
-            write(&path, light).unwrap();
+        for (choice, word) in [
+            (Choice::Light, "light"),
+            (Choice::Dark, "dark"),
+            (Choice::System, "system"),
+            (Choice::Light, "light"),
+        ] {
+            write(&path, choice).unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), word);
-            assert_eq!(read(&path), light);
+            assert_eq!(read(&path), choice);
         }
         assert_eq!(fs::read_dir(temp.0.join("spine")).unwrap().count(), 1);
+        // As older files have it.
         fs::write(&path, "light\n").unwrap();
-        assert!(read(&path));
+        assert_eq!(read(&path), Choice::Light);
     }
 
     #[test]
-    fn light_a_missing_or_unreadable_file_means_dark() {
+    fn settings_theme_of_a_missing_or_junk_file_is_dark() {
         let temp = Temp::new("theme-junk");
         let path = temp.0.join("theme");
-        assert!(!read(&path));
+        assert_eq!(read(&path), Choice::Dark);
         for junk in [&b""[..], b"Light theme", b"lightlight", b"\xff\xfe\0"] {
             fs::write(&path, junk).unwrap();
-            assert!(!read(&path), "{junk:?}");
+            assert_eq!(read(&path), Choice::Dark, "{junk:?}");
         }
         fs::write(&path, format!("light{}x", " ".repeat(100))).unwrap();
-        assert!(!read(&path));
+        assert_eq!(read(&path), Choice::Dark);
         // A folder in its place.
-        assert!(!read(&temp.0));
+        assert_eq!(read(&temp.0), Choice::Dark);
+    }
+
+    #[test]
+    fn settings_theme_like_the_system_goes_both_ways() {
+        for system in [false, true] {
+            assert_eq!(Choice::System.light(system), system);
+            assert!(!Choice::Dark.light(system));
+            assert!(Choice::Light.light(system));
+        }
     }
 }

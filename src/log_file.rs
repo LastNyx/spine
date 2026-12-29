@@ -16,6 +16,7 @@ use log::{Level, LevelFilter, Metadata, Record};
 use rustix::fs::{FlockOperation, OFlags, flock};
 
 use crate::listing::Date;
+use crate::lock::Locked;
 
 /// A log stops growing here.
 const LIMIT: u64 = 5 << 20;
@@ -220,7 +221,7 @@ fn formatted(level: &str, message: &str) -> String {
 
 /// The file of this run, held with `flock` as long as this lives.
 struct Sink {
-    file: File,
+    file: Locked,
     size: AtomicU64,
     full: AtomicBool,
 }
@@ -237,7 +238,7 @@ impl Sink {
         if fits.is_err() {
             return Ok(false);
         }
-        (&self.file).write_all(text.as_bytes())?;
+        (&*self.file).write_all(text.as_bytes())?;
         Ok(true)
     }
 
@@ -296,7 +297,7 @@ impl Program {
         // A file system without locks only means that nothing is removed.
         let _ = flock(&file, FlockOperation::NonBlockingLockExclusive);
         let sink = Arc::new(Sink {
-            file,
+            file: Locked::new(file),
             size: AtomicU64::new(0),
             full: AtomicBool::new(false),
         });
@@ -446,7 +447,7 @@ fn ours(name: &str) -> bool {
 
 /// The log at `path`, if it is a file of its own that no running Spine holds.
 /// It is held until dropped.
-fn take(path: &Path) -> Option<File> {
+fn take(path: &Path) -> Option<Locked> {
     let file = File::options()
         .read(true)
         .append(true)
@@ -454,6 +455,7 @@ fn take(path: &Path) -> Option<File> {
         .open(path)
         .ok()?;
     flock(&file, FlockOperation::NonBlockingLockExclusive).ok()?;
+    let file = Locked::new(file);
     file.metadata().ok()?.is_file().then_some(file)
 }
 
@@ -490,12 +492,13 @@ fn sweep(folder: &Path, own: &str, sink: &Sink) {
 }
 
 fn note_unended(path: &Path, name: &str, sink: &Sink) -> Option<()> {
-    let mut file = take(path)?;
+    let file = take(path)?;
     let length = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(64 << 10)))
+    (&*file)
+        .seek(SeekFrom::Start(length.saturating_sub(64 << 10)))
         .ok()?;
     let mut tail = Vec::new();
-    (&file).take(64 << 10).read_to_end(&mut tail).ok()?;
+    (&*file).take(64 << 10).read_to_end(&mut tail).ok()?;
     let ended = tail
         .split(|&b| b == b'\n')
         .any(|line| String::from_utf8_lossy(line).split_whitespace().nth(2) == Some(END));
@@ -512,7 +515,7 @@ fn note_unended(path: &Path, name: &str, sink: &Sink) -> Option<()> {
     if tail.last() != Some(&b'\n') {
         mark.insert(0, '\n');
     }
-    file.write_all(mark.as_bytes()).ok()
+    (&*file).write_all(mark.as_bytes()).ok()
 }
 
 #[cfg(test)]
@@ -582,6 +585,31 @@ pub(crate) mod tests {
     }
 
     const UNENDED: &str = "was stopped or crashed";
+
+    #[test]
+    fn lock_ends_of_a_log_with_its_run() {
+        let temp = Temp::new("lock-run");
+        let program = open(&temp.0);
+        let path = temp.0.join(&names(&temp.0)[0]);
+        let copy = program.sink.file.try_clone().unwrap();
+        assert!(take(&path).is_none());
+        program.close();
+        assert!(take(&path).is_some());
+        drop(copy);
+    }
+
+    #[test]
+    fn lock_ends_of_an_old_log_after_the_look_at_it() {
+        let temp = Temp::new("lock-old");
+        let path = temp.0.join("old.log");
+        fs::write(&path, "x").unwrap();
+        let held = take(&path).unwrap();
+        let copy = held.try_clone().unwrap();
+        assert!(take(&path).is_none());
+        drop(held);
+        assert!(take(&path).is_some());
+        drop(copy);
+    }
 
     #[test]
     fn log_child_process() {
