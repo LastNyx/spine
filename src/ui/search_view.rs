@@ -70,6 +70,7 @@ impl Shell {
         }
         self.searching = true;
         self.leave_wide(cx);
+        self.close_settings(cx);
         cx.notify();
     }
 
@@ -138,6 +139,7 @@ impl Shell {
             self.searching = true;
             // The results need the list.
             self.leave_wide(cx);
+            self.close_settings(cx);
         }
         if text != before {
             if text.is_empty() {
@@ -845,6 +847,7 @@ impl Shell {
                     let Some(ix) = hits.iter().position(|hit| hit.path == click) else {
                         return;
                     };
+                    this.close_settings(cx);
                     this.search.cursor = ix;
                     this.moved = true;
                     if event.click_count == 2 {

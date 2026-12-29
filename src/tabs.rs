@@ -508,6 +508,12 @@ impl Tabs {
         self.view_active();
     }
 
+    /// The stored choice, at the start and when it is made.
+    pub fn set_show_hidden(&mut self, show: bool) {
+        self.show_hidden = show;
+        self.view_active();
+    }
+
     /// Other tabs catch up when they are shown.
     fn view_active(&mut self) {
         let (order, show_hidden) = (self.order, self.show_hidden);

@@ -326,6 +326,7 @@ fn main() {
         args.path = sample.dir().to_path_buf();
     }
     theme::load();
+    ui::settings::load();
     application().run(move |cx: &mut App| {
         cx.text_system()
             .add_fonts(vec![

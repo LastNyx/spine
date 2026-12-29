@@ -339,7 +339,7 @@ fn offered(
 /// What is kept in the state folder between runs.
 #[derive(Default, Debug, PartialEq)]
 pub struct Kept {
-    /// "Look for new versions" is switched off.
+    /// The daily look for new versions is switched off.
     pub off: bool,
     /// When the newest release was last asked for.
     checked: u64,
@@ -448,15 +448,35 @@ fn write_state(state: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
 
 /// Asks for the newest manifest and its signature, and keeps both if the
 /// signature is right.
-fn ask(source: &Source, state: &Path, ours: &str) -> Result<(), Failure> {
+fn ask(source: &Source, state: &Path, ours: &str) -> Result<Option<Offer>, Failure> {
+    // "Check now" and the daily look would write the same files.
+    static WRITING: Mutex<()> = Mutex::new(());
     let signature_name = format!("{MANIFEST}.minisig");
     let (mut manifest, mut signature) = (Vec::new(), Vec::new());
     source.fetch(MANIFEST, SMALL, 60, None, &mut manifest)?;
     source.fetch(&signature_name, LARGEST_SIGNATURE, 60, None, &mut signature)?;
-    offered(&source.key, &manifest, &signature, ours)?;
+    let offer = offered(&source.key, &manifest, &signature, ours)?;
+    let _one = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     write_state(state, MANIFEST, &manifest)
         .and_then(|()| write_state(state, &signature_name, &signature))
-        .map_err(|error| Failure::new(NOT_ASKED, error))
+        .map_err(|error| Failure::new(NOT_ASKED, error))?;
+    Ok(offer)
+}
+
+/// "Check now": asks at once, whether the daily look is switched off or was
+/// already made. A newer version that was put off is told of again.
+pub fn check_now(
+    source: &Source,
+    state: &Path,
+    ours: &str,
+    now: u64,
+) -> Result<Option<Offer>, Failure> {
+    Kept::change(state, |kept| kept.checked = now);
+    let offer = ask(source, state, ours)?;
+    if offer.is_some() {
+        Kept::change(state, |kept| kept.later = None);
+    }
+    Ok(offer)
 }
 
 /// The newer version to tell of, asking for it if a day has passed. What was
@@ -1538,6 +1558,41 @@ mod tests {
         world.release("0.3.0", &world.archive(NEW));
         Kept::put_off(&world.state, offer.version, NOW + 10 * DAY);
         assert_eq!(at(NOW + 10 * DAY).unwrap().version, Version(0, 3, 0));
+    }
+
+    #[test]
+    fn settings_check_now_works_with_the_daily_look_off() {
+        let world = World::new();
+        Kept::switch(&world.state, true);
+        assert!(Kept::load(&world.state).off);
+        assert_eq!(world.check(), None);
+        let found = check_now(&world.source, &world.state, "0.1.0", NOW).unwrap();
+        assert_eq!(found.unwrap().version, Version(0, 2, 0));
+        // The switch is still off.
+        assert!(Kept::load(&world.state).off);
+    }
+
+    #[test]
+    fn settings_check_now_asks_again_and_ends_a_later() {
+        let world = World::new();
+        let offer = world.check().unwrap();
+        Kept::put_off(&world.state, offer.version, NOW);
+        assert_eq!(world.check(), None);
+        world.release("0.3.0", &world.archive(NEW));
+        // The same day, and the newest there is.
+        let found = check_now(&world.source, &world.state, "0.1.0", NOW).unwrap();
+        assert_eq!(found.unwrap().version, Version(0, 3, 0));
+        assert_eq!(Kept::load(&world.state).later, None);
+        let newest = check_now(&world.source, &world.state, "0.3.0", NOW).unwrap();
+        assert_eq!(newest, None);
+    }
+
+    #[test]
+    fn settings_check_now_says_why_it_failed() {
+        let world = World::new();
+        world.server.serve(&format!("{MANIFEST}.minisig"), b"junk");
+        let failure = check_now(&world.source, &world.state, "0.1.0", NOW).unwrap_err();
+        assert_eq!(failure.plain, NOT_SIGNED);
     }
 
     #[test]

@@ -73,9 +73,11 @@ const DOWNLOAD_TICK: Duration = Duration::from_millis(500);
 pub(super) struct Updates {
     /// `None` without an address, a key or curl; then nothing is shown.
     pub(super) source: Option<Arc<Source>>,
-    /// "Look for new versions" is switched off.
+    /// The daily look for new versions is switched off.
     pub(super) off: bool,
     offer: Option<Offer>,
+    /// "Check now" found `offer`, which is told of even with the look off.
+    by_hand: bool,
     /// The program that can be replaced; without one there is only the notice.
     program: Option<Program>,
     /// What "Install" is doing or has done.
@@ -89,6 +91,21 @@ fn seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
+}
+
+/// What "Check now" asks and hears, or why it could not. Blocks.
+fn look_by_hand(source: Option<Arc<Source>>) -> Result<(Arc<Source>, Option<Offer>), &'static str> {
+    let source = match source {
+        Some(source) => source,
+        None => Arc::new(Source::built_in().ok_or("no address to ask is built in")?),
+    };
+    if !source.can_ask() {
+        return Err("curl is missing");
+    }
+    let state = update::state_folder().ok_or("there is no home folder")?;
+    let offer = update::check_now(&source, &state, env!("CARGO_PKG_VERSION"), seconds())
+        .map_err(|failure| failure.logged())?;
+    Ok((source, offer))
 }
 
 /// The properties panel, while it is open.
@@ -166,7 +183,7 @@ fn now() -> Option<Date> {
 }
 
 /// The day and the time, for telling two versions apart.
-fn stamp(then: Date, now: Option<Date>) -> String {
+pub(super) fn stamp(then: Date, now: Option<Date>) -> String {
     let time = format!("{:02}:{:02}", then.hour, then.minute);
     match now.map(|now| listing::format_date(then, now)) {
         Some(day) if day != time => format!("{day}, {time}"),
@@ -251,6 +268,7 @@ fn me() -> u32 {
 impl Shell {
     pub(super) fn switch_properties(&mut self, cx: &mut Context<Self>) {
         if !self.close_properties(cx) && !self.choosing() {
+            self.close_settings(cx);
             self.panels.properties = Some(Properties {
                 panel: props::Panel::new(Vec::new(), me()),
                 asked: 0,
@@ -1185,17 +1203,67 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let offer = look.await;
             let _ = this.update(cx, |this, cx| {
-                this.panels.updates.offer = offer;
-                cx.notify();
+                let updates = &mut this.panels.updates;
+                // Switched off, it finds nothing; what "Check now" found stays.
+                if !(updates.off && updates.by_hand) {
+                    updates.offer = offer;
+                    cx.notify();
+                }
             });
         })
         .detach();
     }
 
-    /// The switch "Look for new versions".
-    pub(super) fn switch_updates(&mut self, cx: &mut Context<Self>) {
-        let off = !self.panels.updates.off;
+    /// "Check now" in Settings. A found version gets the usual notice.
+    pub(super) fn check_now(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.looking.start() {
+            return;
+        }
+        let source = self.panels.updates.source.clone();
+        let look = cx.background_spawn(async move { look_by_hand(source) });
+        cx.spawn(async move |this, cx| {
+            let found = look.await;
+            let _ = this.update(cx, |this, cx| {
+                let found = found.map(|(source, offer)| {
+                    let version = offer.as_ref().map(|offer| offer.version);
+                    let updates = &mut this.panels.updates;
+                    updates.by_hand = offer.is_some();
+                    updates.offer = offer;
+                    updates.source = Some(source);
+                    version
+                });
+                this.settings.looking.done(found, seconds());
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// "What is new" in Settings: the release page of this version.
+    pub(super) fn open_own_page(&mut self, cx: &mut Context<Self>) {
+        let open = cx.background_spawn(async {
+            let version = update::Version::parse(env!("CARGO_PKG_VERSION"));
+            let (Some(source), Some(version)) = (Source::built_in(), version) else {
+                return Err("this build has no release page");
+            };
+            update::open_page(&source.page(version)).map_err(|failure| failure.logged())
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(plain) = open.await {
+                let _ = this.update(cx, |this, cx| this.say(plain, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// "New versions" in Settings: the daily look.
+    pub(super) fn set_updates(&mut self, off: bool, cx: &mut Context<Self>) {
+        if self.panels.updates.off == off {
+            return;
+        }
         self.panels.updates.off = off;
+        self.panels.updates.by_hand = false;
         let keep = cx.background_spawn(async move {
             if let Some(state) = update::state_folder() {
                 Kept::switch(&state, off);
@@ -1325,7 +1393,7 @@ impl Shell {
                 result.clone()
             } else {
                 let offer = updates.offer.as_ref()?;
-                if updates.off || updates.installed {
+                if (updates.off && !updates.by_hand) || updates.installed {
                     return None;
                 }
                 if updates.program.is_some() {
@@ -1409,6 +1477,7 @@ impl Shell {
         self.end_rename(window, cx);
         self.leave_wide(cx);
         self.close_properties(cx);
+        self.close_settings(cx);
         self.panels.trash = Some(TrashView::default());
         self.panels.trash_scroll = UniformListScrollHandle::new();
         self.read_trash(cx);
@@ -1709,6 +1778,7 @@ impl Shell {
                 )
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     let keys = event.modifiers();
+                    this.close_settings(cx);
                     if let Some(view) = &mut this.panels.trash {
                         if keys.control {
                             if !view.picked.remove(&ix) {
@@ -1757,7 +1827,8 @@ impl Shell {
                 .text_color(rgb(theme::now().dim))
                 .relative()
                 .children(facts)
-                .children(self.properties_view(cx)),
+                .children(self.properties_view(cx))
+                .children(self.settings_view(cx)),
         )
     }
 }

@@ -4,6 +4,7 @@ mod files;
 mod menu;
 mod panels;
 mod search_view;
+pub mod settings;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,8 +19,8 @@ use gpui::{
     ClickEvent, Context, CursorStyle, Decorations, DispatchPhase, Entity, ExternalPaths,
     FocusHandle, Font, FontWeight, HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, NavigationDirection, ObjectFit, Pixels, Point, RenderImage,
-    ScrollEvent, ScrollStrategy, SharedString, TextRun, UniformListScrollHandle, Window, canvas,
-    div, font, img, point, prelude::*, px, relative, rgb, uniform_list,
+    ScrollEvent, ScrollStrategy, SharedString, TextRun, UniformListScrollHandle, Window,
+    WindowAppearance, canvas, div, font, img, point, prelude::*, px, relative, rgb, uniform_list,
 };
 use image::Frame;
 
@@ -47,6 +48,7 @@ use crate::{Args, archive, dnd, frame, listing, open, preview, stage, theme, tit
 use files::{Files, RowDrag};
 use panels::Panels;
 use search_view::How;
+use settings::Settings;
 
 /// The size of a row's miniature.
 const MINI: (f32, f32) = (28.0, 20.0);
@@ -480,6 +482,13 @@ impl Command {
     }
 }
 
+fn light_appearance(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Light | WindowAppearance::VibrantLight
+    )
+}
+
 /// What Space does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Space {
@@ -565,6 +574,8 @@ pub struct Shell {
     panels: Panels,
     /// The right-click menu, while it is open.
     menu: Option<menu::Menu>,
+    /// The Settings panel.
+    settings: Settings,
     pub(crate) stage: Stage<Shown>,
     /// The stage over the places column and the list. The window's, not a
     /// tab's, and not remembered.
@@ -684,6 +695,7 @@ impl Shell {
             files: Files::default(),
             panels: Panels::default(),
             menu: None,
+            settings: Settings::default(),
             stage: Stage::default(),
             wide: Wide::default(),
             travel: Travel::default(),
@@ -746,6 +758,15 @@ impl Shell {
             shell.cache_home = shell.tabs.active().path().join(".cache");
         }
         shell.trim_previews(cx);
+        shell.tabs.set_show_hidden(settings::hidden());
+        shell.panels.updates.off = settings::updates_off();
+        // Before the first frame, for "Like the system", and on every change.
+        theme::set_system_light(light_appearance(window.appearance()));
+        cx.observe_window_appearance(window, |_, window, cx| {
+            theme::set_system_light(light_appearance(window.appearance()));
+            cx.notify();
+        })
+        .detach();
         // Not while measuring, and not for made-up files.
         let measuring =
             args.bench_scroll || args.bench_stage || args.bench_open || args.bench_select;
@@ -964,6 +985,7 @@ impl Shell {
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
                         // The current place too: it ends a search.
+                        this.close_settings(cx);
                         let path = here.clone();
                         this.change(window, cx, |tabs| {
                             if tabs.active().path() != path {
@@ -997,23 +1019,6 @@ impl Shell {
             column = column.child(self.drop_target(row, target, false, cx));
         }
         let in_trash = self.in_trash();
-        let go = if theme::is_light() {
-            "Go dark"
-        } else {
-            "Go light"
-        };
-        let switch = div()
-            .id("theme")
-            .min_h(px(28.))
-            .flex()
-            .items_center()
-            .text_color(rgb(theme::now().dim))
-            .hover(|d| d.text_color(rgb(theme::now().text)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.switch_theme(cx)),
-            )
-            .child(go);
         let column = column.child(
             div()
                 .id("trash-place")
@@ -1035,43 +1040,26 @@ impl Shell {
                 )
                 .child("Trash"),
         );
-        let updates = &self.panels.updates;
-        let look = updates.source.as_ref().map(|_| {
-            div()
-                .id("look-for-versions")
-                .min_h(px(28.))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .text_color(rgb(theme::now().dim))
-                .hover(|d| d.text_color(rgb(theme::now().text)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.switch_updates(cx)),
-                )
-                .child("Look for new versions")
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .child(if updates.off { "Off" } else { "On" }),
-                )
-        });
+        let open = self.settings_open();
+        let settings = div()
+            .id("settings-place")
+            .min_h(px(28.))
+            .flex()
+            .items_center()
+            .text_color(rgb(if open {
+                theme::now().text
+            } else {
+                theme::now().dim
+            }))
+            .when(open, |d| d.font_weight(FontWeight::BOLD))
+            .hover(|d| d.text_color(rgb(theme::now().text)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.switch_settings(window, cx)),
+            )
+            .child("Settings");
         // At the bottom, or below the places where they fill the column.
-        column.child(
-            div()
-                .mt_auto()
-                .pt(px(16.))
-                .flex_shrink_0()
-                .children(look)
-                .child(switch),
-        )
-    }
-
-    /// Draws everything in the other theme and keeps that choice.
-    fn switch_theme(&mut self, cx: &mut Context<Self>) {
-        theme::set_light(!theme::is_light());
-        cx.background_spawn(async { theme::keep() }).detach();
-        cx.notify();
+        column.child(div().mt_auto().pt(px(16.)).flex_shrink_0().child(settings))
     }
 
     /// Reads, off the UI thread, every folder the tabs have asked for, and then
@@ -2571,7 +2559,9 @@ impl Shell {
                     }),
             );
         }
-        area = area.children(self.properties_view(cx));
+        area = area
+            .children(self.properties_view(cx))
+            .children(self.settings_view(cx));
         area.child(
             div()
                 // A group of its own, so that it gets a hitbox to be styled by.
@@ -2657,7 +2647,12 @@ impl Shell {
         self.leave_trash();
         self.end_rename(window, cx);
         self.save_scroll();
+        let visit = self.tabs.active().visit();
         change(&mut self.tabs);
+        // Another folder or tab is what the user wants to see.
+        if self.tabs.active().visit() != visit {
+            self.close_settings(cx);
+        }
         self.put_scroll();
         self.start_reads(window, cx);
         cx.notify();
@@ -2741,6 +2736,7 @@ impl Shell {
         match command {
             Command::Move(motion, extend) => self.travel_to(motion, extend, cx),
             Command::SelectAll => {
+                self.close_settings(cx);
                 self.tabs.select_all();
                 cx.notify();
             }
@@ -2798,6 +2794,11 @@ impl Shell {
         }
         if self.menu.is_some() {
             self.menu_key(key, event.is_held, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Ctrl+comma, and the keys of the Settings panel while it is open.
+        if self.settings_key(key, held, event.is_held, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -3001,6 +3002,7 @@ impl Shell {
                     }
                     // Used where it is: do not move it later.
                     this.shown = Some(visit);
+                    this.close_settings(cx);
                     if event.modifiers.control {
                         this.tabs.toggle(ix);
                     } else if event.modifiers.shift {
@@ -3037,6 +3039,7 @@ impl Shell {
                     let tab = this.tabs.active();
                     if let Some(ix) = tab.index_of(id).filter(|_| tab.visit() == visit) {
                         let at = event.position;
+                        this.close_settings(cx);
                         this.menu_on_row(ix, (f32::from(at.x), f32::from(at.y)), cx);
                     }
                 }),
@@ -3355,6 +3358,7 @@ impl Render for Shell {
         self.sync_files(window, cx);
         self.sync_looks(window, cx);
         self.sync_menu();
+        self.sync_settings(window, cx);
         self.sync_properties(cx);
         // A folder that was left gets no more small versions made.
         self.warm.open(self.tabs.active().visit());
