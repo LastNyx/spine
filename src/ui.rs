@@ -14,10 +14,11 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, Decorations, ExternalPaths, FocusHandle, Font, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, NavigationDirection, ObjectFit, RenderImage,
-    ScrollEvent, ScrollStrategy, SharedString, TextRun, UniformListScrollHandle, Window, div, font,
-    img, point, prelude::*, px, relative, rgb, uniform_list,
+    ClickEvent, Context, CursorStyle, Decorations, DispatchPhase, Entity, ExternalPaths,
+    FocusHandle, Font, FontWeight, HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, ObjectFit, Pixels, Point, RenderImage,
+    ScrollEvent, ScrollStrategy, SharedString, TextRun, UniformListScrollHandle, Window, canvas,
+    div, font, img, point, prelude::*, px, relative, rgb, uniform_list,
 };
 use image::Frame;
 
@@ -120,15 +121,15 @@ fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
 /// Kept free around a sheet on the stage.
 const SHEET_MARGIN: f32 = 32.0;
 
-/// How long a video is selected before its frames are made without the
-/// pointer.
+/// How long a video is selected before its frames are made without a
+/// press.
 const DWELL: Duration = Duration::from_millis(500);
-/// How thick the line is that shows where the pointer is in a video.
+/// How thick the line is that shows where a video was dragged to.
 const SCRUB_LINE: f32 = 3.0;
 /// The artist and length of a sound.
 const SONG_TEXT: f32 = 19.0;
 
-/// The length of a video, or with the pointer `across` it the time there too.
+/// The length of a video, or once dragged `across` it the time there too.
 fn time_at(across: Option<f32>, length: f64) -> String {
     match across {
         Some(across) => format!(
@@ -138,6 +139,52 @@ fn time_at(across: Option<f32>, length: f64) -> String {
         ),
         None => video::clock(length),
     }
+}
+
+/// Lies over a video: a press starts to scrub it, and the drag is followed
+/// wherever the pointer goes until the button is up.
+fn scrub_zone(shell: Entity<Shell>) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hitbox, window, _| {
+            window.set_cursor_style(CursorStyle::ResizeLeftRight, &hitbox);
+            let across =
+                move |position: Point<Pixels>| (position.x - bounds.left()) / bounds.size.width;
+            let entity = shell.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble {
+                    let held = event.pressed_button == Some(MouseButton::Left);
+                    entity.update(cx, |this, cx| {
+                        if this.stage.drag(across(event.position), held) {
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+            let entity = shell.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                entity.update(cx, |this, cx| match phase {
+                    // A new press anywhere: a release has been lost.
+                    DispatchPhase::Capture => this.stage.release(),
+                    DispatchPhase::Bubble => {
+                        if event.button == MouseButton::Left
+                            && hitbox.is_hovered(window)
+                            && this.stage.press(across(event.position))
+                        {
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, _, _, cx| {
+                if event.button == MouseButton::Left {
+                    shell.update(cx, |this, _| this.stage.release());
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// A note in the lower right corner of the stage.
@@ -1914,7 +1961,7 @@ impl Shell {
             )
     }
 
-    /// Over a video: the frame under the pointer, a line that shows where that
+    /// Over a video: the frame last dragged to, a line that shows where that
     /// is, and the time there or else the length.
     fn video_view(&self, area: gpui::Div, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let scale = window.scale_factor();
@@ -1922,20 +1969,6 @@ impl Shell {
             .stage
             .frame()
             .map(|frame| picture_view(frame, scale).absolute().inset_0());
-        let pointer = cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-            let width = this.stage_size(window).0;
-            // The stage ends at the window's right edge.
-            let left = f32::from(window.viewport_size().width) - width;
-            let across = (f32::from(event.position.x) - left) / width;
-            if this.stage.point(Some(across)) {
-                cx.notify();
-            }
-        });
-        let left = cx.listener(|this, over: &bool, _, cx| {
-            if !over && this.stage.point(None) {
-                cx.notify();
-            }
-        });
         let across = self.stage.pointed();
         let line = across.map(|across| {
             div()
@@ -1956,14 +1989,7 @@ impl Shell {
         area.children(frame)
             .children(time.map(corner))
             .children(line.filter(|_| self.stage.length().is_some()))
-            .child(
-                div()
-                    .id("video")
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_move(pointer)
-                    .on_hover(left),
-            )
+            .child(scrub_zone(cx.entity()))
     }
 
     /// What a folder tile without a frame shows: its pictures, or else how

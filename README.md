@@ -36,7 +36,7 @@ Most file managers give the right half of the window to a small thumbnail and a 
   </tr>
   <tr>
     <td><img src="docs/images/pdf.jpg" alt="A PDF page shown as a sheet of paper"><br>PDFs open as a sheet of paper. Turn pages with the wheel or Page Down.</td>
-    <td><img src="docs/images/video.jpg" alt="A video frame with a position line"><br>Move the pointer across a video to step through it.</td>
+    <td><img src="docs/images/video.jpg" alt="A video frame with a position line"><br>Press and drag across a video to step through it.</td>
   </tr>
 </table>
 
