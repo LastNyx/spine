@@ -192,7 +192,7 @@ Each tab keeps its own history, selection and scroll position.
 ## How it is kept safe
 
 - Files are untrusted. `pdftoppm`, `ffmpeg` and `bsdtar` run in a `bubblewrap` sandbox with no network, a memory and time limit, and read access to the one file they are asked about.
-- Programs and scripts are not run when you open them. **Open with...** in the right-click menu opens a script that is text in the program you pick.
+- Programs and scripts are not run when you open them. **Open with...** in the right-click menu opens a script that is text in the program you pick. For an executable script the list starts on a text editor, or on nothing if there is none.
 - A list of files from another program's clipboard is pasted only if every entry is a plain file on this PC. It is moved only if the list is marked as cut; in doubt it is copied. What is on the clipboard is never logged.
 - Network and FUSE folders are never read for a preview you did not ask for.
 - Permissions change only for files you own, and never through a link: the file is held open, checked to be the one you looked at, and that one is changed. setuid, setgid and sticky are kept as they are. Undo puts the old permissions back only if nobody has changed them since.

@@ -185,6 +185,8 @@ pub struct Programs {
     pub list: Vec<Program>,
     /// Whether the first of them is the default.
     pub default: bool,
+    /// The one of `list` the cursor starts on, if any.
+    pub start: Option<usize>,
 }
 
 impl System {
@@ -432,10 +434,50 @@ pub fn programs(system: &System, path: &Path) -> Result<Programs, String> {
             found.list.push(program);
         }
     }
+    // Enter on its interpreter would run a script, so that starts on an editor.
+    // `check_as` let it through above: only a script fails `check`.
+    let script = check(&path).is_err();
+    if script && editor_at(&found.list).is_none() {
+        let plain = system.ask(&[OsStr::new("mime"), OsStr::new("text/plain")], deadline);
+        // Without an answer the list is still good, with no entry to start on.
+        let editor = plain
+            .ok()
+            .and_then(|answer| system.program(parse_mime(&answer).0?))
+            .filter(|program| editor_rank(&program.desktop).is_some());
+        found.list.extend(editor);
+    }
     // A default that is shown is the first of them.
     let others = usize::from(found.default);
     found.list[others..].sort_by_cached_key(|program| program.name.to_lowercase());
+    found.start = if script {
+        editor_at(&found.list)
+    } else {
+        (!found.list.is_empty()).then_some(0)
+    };
     Ok(found)
+}
+
+/// The first text editor of `list`: one by its category before one that only
+/// takes plain text.
+fn editor_at(list: &[Program]) -> Option<usize> {
+    let ranked = list.iter().enumerate();
+    let ranked = ranked.filter_map(|(ix, program)| Some((editor_rank(&program.desktop)?, ix)));
+    ranked.min().map(|(_, ix)| ix)
+}
+
+/// 0 if the desktop file calls its program a text editor, 1 if that takes
+/// plain text outside a terminal; `None` if it is neither.
+fn editor_rank(desktop: &Path) -> Option<u8> {
+    let text = read_settings(desktop)?;
+    let has = |wanted: &str, item: &str| {
+        group(&text, "[Desktop Entry]")
+            .any(|(key, value)| key == wanted && value.split(';').any(|one| one == item))
+    };
+    if has("Categories", "TextEditor") {
+        return Some(0);
+    }
+    let console = has("Categories", "ConsoleOnly") || has("Terminal", "true");
+    (!console && has("MimeType", "text/plain")).then_some(1)
 }
 
 /// Opens `path` with the program of `desktop`. The default stays as it is.
@@ -692,6 +734,139 @@ esac
             assert_eq!(launch(&system(dir), &entry, &program), refused, "{name}");
         }
         assert!(!dir.join("bin/gio.args").exists());
+    }
+
+    /// A `gio` that answers for a Python file, and for plain text by itself.
+    const SCRIPT_GIO: &str = r#"case "$1" in
+info) printf 'attributes:\n  standard::content-type: text/x-python\n';;
+mime) if [ "$2" = text/plain ]; then cat "$0.plain"; else cat "$0.mime"; fi;;
+esac
+"#;
+
+    /// The programs for an executable script, with `kind` and `plain` as what
+    /// `gio mime` says of its kind and of plain text.
+    fn for_script(dir: &Path, kind: &str, plain: &str) -> Programs {
+        stand_in(dir, "gio", SCRIPT_GIO);
+        fs::write(dir.join("bin/gio.mime"), kind).unwrap();
+        fs::write(dir.join("bin/gio.plain"), plain).unwrap();
+        let script = file(dir, "a.py", b"#!/usr/bin/env python3\n", 0o755);
+        programs(&system(dir), &script).unwrap()
+    }
+
+    fn entry(dir: &Path, id: &str, keys: &str) {
+        desktop(dir, &format!("share/applications/{id}.desktop"), keys);
+    }
+
+    #[test]
+    fn open_with_script_starts_past_the_interpreter() {
+        let temp = Sample::create().unwrap();
+        let dir = temp.dir();
+        entry(
+            dir,
+            "py",
+            "Name=Python\nTerminal=true\nMimeType=text/x-python;",
+        );
+        entry(dir, "a", "Name=Alpha\nMimeType=text/plain;\nTerminal=true");
+        entry(
+            dir,
+            "b",
+            "Name=Beta\nMimeType=text/plain;\nCategories=ConsoleOnly;",
+        );
+        entry(dir, "c", "Name=Gamma\nMimeType=text/x-python;text/plain;");
+        entry(
+            dir,
+            "d",
+            "Name=Vim\nTerminal=true\nCategories=Utility;TextEditor;",
+        );
+        let kind = "Default application for x: py.desktop\nRegistered applications:\n\
+                    \tpy.desktop\n\ta.desktop\n\tb.desktop\n\tc.desktop\n";
+        // Only what takes plain text in a window of its own.
+        let found = for_script(dir, kind, "");
+        assert!(found.default);
+        assert_eq!(names(&found), ["Python", "Alpha", "Beta", "Gamma"]);
+        assert_eq!(found.start, Some(3));
+        // A text editor by its category comes before that.
+        let kind = format!("{kind}\td.desktop\n");
+        let found = for_script(dir, &kind, "");
+        assert_eq!(names(&found), ["Python", "Alpha", "Beta", "Gamma", "Vim"]);
+        assert_eq!(found.start, Some(4));
+    }
+
+    #[test]
+    fn open_with_script_starts_on_a_default_that_is_an_editor() {
+        let temp = Sample::create().unwrap();
+        let dir = temp.dir();
+        entry(dir, "a", "Name=Alpha\nCategories=TextEditor;");
+        entry(dir, "z", "Name=Zed\nCategories=TextEditor;");
+        let kind = "Default application for x: z.desktop\nRegistered applications:\n\
+                    \ta.desktop\n\tz.desktop\n";
+        let found = for_script(dir, kind, "");
+        assert_eq!(names(&found), ["Zed", "Alpha"]);
+        assert_eq!(found.start, Some(0));
+        // With no default, the first in the shown order.
+        let kind = "Registered applications:\n\tz.desktop\n\ta.desktop\n";
+        let found = for_script(dir, kind, "");
+        assert_eq!(names(&found), ["Alpha", "Zed"]);
+        assert_eq!(found.start, Some(0));
+    }
+
+    #[test]
+    fn open_with_script_adds_the_editor_of_plain_text() {
+        let temp = Sample::create().unwrap();
+        let dir = temp.dir();
+        entry(dir, "py", "Name=Python\nMimeType=text/x-python;");
+        entry(dir, "z", "Name=Zed\nMimeType=text/x-python;");
+        entry(dir, "ed", "Name=Editor\nCategories=TextEditor;");
+        let kind = "Default application for x: py.desktop\nRegistered applications:\n\
+                    \tpy.desktop\n\tz.desktop\n";
+        let found = for_script(dir, kind, "Default application for y: ed.desktop\n");
+        assert!(found.default);
+        assert_eq!(names(&found), ["Python", "Editor", "Zed"]);
+        assert_eq!(found.start, Some(1));
+        // Also when the kind of the script has no program at all.
+        let found = for_script(dir, "", "Default application for y: ed.desktop\n");
+        assert!(!found.default);
+        assert_eq!(names(&found), ["Editor"]);
+        assert_eq!(found.start, Some(0));
+    }
+
+    #[test]
+    fn open_with_script_has_no_start_without_an_editor() {
+        let temp = Sample::create().unwrap();
+        let dir = temp.dir();
+        entry(dir, "py", "Name=Python\nMimeType=text/x-python;");
+        entry(dir, "view", "Name=Viewer");
+        let kind = "Default application for x: py.desktop\n";
+        // A default of plain text that is no editor is not added.
+        let found = for_script(dir, kind, "Default application for y: view.desktop\n");
+        assert_eq!(names(&found), ["Python"]);
+        assert_eq!(found.start, None);
+        let found = for_script(dir, "", "");
+        assert_eq!(found, Programs::default());
+    }
+
+    #[test]
+    fn open_with_script_rule_leaves_other_files_as_they_were() {
+        let temp = Sample::create().unwrap();
+        let dir = temp.dir();
+        mime(
+            dir,
+            "Default application for x: view.desktop\nRegistered applications:\n\
+             \tview.desktop\n\ted.desktop\n",
+        );
+        entry(dir, "view", "Name=Viewer");
+        entry(dir, "ed", "Name=Editor\nCategories=TextEditor;");
+        for (name, bytes, mode) in [
+            ("a.png", &b"\x89PNG\r\n"[..], 0o755),
+            ("a.txt", b"words\n", 0o755),
+            // Without the executable bit it is no script.
+            ("a.sh", b"#!/bin/sh\n", 0o644),
+        ] {
+            let path = file(dir, name, bytes, mode);
+            let found = programs(&system(dir), &path).unwrap();
+            assert_eq!(names(&found), ["Viewer", "Editor"], "{name}");
+            assert_eq!(found.start, Some(0), "{name}");
+        }
     }
 
     #[test]

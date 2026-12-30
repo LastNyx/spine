@@ -292,6 +292,11 @@ fn first_program(items: &[Item]) -> Option<usize> {
     })
 }
 
+/// The row of `items` the cursor starts on in the list of `found`.
+fn start_row(items: &[Item], found: &Programs) -> Option<usize> {
+    Some(first_program(items)? + found.start?)
+}
+
 fn rows_height(items: &[Item]) -> f32 {
     let rows = items.iter().map(|item| match item {
         Item::Head(_) => HEAD,
@@ -773,7 +778,10 @@ impl Shell {
             Ok(found) => {
                 if let Some(menu) = &mut self.menu {
                     menu.items = program_items(name, Some(&found));
-                    menu.cursor = step(&menu.items, None, "home");
+                    menu.cursor = start_row(&menu.items, &found);
+                    if let Some(ix) = found.start {
+                        menu.scroll.scroll_to_item(ix);
+                    }
                     menu.programs = found.list;
                 }
             }
@@ -1293,7 +1301,20 @@ mod tests {
         Programs {
             list: (0..count).map(program).collect(),
             default,
+            start: (count > 0).then_some(0),
         }
+    }
+
+    #[test]
+    fn open_with_script_cursor_is_where_the_list_says() {
+        let mut found = found(3, true);
+        let items = program_items("a.py", Some(&found));
+        found.start = Some(2);
+        assert_eq!(start_row(&items, &found), Some(4));
+        // With none, Enter has no row until an arrow key picks one.
+        found.start = None;
+        assert_eq!(start_row(&items, &found), None);
+        assert_eq!(step(&items, None, "down"), Some(2));
     }
 
     #[test]
