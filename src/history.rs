@@ -60,6 +60,8 @@ pub struct Entry {
     /// The position a click goes to: before a step that is done, after one
     /// that is undone.
     pub to: usize,
+    /// What its way back needs is deleted for good.
+    pub gone: bool,
 }
 
 /// The steps as last seen, so that drawing never waits for a step.
@@ -67,6 +69,8 @@ pub struct Entry {
 pub struct Strip {
     labels: Vec<String>,
     position: usize,
+    /// Per step, whether nothing of it can be taken back any more.
+    gone: Vec<bool>,
 }
 
 impl Strip {
@@ -74,6 +78,7 @@ impl Strip {
         Strip {
             labels: history.steps().iter().map(|s| label(&s.action)).collect(),
             position: history.position(),
+            gone: history.steps().iter().map(|s| s.gone_for_good()).collect(),
         }
     }
 
@@ -97,6 +102,7 @@ impl Strip {
                 undone,
                 current: ix + 1 == self.position,
                 to: if undone { ix + 1 } else { ix },
+                gone: self.gone.get(ix) == Some(&true),
             }
         })
     }
@@ -115,6 +121,7 @@ mod tests {
         Strip {
             labels: labels.iter().map(|label| label.to_string()).collect(),
             position,
+            gone: Vec::new(),
         }
     }
 

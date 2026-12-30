@@ -577,6 +577,49 @@ pub fn folder_pictures(folder: &Path) -> Vec<PathBuf> {
     pictures
 }
 
+/// What a folder's tile in the grid shows.
+pub struct Peek {
+    /// How many entries it has; `None` if there are too many to read.
+    pub count: Option<usize>,
+    /// The first of them, folders before files and the largest first, each
+    /// with its size.
+    pub things: Vec<(PathBuf, u64)>,
+}
+
+/// The first `most` things directly in `folder`. `None` for a link, for a
+/// folder that may not be read, or in a network or FUSE mount.
+pub fn peek(folder: &Path, hidden: bool, most: usize) -> Option<Peek> {
+    let system = System::current(hidden);
+    let (parent, name) = (folder.parent()?, folder.file_name()?);
+    // The user opened the parent, so it may be asked where it leads.
+    let folder = fs::canonicalize(parent).ok()?.join(name);
+    if system.remote(&folder) || !fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let mut read = fs::read_dir(&folder).ok()?;
+    let mut entries: Vec<(bool, u64, PathBuf)> = read
+        .by_ref()
+        .take(MINIATURE_ENTRIES)
+        .flatten()
+        .filter(|entry| hidden || !is_hidden(&entry.file_name()))
+        .map(|entry| {
+            // Of a link, the link itself: nothing is followed.
+            let meta = entry.metadata().ok();
+            let is_dir = meta.as_ref().is_some_and(Metadata::is_dir);
+            let bytes = meta.filter(|m| m.is_file()).map_or(0, |m| m.len());
+            (is_dir, bytes, entry.path())
+        })
+        .collect();
+    let count = read.next().is_none().then_some(entries.len());
+    entries.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then_with(|| a.2.cmp(&b.2)));
+    entries.truncate(most);
+    let things = entries.into_iter().map(|(_, bytes, path)| (path, bytes));
+    Some(Peek {
+        count,
+        things: things.collect(),
+    })
+}
+
 /// Which folder a scan reads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Key {
@@ -747,8 +790,7 @@ pub struct Rect {
 
 /// Squarified treemap: a rectangle for each of `bytes`, in their order, which
 /// together cover `width` by `height`.
-#[cfg(test)]
-fn squarify(bytes: &[u64], width: f32, height: f32) -> Vec<Rect> {
+pub fn squarify(bytes: &[u64], width: f32, height: f32) -> Vec<Rect> {
     let values: Vec<f32> = bytes.iter().map(|&bytes| eased(bytes)).collect();
     lay_out(&values, width, height)
 }
@@ -1200,6 +1242,30 @@ impl<T> Previews<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_folder_face_takes_folders_first_and_counts_all() {
+        let name = format!("spine-grid-peek-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("in/sub")).unwrap();
+        fs::write(dir.join("in/small"), "a").unwrap();
+        fs::write(dir.join("in/large"), "aaaa").unwrap();
+        fs::write(dir.join("in/.hidden"), "a").unwrap();
+        let seen = peek(&dir.join("in"), false, 2).unwrap();
+        assert_eq!(seen.count, Some(3));
+        let names: Vec<_> = seen
+            .things
+            .iter()
+            .map(|(path, _)| path.file_name())
+            .collect();
+        assert_eq!(names, [Some(OsStr::new("sub")), Some(OsStr::new("large"))]);
+        assert_eq!(peek(&dir.join("in"), true, 6).unwrap().count, Some(4));
+        assert_eq!(peek(&dir.join("in/sub"), false, 6).unwrap().count, Some(0));
+        std::os::unix::fs::symlink(dir.join("in"), dir.join("link")).unwrap();
+        assert!(peek(&dir.join("link"), false, 6).is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
     use crate::dnd::Sample;
     use std::os::unix::fs::symlink;
 

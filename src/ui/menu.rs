@@ -52,6 +52,9 @@ pub(super) enum Entry {
     Trash,
     Properties,
     PutBack,
+    /// In the Trash only, and it asks first.
+    DeleteForGood,
+    EmptyTrash,
     NewFolder,
     Paste,
     /// Turns the menu into the list of programs.
@@ -78,6 +81,8 @@ impl Entry {
             Entry::NewFolder => Command::NewFolder,
             Entry::Paste => Command::Paste,
             Entry::PutBack
+            | Entry::DeleteForGood
+            | Entry::EmptyTrash
             | Entry::OpenWith
             | Entry::With { .. }
             | Entry::CopyPath
@@ -96,7 +101,9 @@ impl Entry {
             Entry::NewFolder => "Ctrl Shift N",
             Entry::Paste => "Ctrl V",
             Entry::With { default: true, .. } => "Default",
+            Entry::DeleteForGood => "Delete",
             Entry::PutBack
+            | Entry::EmptyTrash
             | Entry::OpenWith
             | Entry::With { .. }
             | Entry::CopyPath
@@ -113,6 +120,8 @@ impl Entry {
             Entry::Trash => "Move to Trash",
             Entry::Properties => "Properties",
             Entry::PutBack => "Put back",
+            Entry::DeleteForGood => "Delete for good…",
+            Entry::EmptyTrash => "Empty Trash…",
             Entry::NewFolder => "New folder",
             Entry::Paste => "Paste",
             Entry::OpenWith => "Open with...",
@@ -185,7 +194,12 @@ fn paste_entry(pasted: Pasted) -> Item {
 /// The menu of `count` selected rows; `folder` if it is one folder.
 fn row_items(place: Place, count: usize, folder: bool) -> Vec<Item> {
     if place == Place::Trash {
-        return vec![entry(Entry::PutBack), Item::Line, entry(Entry::Properties)];
+        return vec![
+            entry(Entry::PutBack),
+            entry(Entry::DeleteForGood),
+            Item::Line,
+            entry(Entry::Properties),
+        ];
     }
     let mut items = if count == 1 {
         let second = if folder {
@@ -220,7 +234,16 @@ fn row_items(place: Place, count: usize, folder: bool) -> Vec<Item> {
     items
 }
 
-/// The menu of the list's empty space; none in the Trash or over results.
+/// The menu of the Trash's empty space; `empty` if nothing is listed.
+fn trash_space_items(empty: bool) -> Vec<Item> {
+    vec![Item::Entry {
+        entry: Entry::EmptyTrash,
+        label: Entry::EmptyTrash.label().into(),
+        off: empty,
+    }]
+}
+
+/// The menu of the folder's empty space; none in the Trash or over results.
 fn space_items(place: Place, pasted: Pasted) -> Option<Vec<Item>> {
     (place == Place::Folder).then(|| {
         vec![
@@ -267,6 +290,11 @@ fn first_program(items: &[Item]) -> Option<usize> {
             }
         )
     })
+}
+
+/// The row of `items` the cursor starts on in the list of `found`.
+fn start_row(items: &[Item], found: &Programs) -> Option<usize> {
+    Some(first_program(items)? + found.start?)
 }
 
 fn rows_height(items: &[Item]) -> f32 {
@@ -507,6 +535,8 @@ impl Shell {
         if view.taken {
             return;
         }
+        // Another panel: the question on deleting is kept.
+        self.drop_question(cx);
         let cursor = step(&items, None, "home");
         self.menu = Some(Menu {
             at,
@@ -561,8 +591,14 @@ impl Shell {
     /// A right click on the empty space of the list.
     pub(super) fn menu_on_space(&mut self, at: (f32, f32), cx: &mut Context<Self>) {
         let view = self.menu_view_now();
-        if view.taken || view.place != Place::Folder {
+        if view.taken || view.place == Place::Results {
             return;
+        }
+        if view.place == Place::Trash {
+            let items = trash_space_items(self.trash_empty());
+            self.unpick_trashed();
+            self.open_menu(at, items, Target::Folder, cx);
+            return cx.notify();
         }
         self.tabs.select_none();
         let pasted = self.paste_known(cx);
@@ -606,6 +642,8 @@ impl Shell {
                 if let Some((ix, handle)) = self.trash_at() {
                     let at = row_point(&handle, ix, TRASH_ROW);
                     self.menu_on_trash(at, cx);
+                } else {
+                    self.menu_on_space(folder_point(), cx);
                 }
             }
             Place::Results => {
@@ -626,7 +664,11 @@ impl Shell {
                 });
                 if let Some(ix) = picked {
                     self.shown = self.handle_of;
-                    let at = row_point(&self.scroll, ix, ROW_HEIGHT);
+                    let pitch = self.tabs.pitch();
+                    let mut at = row_point(&self.scroll, ix / pitch.columns, pitch.height);
+                    // In the grid, at the tile's column.
+                    let tile = self.grid.layout.tile + crate::grid::GAP_X;
+                    at.0 += (ix % pitch.columns) as f32 * tile;
                     self.selected_menu(at, cx);
                 }
             }
@@ -736,7 +778,10 @@ impl Shell {
             Ok(found) => {
                 if let Some(menu) = &mut self.menu {
                     menu.items = program_items(name, Some(&found));
-                    menu.cursor = step(&menu.items, None, "home");
+                    menu.cursor = start_row(&menu.items, &found);
+                    if let Some(ix) = found.start {
+                        menu.scroll.scroll_to_item(ix);
+                    }
                     menu.programs = found.list;
                 }
             }
@@ -812,7 +857,9 @@ impl Shell {
         }
         match menu.target {
             Target::Folder => {
-                if entry == Entry::Properties {
+                if entry == Entry::EmptyTrash {
+                    self.ask_empty_trash(cx);
+                } else if entry == Entry::Properties {
                     self.tabs.select_none();
                     self.show_properties(cx);
                 } else if entry == Entry::Terminal {
@@ -829,6 +876,8 @@ impl Shell {
                     self.say(gone(items.len()), cx);
                 } else if entry == Entry::PutBack {
                     self.put_back_picked(window, cx);
+                } else if entry == Entry::DeleteForGood {
+                    self.ask_delete_picked(cx);
                 } else {
                     self.show_properties(cx);
                 }
@@ -938,6 +987,8 @@ impl Shell {
             }
             // Not of a result, or done before this.
             Entry::PutBack
+            | Entry::DeleteForGood
+            | Entry::EmptyTrash
             | Entry::NewFolder
             | Entry::Paste
             | Entry::OpenWith
@@ -959,6 +1010,11 @@ impl Shell {
         // Light on dark, and dark on light.
         let (paper, ink) = (theme::now().text, theme::now().background);
         let entity = cx.entity();
+        // An entry at an end takes the padding there, so its highlight
+        // reaches the edge of the menu.
+        let entry_at = |item: Option<&Item>| matches!(item, Some(Item::Entry { .. }));
+        let above = entry_at(menu.items.first());
+        let below = entry_at(menu.items.last());
         let rows = menu.items.iter().enumerate().map(|(ix, item)| match item {
             Item::Head(text) => div()
                 .h(px(HEAD))
@@ -982,9 +1038,13 @@ impl Shell {
                 .into_any_element(),
             Item::Entry { entry, label, off } => {
                 let off = *off;
+                let top = if ix == 0 { PAD } else { 0.0 };
+                let bottom = if ix + 1 == menu.items.len() { PAD } else { 0.0 };
                 div()
                     .id(("menu-entry", ix))
-                    .h(px(ROW))
+                    .h(px(ROW + top + bottom))
+                    .pt(px(top))
+                    .pb(px(bottom))
                     .flex_shrink_0()
                     .px(px(SIDE))
                     .flex()
@@ -1021,7 +1081,8 @@ impl Shell {
         let programs = listed.map(|first| {
             div()
                 .id("menu-programs")
-                .max_h(px(list_height(&menu.items, first, size.1)))
+                // Its last row is the menu's, and has the padding below.
+                .max_h(px(list_height(&menu.items, first, size.1) + PAD))
                 .flex()
                 .flex_col()
                 .overflow_y_scroll()
@@ -1053,7 +1114,8 @@ impl Shell {
                 .left(px(left))
                 .top(px(top))
                 .w(px(WIDTH))
-                .py(px(PAD))
+                .when(!above, |d| d.pt(px(PAD)))
+                .when(!below, |d| d.pb(px(PAD)))
                 .flex()
                 .flex_col()
                 .bg(rgb(paper))
@@ -1162,7 +1224,16 @@ mod tests {
     #[test]
     fn menu_in_the_trash_puts_back() {
         let items = row_items(Place::Trash, 2, false);
-        assert_eq!(entries(&items), [Entry::PutBack, Entry::Properties]);
+        let all = [Entry::PutBack, Entry::DeleteForGood, Entry::Properties];
+        assert_eq!(entries(&items), all);
+    }
+
+    #[test]
+    fn empty_trash_is_in_the_menu_of_the_empty_space() {
+        let items = trash_space_items(false);
+        assert_eq!(entries(&items), [Entry::EmptyTrash]);
+        assert!(enabled(&items[0]));
+        assert!(!enabled(&trash_space_items(true)[0]));
     }
 
     #[test]
@@ -1229,7 +1300,7 @@ mod tests {
     #[test]
     fn menu_height_adds_up_its_rows() {
         let items = row_items(Place::Trash, 1, false);
-        let want = 2.0 * PAD + 2.0 * ROW + 2.0 * GAP + 1.0;
+        let want = 2.0 * PAD + 3.0 * ROW + 2.0 * GAP + 1.0;
         assert_eq!(height(&items, 600.0), want);
     }
 
@@ -1241,7 +1312,20 @@ mod tests {
         Programs {
             list: (0..count).map(program).collect(),
             default,
+            start: (count > 0).then_some(0),
         }
+    }
+
+    #[test]
+    fn open_with_script_cursor_is_where_the_list_says() {
+        let mut found = found(3, true);
+        let items = program_items("a.py", Some(&found));
+        found.start = Some(2);
+        assert_eq!(start_row(&items, &found), Some(4));
+        // With none, Enter has no row until an arrow key picks one.
+        found.start = None;
+        assert_eq!(start_row(&items, &found), None);
+        assert_eq!(step(&items, None, "down"), Some(2));
     }
 
     #[test]

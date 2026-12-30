@@ -9,6 +9,9 @@ mod merge_tests;
 pub mod plan;
 #[cfg(test)]
 mod props_tests;
+pub mod purge;
+#[cfg(test)]
+mod purge_tests;
 pub mod run;
 #[cfg(test)]
 mod tests;

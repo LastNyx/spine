@@ -1,5 +1,6 @@
 //! What a copy or move will meet, found out before anything is changed.
 
+use std::collections::HashSet;
 use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -136,6 +137,8 @@ pub struct Plan {
     pub free: u64,
     pub clashes: Vec<Clash>,
     pub(super) nodes: Vec<Node>,
+    /// Sources the run leaves alone, wherever in the plan they are.
+    pub(super) skip: HashSet<PathBuf>,
 }
 
 impl Plan {
@@ -313,5 +316,6 @@ pub fn plan(
         free,
         clashes: planner.clashes,
         nodes,
+        skip: HashSet::new(),
     })
 }

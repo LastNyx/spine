@@ -23,7 +23,7 @@ use super::fs::{
 use super::journal::Journal;
 use super::plan::{Choice, Clash, Kind, Mode, Plan, Side, plan};
 use super::run::{Report, run};
-use super::trash::{Item, Trash, put_back, take_out};
+use super::trash::{Item, NAME_MAX, Trash, numbered, put_back, take_out};
 use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
 
 /// Why a change was not taken back.
@@ -36,6 +36,8 @@ pub enum Why {
     Taken,
     /// A folder the step made now holds something.
     NotEmpty,
+    /// Its way back needs what was deleted from the Trash for good.
+    Purged,
     Failed(String),
 }
 
@@ -662,12 +664,168 @@ impl Action {
 pub struct Step {
     pub action: Action,
     changes: Vec<Change>,
+    /// Named for what was taken out of `changes`: what they need to be taken
+    /// back is deleted for good.
+    gone: Vec<PathBuf>,
+    /// The sources of those items of a copy or move, which `gone` names by
+    /// where they arrived.
+    skip: HashSet<PathBuf>,
 }
 
 impl Step {
     /// Every path the step has changed.
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.changes.iter().flat_map(Change::paths)
+    }
+
+    /// Whether nothing of the step can be taken back, because what that needs
+    /// is deleted for good.
+    pub fn gone_for_good(&self) -> bool {
+        self.changes.is_empty() && !self.gone.is_empty()
+    }
+
+    /// Takes out the changes whose way back needs one of `items`, which are
+    /// deleted. Looks at the disk: an inode number alone may be another file's.
+    fn forget(&mut self, items: &[Item]) {
+        // What the way back of a change needs, and the name to tell it by.
+        let needs = |change: &Change| match change {
+            Change::CreatedDir { path, id }
+            | Change::Created { path, id, .. }
+            | Change::Moved { path, id, .. }
+            | Change::Mode { path, id, .. } => Some((path.clone(), path.clone(), *id)),
+            Change::Trashed { from, path, id, .. } => Some((path.clone(), from.clone(), *id)),
+            Change::RemovedSource { .. } | Change::RemovedDir { .. } => None,
+        };
+        // Folders the step made that are deleted, with all it put in them.
+        let mut folders: Vec<PathBuf> = Vec::new();
+        let mut lost: HashSet<PathBuf> = HashSet::new();
+        for change in &self.changes {
+            let Some((path, named, id)) = needs(change) else {
+                continue;
+            };
+            if same(&path, id).is_ok() {
+                continue;
+            }
+            let deleted = items
+                .iter()
+                .any(|item| (item.id.device, item.id.inode) == (id.device, id.inode));
+            if !deleted && !folders.iter().any(|folder| path.starts_with(folder)) {
+                continue;
+            }
+            if matches!(change, Change::CreatedDir { .. }) {
+                folders.push(path.clone());
+            }
+            // Of a folder and what is in it, only the folder is named.
+            if !self.gone.iter().any(|gone| named.starts_with(gone)) {
+                self.gone.push(named);
+            }
+            lost.insert(path);
+        }
+        let skip: Vec<PathBuf> = self
+            .changes
+            .iter()
+            .filter(|change| needs(change).is_some_and(|(path, ..)| lost.contains(&path)))
+            .filter_map(|change| self.source_of(change))
+            .collect();
+        self.skip.extend(skip);
+        // A source moved across filesystems comes back from its copy.
+        self.changes.retain(|change| match change {
+            Change::RemovedSource { copy, .. } | Change::RemovedDir { copy, .. } => {
+                !lost.contains(copy)
+            }
+            _ => needs(change).is_none_or(|(path, ..)| !lost.contains(&path)),
+        });
+    }
+
+    /// What a change of a copy or move took to where it is.
+    fn source_of(&self, change: &Change) -> Option<PathBuf> {
+        let Action::Transfer {
+            sources,
+            folder,
+            choices,
+            ..
+        } = &self.action
+        else {
+            return None;
+        };
+        let made = match change {
+            Change::Created { from, .. } => return from.clone(),
+            Change::Moved { from, .. } => return Some(from.clone()),
+            Change::CreatedDir { path, .. } => path,
+            _ => return None,
+        };
+        // A made folder does not tell its source: what is in it may.
+        let told = self.changes.iter().find_map(|change| match change {
+            Change::Created {
+                from: Some(from),
+                path,
+                ..
+            }
+            | Change::Moved { from, path, .. } => {
+                let below = path.strip_prefix(made).ok()?.components().count();
+                from.ancestors().nth(below).map(Path::to_path_buf)
+            }
+            Change::RemovedDir { path, copy, .. } if copy == made => Some(path.clone()),
+            _ => None,
+        });
+        if told.is_some() {
+            return told;
+        }
+        // Empty: by its name, which "Keep both" may have numbered.
+        let mut rest = made.strip_prefix(folder).ok()?.components();
+        let name = rest.next()?.as_os_str();
+        let named = |source: &&PathBuf| source.file_name() == Some(name);
+        let numbered_as = |source: &&PathBuf| {
+            choices.get(*source).is_some_and(|c| c.0 == Choice::Both)
+                && source.file_name().is_some_and(|own| {
+                    (2..1000).any(|n| numbered(own, true, &format!(" ({n})"), NAME_MAX) == name)
+                })
+        };
+        let source = sources
+            .iter()
+            .find(named)
+            .or_else(|| sources.iter().find(numbered_as))?;
+        Some(source.join(rest.as_path()))
+    }
+
+    /// Whether `path` is, or is in, what is deleted for good.
+    fn is_gone(&self, path: &Path) -> bool {
+        self.gone.iter().any(|gone| path.starts_with(gone))
+    }
+
+    /// The action without what is deleted, where it names its items itself.
+    /// A copy or move leaves them out of its plan, by `skip`.
+    fn rest(&self) -> Option<Action> {
+        match &self.action {
+            Action::Trash { paths } => Some(Action::Trash {
+                paths: paths.iter().filter(|p| !self.is_gone(p)).cloned().collect(),
+            }),
+            Action::Restore { items } => Some(Action::Restore {
+                items: items
+                    .iter()
+                    .filter(|(_, original)| !self.is_gone(original))
+                    .cloned()
+                    .collect(),
+            }),
+            Action::Permissions { items, add, remove } => Some(Action::Permissions {
+                items: items
+                    .iter()
+                    .filter(|(path, _)| !self.is_gone(path))
+                    .cloned()
+                    .collect(),
+                add: *add,
+                remove: *remove,
+            }),
+            Action::Transfer { .. } | Action::Rename { .. } | Action::NewFolder { .. } => None,
+        }
+    }
+
+    /// What an undo of the step says of what is deleted.
+    fn left_gone(&self) -> impl Iterator<Item = Left> + '_ {
+        self.gone.iter().map(|path| Left {
+            path: path.clone(),
+            why: Why::Purged,
+        })
     }
 }
 
@@ -745,6 +903,8 @@ impl History {
         self.steps.push(Step {
             action,
             changes: changes.to_vec(),
+            gone: Vec::new(),
+            skip: HashSet::new(),
         });
         self.position += 1;
     }
@@ -822,7 +982,7 @@ impl History {
                         let why = match why {
                             Why::Failed(why) => why,
                             Why::Missing => "it is not there any more".into(),
-                            Why::Changed | Why::Taken | Why::NotEmpty => {
+                            Why::Changed | Why::Taken | Why::NotEmpty | Why::Purged => {
                                 "it changed since it was looked at".into()
                             }
                         };
@@ -944,6 +1104,14 @@ impl History {
     /// parts had to be left; only a cancelled undo keeps the rest of it done.
     pub fn undo(&mut self, trash: &Trash, control: &Control) -> Option<Undone> {
         let at = self.position.checked_sub(1)?;
+        // Nothing is touched; the steps before can then be undone.
+        if self.steps[at].gone_for_good() {
+            self.position = at;
+            return Some(Undone {
+                left: self.steps[at].left_gone().collect(),
+                ..Undone::default()
+            });
+        }
         let journal = match self.journal() {
             Ok(journal) => journal,
             Err(error) => {
@@ -956,7 +1124,10 @@ impl History {
             journal.begin("undo", folder);
         }
         if matches!(self.steps[at].action, Action::Restore { .. }) {
-            let undone = self.trash_again(at, trash, journal, control);
+            let mut undone = self.trash_again(at, trash, journal, control);
+            if self.position == at {
+                undone.left.extend(self.steps[at].left_gone());
+            }
             undone.outcome.close();
             return Some(undone);
         }
@@ -975,10 +1146,23 @@ impl History {
         undone.moved.steps(&mut self.steps[at..]);
         if undone.remaining.is_empty() {
             self.position = at;
+            undone.left.extend(self.steps[at].left_gone());
         } else {
             self.steps[at].changes = std::mem::take(&mut undone.remaining);
         }
         Some(undone)
+    }
+
+    /// Told after `items` of the Trash were deleted for good: the done steps
+    /// give up what needed one of them. Blocks: not for the UI thread.
+    pub fn purged(&mut self, items: &[Item]) {
+        if items.is_empty() {
+            return;
+        }
+        // An undone step has no way back to lose: it is run anew.
+        for step in &mut self.steps[..self.position] {
+            step.forget(items);
+        }
     }
 
     /// Puts items of the Trash back where they were, as a new step.
@@ -1104,6 +1288,13 @@ impl History {
         all
     }
 
+    /// What is said of the next step to be done again about what `redo` leaves
+    /// alone, it being deleted for good; empty if nothing of it is.
+    pub fn passed_over(&self) -> Vec<Left> {
+        let next = self.steps.get(self.position);
+        next.map_or_else(Vec::new, |step| step.left_gone().collect())
+    }
+
     /// Looks at what running the next undone step again would meet. `None` if
     /// there is none.
     pub fn prepare_redo(&self, control: &Control) -> Option<Result<Redo, Error>> {
@@ -1114,6 +1305,10 @@ impl History {
             ask: Vec::new(),
             position: self.position,
         };
+        // `redo` passes over it, so there is nothing to look at.
+        if step.gone_for_good() {
+            return Some(Ok(redo));
+        }
         if let Action::Transfer {
             sources,
             folder,
@@ -1121,11 +1316,19 @@ impl History {
             choices,
         } = &step.action
         {
-            let plan = match plan(sources, folder, *mode, control) {
+            let sources: Vec<PathBuf> = sources
+                .iter()
+                .filter(|source| !step.skip.contains(*source))
+                .cloned()
+                .collect();
+            let mut plan = match plan(&sources, folder, *mode, control) {
                 Ok(plan) => plan,
                 Err(error) => return Some(Err(error)),
             };
-            for clash in &plan.clashes {
+            // Below the sources too, and nothing is asked about them.
+            plan.skip.clone_from(&step.skip);
+            let gone = |path: &Path| path.ancestors().any(|path| step.skip.contains(path));
+            for clash in plan.clashes.iter().filter(|clash| !gone(&clash.source)) {
                 match choices.get(&clash.source) {
                     Some((choice, old)) if still_holds(old, &clash.old) => {
                         redo.choices.insert(clash.source.clone(), *choice);
@@ -1145,6 +1348,11 @@ impl History {
             return None;
         }
         let step = self.steps.get(self.position)?;
+        // Run again, it would act on whatever has the paths of the deleted now.
+        if step.gone_for_good() {
+            self.position += 1;
+            return Some(Report::default());
+        }
         let (report, choices) = match &redo.plan {
             Some(plan) => {
                 let report = match self.journal() {
@@ -1159,7 +1367,11 @@ impl History {
             }
             None => {
                 let report = Report {
-                    outcome: self.act(&step.action, Some(trash), control),
+                    outcome: self.act(
+                        step.rest().as_ref().unwrap_or(&step.action),
+                        Some(trash),
+                        control,
+                    ),
                     ..Report::default()
                 };
                 (report, None)

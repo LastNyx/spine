@@ -19,6 +19,41 @@ use crate::watch::Change;
 /// Height of one row of the list.
 pub const ROW_HEIGHT: f32 = 32.0;
 
+/// How the files lie in the list: so many beside each other, in rows so high.
+/// A scroll position is counted in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pitch {
+    pub columns: usize,
+    pub height: f32,
+}
+
+impl Default for Pitch {
+    fn default() -> Self {
+        Pitch {
+            columns: 1,
+            height: ROW_HEIGHT,
+        }
+    }
+}
+
+impl Pitch {
+    /// The first file of the row that is first on screen at `at`.
+    fn first(self, at: f32) -> usize {
+        (at / self.height) as usize * self.columns
+    }
+
+    /// How far down the row of file `ix` begins.
+    fn top(self, ix: usize) -> f32 {
+        (ix / self.columns) as f32 * self.height
+    }
+
+    /// The offset `at` of this pitch in that of `to`, the same file on top.
+    fn moved(self, at: f32, to: Pitch) -> f32 {
+        let below = at - self.top(self.first(at));
+        to.top(self.first(at)) + below.min(to.height - 1.0)
+    }
+}
+
 pub type Rows = Result<Listing, String>;
 
 /// The rows on show and the names selected among them.
@@ -54,6 +89,8 @@ struct Place {
     selection: Selection,
     /// `None` until the list has been looked at: show the selection.
     scroll: Option<f32>,
+    /// What `scroll` is counted in: each folder may be laid out its own way.
+    pitch: Pitch,
 }
 
 impl Place {
@@ -66,6 +103,7 @@ impl Place {
             path,
             selection,
             scroll: None,
+            pitch: Pitch::default(),
         }
     }
 }
@@ -263,6 +301,7 @@ impl Tab {
         changed: impl Fn(&Row) -> bool,
         change: impl FnOnce(&mut Listing),
     ) {
+        let pitch = self.place.pitch;
         let list = self.list();
         let name = |row: &Row| row.file_name().to_os_string();
         let neighbour = self.cursor.filter(|&ix| list.get(ix).is_some_and(&gone));
@@ -283,12 +322,12 @@ impl Tab {
         self.place.selection.vanish(&lost, neighbour);
         let anchor = self.place.scroll.filter(|&at| at > 0.0 && !self.hold);
         let anchor = anchor.and_then(|at| {
-            let first = (at / ROW_HEIGHT) as usize;
+            let first = pitch.first(at);
             let mut rows = self.list().get(first..)?.iter();
             let past = rows.position(|row| !gone(row) && !changed(row))?;
             let row = &self.list()[first + past];
             // How far below the top of the list on screen it is.
-            let below = (first + past) as f32 * ROW_HEIGHT - at;
+            let below = pitch.top(first + past) - at;
             Some((row.file_name().to_os_string(), below))
         });
         if let Some(Ok(rows)) = &mut self.rows {
@@ -297,7 +336,7 @@ impl Tab {
         if let Some((name, below)) = anchor
             && let Some(ix) = self.list().iter().position(|row| row.file_name() == name)
         {
-            self.place.scroll = Some((ix as f32 * ROW_HEIGHT - below).max(0.0));
+            self.place.scroll = Some((pitch.top(ix) - below).max(0.0));
         }
         self.reselect();
     }
@@ -305,13 +344,14 @@ impl Tab {
     /// Changes the list under a scrolled view so that the first row on screen
     /// stays where it is. A list at the top stays at the top.
     fn keeping_place(&mut self, change: impl FnOnce(&mut Listing), shows_hidden: bool) {
+        let pitch = self.place.pitch;
         let anchor = self.place.scroll.filter(|&at| at > 0.0 && !self.hold);
         let anchor = anchor.and_then(|at| {
-            let first = (at / ROW_HEIGHT) as usize;
+            let first = pitch.first(at);
             let row = self.list().get(first..)?;
             // The first from there on that stays on show.
             let row = row.iter().find(|row| shows_hidden || !row.is_hidden())?;
-            Some((row.id, at - first as f32 * ROW_HEIGHT))
+            Some((row.id, at - pitch.top(first)))
         });
         if let Some(Ok(rows)) = &mut self.rows {
             change(rows);
@@ -319,7 +359,7 @@ impl Tab {
         if let Some((id, below)) = anchor
             && let Some(ix) = self.index_of(id)
         {
-            self.place.scroll = Some(ix as f32 * ROW_HEIGHT + below);
+            self.place.scroll = Some(pitch.top(ix) + below);
         }
         self.reselect();
     }
@@ -334,7 +374,8 @@ impl Tab {
             rows.set_view(order, show_hidden);
             self.reselect();
         } else if rows.show_hidden() != show_hidden {
-            self.keeping_place(|rows| rows.set_view(order, show_hidden), show_hidden);
+            let change = |rows: &mut Listing| rows.set_view(order, show_hidden);
+            self.keeping_place(change, show_hidden);
         }
     }
 
@@ -354,6 +395,8 @@ pub struct Tabs {
     /// One sort and one hidden setting for the whole window.
     order: Order,
     show_hidden: bool,
+    /// The list's, or the grid's: one view for the window.
+    pitch: Pitch,
     /// Tabs closed this run, each with the index it had, the last closed last.
     closed: Vec<(usize, Tab)>,
 }
@@ -376,6 +419,7 @@ impl Tabs {
             reads: Vec::new(),
             order: Order::default(),
             show_hidden: false,
+            pitch: Pitch::default(),
             closed: Vec::new(),
         }
     }
@@ -550,6 +594,27 @@ impl Tabs {
 
     pub fn order(&self) -> Order {
         self.order
+    }
+
+    pub fn pitch(&self) -> Pitch {
+        self.pitch
+    }
+
+    /// Whether the active tab's scroll position is counted in another layout
+    /// than the one on show.
+    pub fn stale(&self) -> bool {
+        let place = &self.active().place;
+        place.scroll.is_some() && place.pitch != self.pitch
+    }
+
+    /// The list is laid out anew: the active tab keeps the file it has on top,
+    /// and its selection. Another tab, or a place in the history, does so when
+    /// it is shown.
+    pub fn set_pitch(&mut self, pitch: Pitch) {
+        self.pitch = pitch;
+        let place = &mut self.active_mut().place;
+        let old = std::mem::replace(&mut place.pitch, pitch);
+        place.scroll = place.scroll.map(|at| old.moved(at, pitch));
     }
 
     /// A click on the column header of `key`.
@@ -790,8 +855,10 @@ impl Tabs {
 
     /// Records how far down the active tab's list is.
     pub fn set_scroll(&mut self, offset: f32) {
+        let pitch = self.pitch;
         let tab = self.active_mut();
         tab.place.scroll = Some(offset);
+        tab.place.pitch = pitch;
         tab.hold = false;
     }
 
@@ -1255,6 +1322,60 @@ mod tests {
     fn listed(tabs: &Tabs) -> Vec<&str> {
         let rows = tabs.active().rows().unwrap().as_ref().unwrap();
         rows.iter().map(|row| row.name.as_str()).collect()
+    }
+
+    #[test]
+    fn grid_switching_and_resizing_keep_the_selection_and_the_top_file() {
+        let mut tabs = Tabs::new("/a".into());
+        let visit = tabs.active().visit();
+        tabs.apply(visit, batch(0, &["a", "b", "c", "d", "e", "f", "g"]));
+        tabs.select(5);
+        tabs.set_scroll(4.0 * ROW_HEIGHT);
+        let pitch = |columns, height| Pitch { columns, height };
+        tabs.set_pitch(pitch(3, 200.0));
+        assert_eq!(tabs.active().selected(), Some(5));
+        // "e" is in the second row of tiles.
+        assert_eq!(tabs.active().scroll(), Some(200.0));
+        tabs.set_pitch(pitch(2, 250.0));
+        assert_eq!(tabs.active().selected(), Some(5));
+        // "d", which was first in that row, is in the second.
+        assert_eq!(tabs.active().scroll(), Some(250.0));
+        tabs.set_pitch(Pitch::default());
+        assert_eq!(tabs.active().scroll(), Some(2.0 * ROW_HEIGHT));
+        assert_eq!(tabs.active().cursor(), Some(5));
+    }
+
+    #[test]
+    fn views_a_place_in_the_history_is_counted_in_its_own_layout() {
+        let mut tabs = Tabs::new("/a".into());
+        tabs.set_scroll(4.0 * ROW_HEIGHT);
+        tabs.navigate("/a/b".into());
+        let grid = Pitch {
+            columns: 2,
+            height: 200.0,
+        };
+        tabs.set_pitch(grid);
+        assert!(tabs.back());
+        // The list's offset is still counted in rows.
+        assert!(tabs.stale());
+        tabs.set_pitch(grid);
+        assert!(!tabs.stale());
+        assert_eq!(tabs.active().scroll(), Some(400.0));
+    }
+
+    #[test]
+    fn grid_first_tiles_on_screen_survive_an_insert_above() {
+        let mut tabs = Tabs::new("/a".into());
+        tabs.set_pitch(Pitch {
+            columns: 2,
+            height: 200.0,
+        });
+        let visit = tabs.active().visit();
+        tabs.apply(visit, batch(0, &["m", "n", "o", "p"]));
+        // "o" is first on screen, 5 px of its row scrolled off.
+        tabs.set_scroll(205.0);
+        tabs.apply(visit, batch(4, &["a", "b"]));
+        assert_eq!(tabs.active().scroll(), Some(405.0));
     }
 
     #[test]

@@ -341,6 +341,224 @@ fn a_new_folder_that_was_filled_stays() {
     assert_eq!(w.read("src/n/mine"), "mine");
 }
 
+/// Deletes for good what the Trash holds of `names`, and tells the history.
+fn empty_trash_of(w: &mut World, names: &[&str]) {
+    let wanted: Vec<PathBuf> = names.iter().map(|name| w.at(name)).collect();
+    let mut items = w.trash.list().items;
+    items.retain(|item| wanted.contains(&item.original));
+    assert_eq!(items.len(), names.len());
+    let purged = w.trash.purge_items(&items, &Control::default());
+    assert!(purged.kept.is_empty(), "{:?}", purged.kept);
+    w.history.purged(&purged.gone);
+}
+
+/// Which steps the strip greys as deleted for good.
+fn empty_trash_greyed(w: &World) -> Vec<bool> {
+    let strip = crate::history::Strip::of(&w.history);
+    strip.entries().map(|entry| entry.gone).collect()
+}
+
+/// An undo that touches no file and says that `name` is deleted.
+fn empty_trash_step_over(w: &mut World, name: &str) {
+    let before = w.tree();
+    let undone = w.undo();
+    let left: Vec<_> = undone
+        .left
+        .iter()
+        .map(|left| (left.path.clone(), left.why.clone()))
+        .collect();
+    assert_eq!(left, [(w.at(name), Why::Purged)]);
+    assert!(undone.outcome.changes.is_empty());
+    assert_eq!(w.tree(), before);
+}
+
+#[test]
+fn empty_trash_a_step_whose_files_are_gone_is_stepped_over() {
+    let mut w = world();
+    w.put("src/x", "x");
+    w.put("src/a", "a");
+    let control = Control::default();
+    w.history.rename(&w.at("src/x"), OsStr::new("y"), &control);
+    w.history.trash(&[w.at("src/a")], &w.trash, &control);
+    empty_trash_of(&mut w, &["src/a"]);
+    assert_eq!(empty_trash_greyed(&w), [false, true]);
+
+    empty_trash_step_over(&mut w, "src/a");
+    assert_eq!(w.history.position(), 1);
+    // The older step is undone after it.
+    complete(&w.undo());
+    assert_eq!(w.read("src/x"), "x");
+    assert_eq!(w.history.position(), 0);
+}
+
+#[test]
+fn empty_trash_a_step_partly_gone_takes_back_the_rest() {
+    let mut w = world();
+    w.put("src/a", "a");
+    w.put("src/b", "bb");
+    let control = Control::default();
+    w.history
+        .trash(&[w.at("src/a"), w.at("src/b")], &w.trash, &control);
+    empty_trash_of(&mut w, &["src/a"]);
+    assert_eq!(empty_trash_greyed(&w), [false]);
+
+    let undone = w.undo();
+    assert_eq!(undone.left.len(), 1);
+    assert_eq!(undone.left[0].path, w.at("src/a"));
+    assert_eq!(undone.left[0].why, Why::Purged);
+    assert_eq!(w.read("src/b"), "bb");
+    assert!(!w.at("src/a").exists());
+    assert_eq!(w.history.position(), 0);
+}
+
+#[test]
+fn empty_trash_redo_leaves_a_new_file_at_a_gone_path() {
+    let mut w = world();
+    w.put("src/a", "a");
+    w.put("src/b", "bb");
+    let control = Control::default();
+    w.history
+        .trash(&[w.at("src/a"), w.at("src/b")], &w.trash, &control);
+    empty_trash_of(&mut w, &["src/a"]);
+    w.undo();
+    w.put("src/a", "new");
+
+    // Twice: a redo must not forget what is gone.
+    for _ in 0..2 {
+        w.redo();
+        assert_eq!(w.read("src/a"), "new");
+        assert!(!w.at("src/b").exists());
+        assert_eq!(w.trash.list().items.len(), 1);
+        let undone = w.undo();
+        assert_eq!(undone.left.len(), 1);
+        assert_eq!(undone.left[0].why, Why::Purged);
+        assert_eq!(w.read("src/b"), "bb");
+    }
+}
+
+/// A new file at the gone item's source is not moved, and not asked about.
+#[test]
+fn empty_trash_redo_of_a_move_leaves_the_gone_source_alone() {
+    for far in [false, true] {
+        let mut w = world();
+        w.put("src/a", "a");
+        w.put("src/b", "bb");
+        let guard = far.then(across);
+        w.transfer(
+            &["src/a", "src/b"],
+            "dst",
+            Mode::Move,
+            None,
+            &Control::default(),
+        );
+        w.history
+            .trash(&[w.at("dst/a")], &w.trash, &Control::default());
+        empty_trash_of(&mut w, &["dst/a"]);
+        w.undo();
+        w.undo();
+        w.put("src/a", "new");
+
+        assert_eq!(w.redo(), 0);
+        assert_eq!(w.read("src/a"), "new", "far: {far}");
+        assert_eq!(w.read("dst/b"), "bb");
+        assert!(!w.at("dst/a").exists());
+        drop(guard);
+    }
+}
+
+/// The gone item is inside a folder the step copied or moved across.
+#[test]
+fn empty_trash_redo_leaves_out_what_is_gone_from_a_folder() {
+    for (mode, far) in [(Mode::Copy, false), (Mode::Move, true)] {
+        let mut w = world();
+        w.put("src/d/f", "f");
+        w.put("src/d/e/g", "g");
+        w.put("src/d/h", "h");
+        let guard = far.then(across);
+        w.transfer(&["src/d"], "dst", mode, None, &Control::default());
+        w.history.trash(
+            &[w.at("dst/d/f"), w.at("dst/d/e")],
+            &w.trash,
+            &Control::default(),
+        );
+        empty_trash_of(&mut w, &["dst/d/f", "dst/d/e"]);
+        w.undo();
+        w.undo();
+
+        w.redo();
+        assert_eq!(w.read("dst/d/h"), "h", "{mode:?}");
+        assert!(!w.at("dst/d/f").exists(), "{mode:?}");
+        assert!(!w.at("dst/d/e").exists(), "{mode:?}");
+        drop(guard);
+    }
+}
+
+#[test]
+fn empty_trash_redo_of_a_put_back_leaves_the_gone_item_alone() {
+    let mut w = world();
+    w.put("src/a", "a");
+    w.put("src/b", "bb");
+    let control = Control::default();
+    w.history
+        .trash(&[w.at("src/a"), w.at("src/b")], &w.trash, &control);
+    let items = w.trash.list().items;
+    w.history.restore(&items, &w.trash, &control);
+    w.history.trash(&[w.at("src/a")], &w.trash, &control);
+    empty_trash_of(&mut w, &["src/a"]);
+    w.undo();
+    w.undo();
+
+    w.redo();
+    assert_eq!(w.read("src/b"), "bb");
+    assert!(!w.at("src/a").exists());
+}
+
+#[test]
+fn empty_trash_greys_the_copy_of_a_folder_that_is_gone() {
+    let mut w = world();
+    w.put("src/d/f", "f");
+    w.transfer(&["src/d"], "dst", Mode::Copy, None, &Control::default());
+    w.history
+        .trash(&[w.at("dst/d")], &w.trash, &Control::default());
+    empty_trash_of(&mut w, &["dst/d"]);
+    assert_eq!(empty_trash_greyed(&w), [true, true]);
+
+    empty_trash_step_over(&mut w, "dst/d");
+    empty_trash_step_over(&mut w, "dst/d");
+    assert_eq!(w.read("src/d/f"), "f");
+}
+
+#[test]
+fn empty_trash_greys_a_move_across_filesystems_that_is_gone() {
+    let mut w = world();
+    w.put("src/a", "a");
+    let far = across();
+    w.transfer(&["src/a"], "dst", Mode::Move, None, &Control::default());
+    drop(far);
+    w.history
+        .trash(&[w.at("dst/a")], &w.trash, &Control::default());
+    empty_trash_of(&mut w, &["dst/a"]);
+    assert_eq!(empty_trash_greyed(&w), [true, true]);
+
+    empty_trash_step_over(&mut w, "dst/a");
+    empty_trash_step_over(&mut w, "dst/a");
+    assert!(!w.at("src/a").exists());
+}
+
+#[test]
+fn empty_trash_leaves_a_new_folder_of_the_same_name_alone() {
+    let mut w = world();
+    let control = Control::default();
+    w.history.new_folder(&w.at("src/n"), &control);
+    w.history.trash(&[w.at("src/n")], &w.trash, &control);
+    empty_trash_of(&mut w, &["src/n"]);
+    fs::create_dir(w.at("src/n")).unwrap();
+
+    empty_trash_step_over(&mut w, "src/n");
+    empty_trash_step_over(&mut w, "src/n");
+    assert!(w.at("src/n").is_dir());
+}
+
 /// Stops at the `n`th system call, by cancelling or by failing it. `fired`
 /// tells whether there was such a call.
 fn stop_at(

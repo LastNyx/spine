@@ -1,7 +1,8 @@
 //! The freedesktop Trash specification 1.0.
 //!
 //! A file goes to the Trash and comes back only by a rename that replaces
-//! nothing: it is never copied, and nothing below `files/` is ever removed.
+//! nothing: it is never copied. Nothing here removes what is below `files/`;
+//! only `purge` does, for items the user chose to delete for good.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -51,9 +52,17 @@ pub struct Item {
     /// Where it is now.
     pub file: PathBuf,
     pub info: PathBuf,
-    id: Identity,
+    pub(super) id: Identity,
     /// The drive it must go back to, unless it is in the home Trash.
     top: Option<PathBuf>,
+}
+
+impl Item {
+    /// The top folder of the drive whose Trash holds it; `None` for the home
+    /// Trash.
+    pub fn drive(&self) -> Option<&Path> {
+        self.top.as_deref()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -65,10 +74,10 @@ pub struct Listing {
 }
 
 /// One Trash folder, with `files/` and `info/` in it.
-struct Folder {
-    path: PathBuf,
+pub(super) struct Folder {
+    pub(super) path: PathBuf,
     /// `None` for the home Trash, whose paths are absolute.
-    top: Option<PathBuf>,
+    pub(super) top: Option<PathBuf>,
 }
 
 fn unavailable(path: &Path, reason: impl Into<String>) -> Error {
@@ -515,7 +524,7 @@ impl Trash {
 
     /// Every Trash folder there is: the home one and those of the local
     /// mounts.
-    fn folders(&self) -> Vec<Folder> {
+    pub(super) fn folders(&self) -> Vec<Folder> {
         let mut folders = vec![Folder {
             path: self.home(),
             top: None,

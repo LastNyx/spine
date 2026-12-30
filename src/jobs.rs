@@ -15,9 +15,10 @@ use crate::mosaic::Touched;
 use crate::naming;
 use crate::ops::journal::{self, Unfinished};
 use crate::ops::plan::{Choice, Clash, Mode, plan};
+use crate::ops::purge::Purged;
 use crate::ops::run::{Report, run};
 use crate::ops::trash::{Item, Trash};
-use crate::ops::undo::{History, Undone, Why};
+use crate::ops::undo::{History, Left, Undone, Why};
 use crate::ops::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind, Progress};
 
 /// Where a running step is, for the line that shows it.
@@ -224,6 +225,8 @@ pub struct Done {
     pub copies: Vec<PathBuf>,
     /// What was changed on disk, also by a step that was cancelled.
     pub touched: Touched,
+    /// What a deleting for good did.
+    pub purged: Option<Box<Purged>>,
 }
 
 impl Done {
@@ -622,6 +625,7 @@ pub fn transfer(
             Vec::new()
         },
         ask: None,
+        purged: None,
     }
 }
 
@@ -636,17 +640,24 @@ pub enum To {
 
 fn left_behind(undone: &Undone) -> Vec<String> {
     let mut all = lines(&undone.outcome);
-    all.extend(undone.left.iter().map(|left| {
+    all.extend(left_lines(&undone.left));
+    all
+}
+
+/// A line for each path an undo or redo left alone.
+fn left_lines(left: &[Left]) -> Vec<String> {
+    let line = |left: &Left| {
         let name = name_of(&left.path);
         match &left.why {
             Why::Changed => format!("{name} changed since and was left as it is"),
             Why::Missing => format!("{name} is not there any more"),
             Why::Taken => format!("{name} stays: where it was is in use"),
             Why::NotEmpty => format!("{name} stays: it holds something now"),
+            Why::Purged => format!("{name} was deleted for good"),
             Why::Failed(why) => format!("{name} stays: {why}"),
         }
-    }));
-    all
+    };
+    left.iter().map(line).collect()
 }
 
 /// Undoes or does again until `to`, and stops at the first step that does not
@@ -728,20 +739,36 @@ pub fn travel(
                 ..Done::default()
             };
         }
+        // Taken before: once done again, the step is no longer the next.
+        let passed = history.steps()[position].gone_for_good();
+        let gone = left_lines(&history.passed_over());
         let Some(report) = step.with(&mut history, |history| history.redo(redo, trash, control))
         else {
             break;
         };
+        if passed {
+            for left in &gone {
+                step.problem(left);
+            }
+            told.extend(gone);
+            break;
+        }
         changed.add(report.outcome.changes.iter().flat_map(Change::paths));
         step.outcome(&report.outcome);
         for clash in left_alone(&report.clashes) {
             step.problem(&clash);
         }
         told.extend(ran(&report));
-        if history.position() == position {
-            if told.is_empty() {
-                told.push(format!("Nothing changed, so not done again: {what}"));
-            }
+        let stayed = history.position() == position;
+        if stayed && told.is_empty() {
+            told.push(format!("Nothing changed, so not done again: {what}"));
+        }
+        // Of a step partly gone, what the run left alone, as undo names it.
+        for left in &gone {
+            step.problem(left);
+        }
+        told.extend(gone);
+        if stayed {
             break;
         }
     }
@@ -874,6 +901,50 @@ pub fn trash(
     }
 }
 
+/// Deletes items of the Trash for good. The history is held, so that no undo
+/// runs meanwhile, but this is not a step of it and cannot be undone.
+pub fn purge(history: &Mutex<History>, items: &[Item], trash: &Trash, control: &Control) -> Done {
+    let mut step = Logged::start("delete for good", items.len(), None, None);
+    let purged = step.held(history, |history| {
+        let purged = trash.purge_items(items, control);
+        history.purged(&purged.gone);
+        purged
+    });
+    step.changes = purged.gone.len();
+    let mut said = Vec::new();
+    if !purged.cancelled.is_empty() {
+        step.error(&Error::Cancelled);
+        said.push("Cancelled; what was done stays".into());
+    }
+    let kept = purged.kept.iter().map(|(item, why)| {
+        let name = name_of(&item.original);
+        (&item.file, format!("{name} was not deleted: {why}"))
+    });
+    let untidy = purged
+        .untidy
+        .iter()
+        .map(|(path, why)| (path, format!("{}: {why}", name_of(path))));
+    for (path, line) in kept.chain(untidy) {
+        step.problem(&format!("{}: {line}", path.display()));
+        said.push(line);
+    }
+    step.end();
+    // An item that was not deleted may have lost a part.
+    let changed = purged
+        .gone
+        .iter()
+        .chain(purged.kept.iter().map(|(item, _)| item))
+        .chain(&purged.cancelled)
+        .flat_map(|item| [item.file.as_path(), item.info.as_path()]);
+    Done {
+        said: (!said.is_empty()).then(|| said.join("\n")),
+        touched: Touched::of(changed),
+        gone: purged.gone.iter().map(|item| item.file.clone()).collect(),
+        purged: Some(Box::new(purged)),
+        ..Done::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,6 +1041,68 @@ mod tests {
         assert!(text.lines().all(|line| line.starts_with("20")), "{text}");
         let errors = |line: &&str| line.contains(" ERROR ") && line.contains("rename: error: ");
         assert_eq!(text.lines().filter(errors).count(), 1, "{text}");
+    }
+
+    #[test]
+    fn purge_is_no_step_of_the_history() {
+        let t = Temp::new();
+        let marker = t.file("data/marker", "keep me");
+        let a = t.file("a", "a");
+        let history = t.history();
+        let (control, trashed) = (Control::default(), t.trash());
+        trash(&history, std::slice::from_ref(&a), &trashed, &control);
+        let items = trashed.list().items;
+        let done = purge(&history, &items, &trashed, &control);
+        assert_eq!(done.said, None);
+        assert_eq!(done.gone, [items[0].file.clone()]);
+        assert_eq!(done.purged.unwrap().bytes, 1);
+        // Only the move to the Trash is in the history.
+        assert_eq!(history.lock().unwrap().steps().len(), 1);
+        assert!(trashed.list().items.is_empty());
+        assert_eq!(fs::read_to_string(marker).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn empty_trash_redo_passes_over_a_step_deleted_for_good() {
+        let t = Temp::new();
+        let a = t.file("a", "old");
+        let history = t.history();
+        let (control, trashed) = (Control::default(), t.trash());
+        trash(&history, std::slice::from_ref(&a), &trashed, &control);
+        purge(&history, &trashed.list().items, &trashed, &control);
+        let go = |to| travel(&history, to, &Answers::new(), &trashed, &control);
+        let said = Some("a was deleted for good".to_string());
+        assert_eq!(go(To::Undo).said, said);
+        assert_eq!(history.lock().unwrap().position(), 0);
+        // Something else has the path now: the step is not run on it.
+        fs::write(&a, "new").unwrap();
+        assert_eq!(go(To::Redo).said, said);
+        assert_eq!(history.lock().unwrap().position(), 1);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "new");
+        assert!(trashed.list().items.is_empty());
+        // And back again, as often as wanted.
+        assert_eq!(go(To::Undo).said, said);
+        assert_eq!(history.lock().unwrap().position(), 0);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "new");
+    }
+
+    #[test]
+    fn empty_trash_redo_names_what_is_gone_from_a_step_partly_done_again() {
+        let t = Temp::new();
+        let a = t.file("a", "a");
+        let b = t.file("b", "b");
+        let history = t.history();
+        let (control, trashed) = (Control::default(), t.trash());
+        trash(&history, &[a.clone(), b.clone()], &trashed, &control);
+        let mut items = trashed.list().items;
+        items.retain(|item| item.original == a);
+        purge(&history, &items, &trashed, &control);
+        let go = |to| travel(&history, to, &Answers::new(), &trashed, &control);
+        let said = Some("a was deleted for good".to_string());
+        assert_eq!(go(To::Undo).said, said);
+        assert_eq!(go(To::Redo).said, said);
+        assert_eq!(history.lock().unwrap().position(), 1);
+        assert!(!b.exists());
     }
 
     #[test]

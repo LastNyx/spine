@@ -23,7 +23,8 @@
 
 > [!NOTE]
 > Spine is days old, so try it on files you have a copy of. This version can copy, move, merge, rename,
-> make folders, change permissions, move to the Trash and undo. It has no permanent delete.
+> make folders, change permissions, move to the Trash and undo. It deletes for good only what is
+> already in the Trash, and asks first.
 
 ## The stage
 
@@ -41,6 +42,12 @@ Most file managers give the right half of the window to a small thumbnail and a 
 </table>
 
 It also shows SVG, the contents of archives without unpacking them, text and code, and the title and artist of sound files.
+
+## The grid
+
+**List** and **Grid**, at the right of the breadcrumbs, or Ctrl+1 and Ctrl+2, show the files as rows or as tiles. The choice is remembered for the folder on show and everything below it, until another is made there. A tile shows the picture, the video or the first page of a PDF, the first lines of a text, what is in a folder, or else the extension, and below it the name and what the files are sorted by. **Smaller** and **Larger**, or Ctrl and the wheel, go through three sizes: tiles at least 112, 164 or 236 px wide.
+
+The grid takes the preview's place. Space shows the selected file over the whole window and brings the grid back; while Settings or the properties are open, the preview is beside it again. Search results and the Trash stay lists.
 
 ## Search is the title
 
@@ -69,6 +76,8 @@ The insides of hidden folders, `node_modules`, `.git`, caches, build folders and
 </table>
 
 Copy, move, rename, new folder, Trash and permission changes are steps you can undo and redo. Files copied or cut in Dolphin paste in Spine, and the other way round. Alt+Enter shows the properties of the selection and changes its permissions.
+
+In the Trash, **Put back** and **Delete for good…** act on the selected items, and **Empty Trash…** on all that is listed; the Delete key and the right-click menu do the same. Spine first asks, with the names and sizes and the focus on **Keep them**. What is deleted for good cannot be undone, and steps of the history that needed it are greyed; undo and redo pass over them without touching a file.
 
 The right-click menu also opens a file with another installed program, copies paths as text, and opens your terminal in a folder.
 
@@ -106,12 +115,14 @@ This puts Spine into `~/.local` for your user: the program, a menu entry and the
 
 Run it again from a newer release or build to update; a Spine that is open goes on until you close it. `--prefix DIR` installs into another folder, and `--remove` (with the same `--prefix`) takes those three files away again, and the `spine.previous` an update has kept. Where an icon cache is already there (`share/icons/hicolor/icon-theme.cache`), an install and `--remove` refresh it, or else touch the `hicolor` folder so that the old cache is ignored. Your settings, journals and logs in `~/.local/state/spine` stay. Installing never makes Spine your default file manager; [Settings](#settings) can. `--remove` gives folders back to the program that had them if Spine has them at that time, and says so.
 
+What is new in each version is in [CHANGELOG.md](CHANGELOG.md).
+
 ## Settings
 
 **Settings**, at the bottom of the places column, or Ctrl+comma, lays a panel over the preview. Ctrl+comma, Escape or **Close** takes it away, as does selecting a file or opening a folder. Tab and Shift+Tab go from button to button, scrolling to it if need be, Space or Enter presses one.
 
 - **Version:** the version and commit that run, **Check now** and **What is new**, which opens the release page of this version in the browser.
-- **New versions:** whether Spine looks once a day (see [New versions](#new-versions)).
+- **New versions:** whether Spine looks by itself (see [New versions](#new-versions)).
 - **Theme:** dark, light, or like the system, which follows the desktop at once when it changes.
 - **Hidden files:** whether names that start with a dot show from the start. Ctrl+H switches them for now only.
 - **Log:** opens the log folder in a new tab.
@@ -123,7 +134,7 @@ Started with no path or address, Spine opens the tabs it was closed with again, 
 
 ## New versions
 
-Looking for new versions is on. A minute after the start and at most once a day, Spine asks the newest release of this repository on GitHub, at `https://github.com/LastNyx/spine/releases/latest/download`, for two small files: its manifest (version, file name, size and SHA-256) and the signature of it. It sends the plain request and nothing else: no id and no file names. As with any request, the server, and any server GitHub redirects to, sees your IP address. It downloads with `/usr/bin/curl`, over https only, and without `curl` it does not look. **New versions**, **Off** in [Settings](#settings), turns this off. If no release can be found, Spine shows nothing, writes a line to the program log and asks again a day later. **Check now** in Settings asks at once, also when this is off or the day's look is made, and says what it found or why it could not.
+Looking for new versions is on. A few seconds after the start, then each hour while it stays open, and never more than once an hour over all starts and windows, Spine asks the newest release of this repository on GitHub, at `https://github.com/LastNyx/spine/releases/latest/download`, for two small files: its manifest (version, file name, size and SHA-256) and the signature of it. It sends the plain request and nothing else: no id and no file names. As with any request, the server, and any server GitHub redirects to, sees your IP address. It downloads with `/usr/bin/curl`, over https only, and without `curl` it does not look. **New versions**, **Off** in [Settings](#settings), turns this off. If no release can be found, Spine shows nothing, writes a line to the program log and asks again an hour later. A newer version it has already heard of is shown right at the start, without asking. **Check now** in Settings asks at once, also when this is off or the hour's look is made, and says what it found or why it could not.
 
 A newer version is only told of when the manifest is signed with the key built into Spine. **What is new** opens its release page and **Later** hides it for a week. Nothing is installed until you press **Install**: Spine then downloads the archive, saying how much of it has arrived, and calls a slow download off only if less than 1,024 bytes a second arrive for a minute, or after 6 hours. It then compares it with the manifest, starts the new program once with `--version`, and puts it in the place of the old one, which stays beside it as `spine.previous`. If a file step is running when the download is done, Spine installs it when the last step ends; closing Spine before that installs nothing. If anything does not match, nothing changes and the program log says why. Start Spine again to use the new version.
 
@@ -156,7 +167,10 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Key | Does |
 |---|---|
 | Any letter, Ctrl+F | search |
-| Up, Down, Home, End, Page Up, Page Down | move through the list, with Shift to select |
+| Up, Down, Home, End, Page Up, Page Down | move through the list, or by rows of tiles, with Shift to select |
+| Left, Right | one tile back or on, in the grid |
+| Ctrl+1, Ctrl+2 | list, grid |
+| Ctrl and the wheel over the grid | smaller and larger tiles |
 | Enter | open |
 | Ctrl+click, Shift+click, Ctrl+A | select more, select all |
 | Space, Escape | the stage fills the window, and back |
@@ -170,6 +184,7 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste; a copy pasted in its own folder is named "name (2).ext"; also to and from other file managers |
 | F2, Ctrl+Shift+N | rename, new folder |
 | Delete | move to the Trash |
+| Delete, in the Trash | delete the selected items for good, after asking |
 | Alt+Enter, then Alt+Enter or Escape | properties and permissions of the selection, and close them |
 | Menu key, Shift+F10 | the right-click menu of the selection, or of the folder |
 | Ctrl+Z, Ctrl+Shift+Z | undo, redo |
@@ -179,11 +194,11 @@ Each tab keeps its own history, selection and scroll position.
 ## How it is kept safe
 
 - Files are untrusted. `pdftoppm`, `ffmpeg` and `bsdtar` run in a `bubblewrap` sandbox with no network, a memory and time limit, and read access to the one file they are asked about.
-- Programs and scripts are not run when you open them. **Open with...** in the right-click menu opens a script that is text in the program you pick.
+- Programs and scripts are not run when you open them. **Open with...** in the right-click menu opens a script that is text in the program you pick. For an executable script the list starts on a text editor, or on nothing if there is none.
 - A list of files from another program's clipboard is pasted only if every entry is a plain file on this PC. It is moved only if the list is marked as cut; in doubt it is copied. What is on the clipboard is never logged.
 - Network and FUSE folders are never read for a preview you did not ask for.
 - Permissions change only for files you own, and never through a link: the file is held open, checked to be the one you looked at, and that one is changed. setuid, setgid and sticky are kept as they are. Undo puts the old permissions back only if nobody has changed them since.
-- Besides the files you tell it to change, Spine writes to `~/.cache/spine` (small previews and the search index, readable by you alone), to `~/.local/state/spine/journal` (a record of each step, removed after 30 days once there is nothing left to tell), to `~/.local/state/spine/theme` (one word, `dark`, `light` or `system`, as last chosen in [Settings](#settings)), to `~/.local/state/spine/hidden` (`show` or `hide`, chosen there too), to `~/.local/state/spine/tabs` (the folder of each open tab and which one is in front, readable by you alone, with `tabs.lock` beside it), to `~/.local/state/spine/folders-before` (the program folders opened in before Spine), to `~/.local/state/spine/update` and the two files of the newest release beside it (see [New versions](#new-versions)) and to `~/.local/state/spine/log` (errors, crashes and steps of the last 10 runs, never sent anywhere). The **Open folders in Spine** button in [Settings](#settings) also rewrites Spine's own menu entry, `spine.desktop`.
+- Besides the files you tell it to change, Spine writes to `~/.cache/spine` (small previews and the search index, readable by you alone), to `~/.local/state/spine/journal` (a record of each step, removed after 30 days once there is nothing left to tell), to `~/.local/state/spine/theme` (one word, `dark`, `light` or `system`, as last chosen in [Settings](#settings)), to `~/.local/state/spine/hidden` (`show` or `hide`, chosen there too), to `~/.local/state/spine/tabs` (the folder of each open tab and which one is in front, readable by you alone, with `tabs.lock` beside it), to `~/.local/state/spine/views` (the folders you chose List or Grid for and the tile size, readable by you alone, with `views.lock` beside it), to `~/.local/state/spine/folders-before` (the program folders opened in before Spine), to `~/.local/state/spine/update` and the two files of the newest release beside it (see [New versions](#new-versions)) and to `~/.local/state/spine/log` (errors, crashes and steps of the last 10 runs, never sent anywhere). The **Open folders in Spine** button in [Settings](#settings) also rewrites Spine's own menu entry, `spine.desktop`.
 - If Spine ends in the middle of a step (a crash, a power cut), the next start says which step was cut off, how far it came, where the item it stopped at is now, and which temporary files were left. Nothing is finished, undone or removed by itself. Network and FUSE folders are not looked at.
 - To send a log with a bug report, look through it first: it holds file and folder names.
 
@@ -191,7 +206,7 @@ A test kills the program at random moments during copies, moves, merges and undo
 
 ## Not there yet
 
-Sharing copied or cut files with other programs on X11 or on a desktop without `ext_data_control_v1`, changing the owner, permissions of everything inside a folder, ACLs, network folders, icon view, packages.
+Sharing copied or cut files with other programs on X11 or on a desktop without `ext_data_control_v1`, changing the owner, permissions of everything inside a folder, ACLs, network folders, packages.
 
 ## How it is made
 

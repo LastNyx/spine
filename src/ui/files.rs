@@ -19,6 +19,7 @@ use super::menu::Pasted;
 use super::{Mini, ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, folder_name, item_count};
 use crate::clash::Answers;
 use crate::clipboard::{Clipboard, Content as Found, Event};
+use crate::doomed;
 use crate::history::Strip;
 use crate::jobs::{self, Done, How, Jobs};
 use crate::listing::{self, Row};
@@ -38,7 +39,7 @@ const TICK: Duration = Duration::from_millis(100);
 /// How long a step runs before it is shown.
 const SHOWN_AFTER: Duration = Duration::from_secs(1);
 /// Miniatures the shelf shows.
-const FAN: usize = 5;
+pub(super) const FAN: usize = 5;
 const NOTHING: &str = "Nothing picked up yet. Ctrl C or Ctrl X picks files up";
 
 /// What a finished step brings back.
@@ -617,6 +618,11 @@ impl Shell {
         let open = done.said.is_some() || done.ask.is_some();
         if open && self.files.closing == Closing::Waiting {
             self.files.closing = Closing::No;
+        }
+        if let Some(purged) = &done.purged
+            && !purged.gone.is_empty()
+        {
+            self.say(&doomed::done_line(purged.gone.len(), purged.bytes), cx);
         }
         // Stays until dismissed: never only a message that fades.
         self.panels.reports.extend(done.said);

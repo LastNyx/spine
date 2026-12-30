@@ -1,0 +1,59 @@
+# Changelog
+
+## 0.1.3
+
+**New**
+
+- The Trash can now be emptied for good: "Empty Trash…" deletes all that is listed, and "Delete for good…" or the Delete key the selected items.
+- Both ask first. What is deleted this way cannot be undone, not with Ctrl+Z and not from another file manager.
+- Grid view: "Grid" at the top right, or Ctrl+2, shows your files as tiles with their pictures and what is in each folder. Ctrl+1 goes back to the list.
+- Three tile sizes, with "Smaller" and "Larger" or Ctrl and the wheel.
+- Each folder remembers list or grid, and the folders below it follow until you choose another there.
+
+**Changed**
+
+- "Open with…" on an executable script starts on a text editor, or on nothing if there is none.
+- Steps in the history whose files were deleted for good are greyed and say so. Undo and redo pass over them without touching a file.
+- Where only some files of a step were deleted for good, redo leaves those alone, names them and does the rest.
+- A new version is told of right after the start, and Spine looks for one at most once an hour instead of once a day.
+
+**Fixed**
+
+- In the Trash, "Put back" is off when nothing is selected.
+- In Settings, "Version" and "Default program" line up with the text beside them.
+- A thin strip no longer shows above or below the highlighted first or last entry of the right-click menu.
+
+## 0.1.2
+
+**New**
+
+- Right-click menu on files, folders, empty space and in the Trash, with "Open with…", "Copy path" and "Open terminal here". Shift+F10 opens it from the keyboard.
+- Settings (Ctrl+comma): version, "Check now", updates on or off, dark, light or like the system, hidden files, and the log folder.
+- Spine can become your default file manager with a button in Settings, and give it back. Installing never does this by itself.
+- Your tabs come back when you open Spine again. Ctrl+Shift+T reopens the tab you closed last.
+
+**Changed**
+
+- A video preview stays still when the mouse passes over it. Press and drag to look through it.
+- The theme and update switches moved from the left column into Settings.
+
+**Fixed**
+
+- An update is no longer given up after 15 minutes on a slow connection, only when the download stalls.
+- A lock on one of Spine's own files could stay held for a moment after Spine let go of it.
+
+## 0.1.1
+
+The first public release of Spine, a file manager for Linux.
+
+- Previews of pictures, PDFs, videos, sound, archives and text beside the file list.
+- Tabs, and search across your files.
+- Copy, move, rename, new folder and Trash, with undo and redo. When names clash you see both versions and pick.
+- Copy and cut files to and from Dolphin.
+- Properties and permissions with Alt+Enter.
+- Dark and light theme.
+- Signed updates: Spine looks once a day and installs only when you press Install.
+
+## 0.1.0
+
+Not published.

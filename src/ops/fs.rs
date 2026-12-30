@@ -540,8 +540,9 @@ fn unchanged(before: &Metadata, now: &Metadata) -> bool {
             || (before.ctime(), before.ctime_nsec()) == (now.ctime(), now.ctime_nsec()))
 }
 
-/// The only unlink of a user's file: the source of a move across filesystems,
-/// once `copy` is complete and synced. `seen` is the source as it was copied.
+/// The only unlink of a user's file outside a Trash folder (`purge` deletes
+/// what is in one): the source of a move across filesystems, once `copy` is
+/// complete and synced. `seen` is the source as it was copied.
 pub(super) fn remove_moved_source(
     source: &Path,
     seen: &Metadata,
@@ -582,6 +583,8 @@ pub(super) struct Walk<'a> {
     pub out: &'a mut Outcome,
     /// What makes way for the next file or link.
     pub replace: Option<Replace<'a>>,
+    /// Sources that are not copied.
+    pub skip: Option<&'a HashSet<PathBuf>>,
     /// Files with more than one name, by their first copy.
     links: HashMap<(u64, u64), (Identity, PathBuf)>,
     /// Folders made here, which must never be read as sources.
@@ -597,6 +600,7 @@ impl<'a> Walk<'a> {
             control,
             out,
             replace: None,
+            skip: None,
             links: HashMap::new(),
             made: HashSet::new(),
             files: Vec::new(),
@@ -604,8 +608,16 @@ impl<'a> Walk<'a> {
         }
     }
 
+    pub(super) fn skips(&self, source: &Path) -> bool {
+        self.skip.is_some_and(|skip| skip.contains(source))
+    }
+
     pub(super) fn entry(&mut self, source: &Path, target: &Path) -> Result<(), Error> {
         self.control.checkpoint()?;
+        if self.skips(source) {
+            self.control.add_item();
+            return Ok(());
+        }
         let meta = lstat(source)?;
         let kind = meta.file_type();
         if kind.is_dir() {
