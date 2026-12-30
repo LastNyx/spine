@@ -527,7 +527,7 @@ impl Shell {
             .child(note(if off {
                 "Spine does not look by itself. Check now still works.".into()
             } else {
-                "Spine looks once a day and tells you. It installs only when you press Install."
+                "Spine looks at most once an hour and tells you. It installs only when you press Install."
                     .into()
             }));
 

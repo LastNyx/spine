@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     ClickEvent, Context, FontWeight, Modifiers, MouseButton, MouseDownEvent, RenderImage,
-    ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, prelude::*,
-    px, rgb, uniform_list,
+    ScrollHandle, ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, div,
+    prelude::*, px, rgb, uniform_list,
 };
 use image::Frame;
 
@@ -81,9 +81,9 @@ impl Drop for Asked {
 }
 
 /// The first look for a new version, after the start.
-const FIRST_LOOK: Duration = Duration::from_secs(60);
-/// How often it is asked whether a day has passed.
-const LOOK_AGAIN: Duration = Duration::from_secs(60 * 60);
+const FIRST_LOOK: Duration = Duration::from_secs(3);
+/// The wait after a look that had no address or no state folder.
+const NOTHING_TO_ASK: Duration = Duration::from_secs(60 * 60);
 /// How often the notice says how much of a download has arrived.
 const DOWNLOAD_TICK: Duration = Duration::from_millis(500);
 
@@ -92,7 +92,7 @@ const DOWNLOAD_TICK: Duration = Duration::from_millis(500);
 pub(super) struct Updates {
     /// `None` without an address, a key or curl; then nothing is shown.
     pub(super) source: Option<Arc<Source>>,
-    /// The daily look for new versions is switched off.
+    /// The look for new versions is switched off.
     pub(super) off: bool,
     offer: Option<Offer>,
     /// "Check now" found `offer`, which is told of even with the look off.
@@ -1204,7 +1204,8 @@ impl Shell {
         self.panels.cut_off.iter().enumerate().map(notice).collect()
     }
 
-    /// Looks for new versions from a minute after the start on.
+    /// Tells of a known newer version at once, and looks for one shortly after
+    /// the start and then each hour.
     pub(super) fn follow_updates(&mut self, cx: &mut Context<Self>) {
         let Some(source) = Source::built_in() else {
             return;
@@ -1213,51 +1214,68 @@ impl Shell {
             log::warn!("update: curl is missing, so new versions are not looked for");
             return;
         }
-        self.panels.updates.source = Some(Arc::new(source));
-        let start = cx.background_spawn(async {
+        let source = Arc::new(source);
+        self.panels.updates.source = Some(source.clone());
+        let start = cx.background_spawn(async move {
             let running = std::env::current_exe().ok();
             let program = running.and_then(|path| Program::installed(&path));
-            let off = update::state_folder().is_some_and(|state| Kept::load(&state).off);
-            (program, off)
+            let state = update::state_folder();
+            let off = state.as_deref().is_some_and(|state| Kept::load(state).off);
+            let known = state.and_then(|state| {
+                update::known(&source, &state, env!("CARGO_PKG_VERSION"), seconds())
+            });
+            (program, off, known)
         });
         cx.spawn(async move |this, cx| {
-            let (program, off) = start.await;
+            let (program, off, known) = start.await;
             let kept = this.update(cx, |this, cx| {
-                this.panels.updates.program = program;
-                this.panels.updates.off = off;
+                let updates = &mut this.panels.updates;
+                updates.program = program;
+                updates.off = off;
+                // "Check now" may have been faster.
+                if !updates.by_hand {
+                    updates.offer = known;
+                }
                 cx.notify();
             });
             if kept.is_err() {
                 return;
             }
             cx.background_executor().timer(FIRST_LOOK).await;
-            while this.update(cx, |this, cx| this.look_for_update(cx)).is_ok() {
-                cx.background_executor().timer(LOOK_AGAIN).await;
+            while let Ok(look) = this.update(cx, |this, cx| this.look_for_update(cx)) {
+                let wait = look.await;
+                cx.background_executor().timer(wait).await;
             }
         })
         .detach();
     }
 
-    fn look_for_update(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = self.panels.updates.source.clone() else {
-            return;
-        };
+    /// Asks if it is time and shows what is known. The task gives how long it
+    /// is until the next look.
+    fn look_for_update(&mut self, cx: &mut Context<Self>) -> Task<Duration> {
+        let source = self.panels.updates.source.clone();
         let look = cx.background_spawn(async move {
-            let state = update::state_folder()?;
-            update::check(&source, &state, env!("CARGO_PKG_VERSION"), seconds())
+            let (source, state) = (source?, update::state_folder()?);
+            let now = seconds();
+            let offer = update::check(&source, &state, env!("CARGO_PKG_VERSION"), now);
+            Some((offer, update::next_look(&state, now)))
         });
         cx.spawn(async move |this, cx| {
-            let offer = look.await;
+            // Without a source or a state folder there is nothing to do soon.
+            let Some((offer, wait)) = look.await else {
+                return NOTHING_TO_ASK;
+            };
             let _ = this.update(cx, |this, cx| {
                 let updates = &mut this.panels.updates;
-                // Switched off, it finds nothing; what "Check now" found stays.
-                if !(updates.off && updates.by_hand) {
+                // A running install keeps its offer. Switched off, a look
+                // finds nothing; what "Check now" found stays.
+                if !updates.working && !(updates.off && updates.by_hand) {
                     updates.offer = offer;
                     cx.notify();
                 }
             });
+            wait
         })
-        .detach();
     }
 
     /// "Check now" in Settings. A found version gets the usual notice.
@@ -1303,7 +1321,7 @@ impl Shell {
         .detach();
     }
 
-    /// "New versions" in Settings: the daily look.
+    /// "New versions" in Settings: the look by itself.
     pub(super) fn set_updates(&mut self, off: bool, cx: &mut Context<Self>) {
         if self.panels.updates.off == off {
             return;
@@ -1318,7 +1336,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             keep.await;
             if !off {
-                let _ = this.update(cx, |this, cx| this.look_for_update(cx));
+                let _ = this.update(cx, |this, cx| this.look_for_update(cx).detach());
             }
         })
         .detach();

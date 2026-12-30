@@ -51,7 +51,9 @@ const SLOWEST: u32 = 1024;
 const STALL: u32 = 60;
 /// The most seconds the whole archive may take.
 const LONGEST: u32 = 6 * 60 * 60;
-const DAY: u64 = 24 * 60 * 60;
+/// The newest release is asked for at most this often.
+const HOUR: u64 = 60 * 60;
+const DAY: u64 = 24 * HOUR;
 const LATER: u64 = 7 * DAY;
 /// How long the new program may take to say its version.
 const ANSWER: Duration = Duration::from_secs(10);
@@ -338,7 +340,7 @@ fn offered(
 /// What is kept in the state folder between runs.
 #[derive(Default, Debug, PartialEq)]
 pub struct Kept {
-    /// The daily look for new versions is switched off.
+    /// The look for new versions is switched off.
     pub off: bool,
     /// When the newest release was last asked for.
     checked: u64,
@@ -448,7 +450,7 @@ fn write_state(state: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
 /// Asks for the newest manifest and its signature, and keeps both if the
 /// signature is right.
 fn ask(source: &Source, state: &Path, ours: &str) -> Result<Option<Offer>, Failure> {
-    // "Check now" and the daily look would write the same files.
+    // "Check now" and the timed look would write the same files.
     static WRITING: Mutex<()> = Mutex::new(());
     let signature_name = format!("{MANIFEST}.minisig");
     let (mut manifest, mut signature) = (Vec::new(), Vec::new());
@@ -462,7 +464,7 @@ fn ask(source: &Source, state: &Path, ours: &str) -> Result<Option<Offer>, Failu
     Ok(offer)
 }
 
-/// "Check now": asks at once, whether the daily look is switched off or was
+/// "Check now": asks at once, whether the look is switched off or was
 /// already made. A newer version that was put off is told of again.
 pub fn check_now(
     source: &Source,
@@ -478,20 +480,36 @@ pub fn check_now(
     Ok(offer)
 }
 
-/// The newer version to tell of, asking for it if a day has passed. What was
-/// last heard is kept, so that it is told again at the next start.
+/// The newer version to tell of, asking for it if an hour has passed.
 pub fn check(source: &Source, state: &Path, ours: &str, now: u64) -> Option<Offer> {
     let kept = Kept::load(state);
     if kept.off {
         return None;
     }
     // A clock that went back does not put the next look off.
-    if kept.checked > now || now - kept.checked >= DAY {
-        // Written first: a failure is not tried again the same day.
+    if kept.checked > now || now - kept.checked >= HOUR {
+        // Written first: a failure is not tried again within the hour.
         Kept::change(state, |kept| kept.checked = now);
         if let Err(failure) = ask(source, state, ours) {
             failure.logged();
         }
+    }
+    known(source, state, ours, now)
+}
+
+/// How long after `check` at `now` the next look is due: what is left of the
+/// hour. An hour if the last look could not be noted or the clock went back.
+pub fn next_look(state: &Path, now: u64) -> Duration {
+    let passed = now.checked_sub(Kept::load(state).checked);
+    let left = passed.and_then(|passed| HOUR.checked_sub(passed));
+    Duration::from_secs(left.filter(|&left| left > 0).unwrap_or(HOUR))
+}
+
+/// The newer version to tell of, as last heard. Nothing is asked: what was
+/// heard is kept, so that it is told again at the next start.
+pub fn known(source: &Source, state: &Path, ours: &str, now: u64) -> Option<Offer> {
+    if Kept::load(state).off {
+        return None;
     }
     let manifest = small_file(&state.join(MANIFEST), SMALL)?;
     let signature = state.join(format!("{MANIFEST}.minisig"));
@@ -1506,7 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn update_no_release_yet_is_quiet_until_the_next_day() {
+    fn update_no_release_yet_is_quiet_until_the_next_hour() {
         let world = World::new();
         world.server.answers.lock().unwrap().clear();
         let at = |now| check(&world.source, &world.state, "0.1.0", now);
@@ -1515,10 +1533,10 @@ mod tests {
             heard.iter().filter(|l| l.starts_with("GET ")).count()
         };
         assert_eq!(at(NOW), None);
-        assert_eq!(at(NOW + DAY - 1), None);
+        assert_eq!(at(NOW + HOUR - 1), None);
         // The manifest only: without one there is no signature to ask for.
         assert_eq!(requests(), 1);
-        assert_eq!(at(NOW + DAY), None);
+        assert_eq!(at(NOW + HOUR), None);
         assert_eq!(requests(), 2);
         assert!(!world.state.join(MANIFEST).exists());
         // What `check` writes to the log, one line for each look.
@@ -1562,7 +1580,7 @@ mod tests {
     }
 
     #[test]
-    fn update_is_asked_for_once_a_day_and_later_hides_it_for_a_week() {
+    fn update_is_asked_for_once_an_hour_and_later_hides_it_for_a_week() {
         let world = World::new();
         let requests = || {
             world
@@ -1574,21 +1592,96 @@ mod tests {
         };
         let at = |now| check(&world.source, &world.state, "0.1.0", now);
         let offer = at(NOW).unwrap();
-        assert!(at(NOW + DAY - 1).is_some());
+        assert!(at(NOW + HOUR - 1).is_some());
         assert_eq!(requests(), 2);
-        assert!(at(NOW + DAY).is_some());
+        assert!(at(NOW + HOUR).is_some());
         assert_eq!(requests(), 4);
-        Kept::put_off(&world.state, offer.version, NOW + DAY);
-        assert_eq!(at(NOW + DAY + LATER - 1), None);
-        assert!(at(NOW + DAY + LATER).is_some());
+        Kept::put_off(&world.state, offer.version, NOW + HOUR);
+        assert_eq!(at(NOW + HOUR + LATER - 1), None);
+        assert!(at(NOW + HOUR + LATER).is_some());
         // Only that version is put off.
         world.release("0.3.0", &world.archive(NEW));
         Kept::put_off(&world.state, offer.version, NOW + 10 * DAY);
         assert_eq!(at(NOW + 10 * DAY).unwrap().version, Version(0, 3, 0));
     }
 
+    fn requests(world: &World) -> usize {
+        let heard = world.server.heard();
+        heard.iter().filter(|l| l.starts_with("GET ")).count()
+    }
+
     #[test]
-    fn settings_check_now_works_with_the_daily_look_off() {
+    fn update_quick_known_version_is_told_of_without_a_request() {
+        let world = World::new();
+        let known = |now| known(&world.source, &world.state, "0.1.0", now);
+        assert_eq!(known(NOW), None);
+        assert_eq!(requests(&world), 0);
+        world.check().unwrap();
+        assert_eq!(known(NOW).unwrap().version, Version(0, 2, 0));
+        assert!(known(NOW + 10 * DAY).is_some());
+        assert_eq!(requests(&world), 2);
+    }
+
+    #[test]
+    fn update_quick_put_off_or_switched_off_is_not_told_of() {
+        let world = World::new();
+        let known = || known(&world.source, &world.state, "0.1.0", NOW);
+        let offer = world.check().unwrap();
+        Kept::put_off(&world.state, offer.version, NOW);
+        assert_eq!(known(), None);
+        Kept::change(&world.state, |kept| kept.later = None);
+        Kept::switch(&world.state, true);
+        assert_eq!(known(), None);
+        Kept::switch(&world.state, false);
+        assert!(known().is_some());
+        assert_eq!(requests(&world), 2);
+    }
+
+    #[test]
+    fn update_quick_second_start_within_the_hour_asks_nothing() {
+        let world = World::new();
+        let at = |now| check(&world.source, &world.state, "0.1.0", now);
+        assert!(at(NOW).is_some());
+        assert!(at(NOW + 3).is_some());
+        assert_eq!(requests(&world), 2);
+        assert!(at(NOW + HOUR).is_some());
+        assert_eq!(requests(&world), 4);
+    }
+
+    #[test]
+    fn update_quick_failed_look_keeps_the_known_version() {
+        let world = World::new();
+        let at = |now| check(&world.source, &world.state, "0.1.0", now);
+        let offer = at(NOW).unwrap();
+        world.server.answers.lock().unwrap().clear();
+        assert_eq!(at(NOW + HOUR), Some(offer));
+        assert_eq!(requests(&world), 3);
+    }
+
+    #[test]
+    fn update_quick_clock_that_went_back_looks_again() {
+        let world = World::new();
+        let at = |now| check(&world.source, &world.state, "0.1.0", now);
+        assert!(at(NOW).is_some());
+        assert!(at(NOW - DAY).is_some());
+        assert_eq!(requests(&world), 4);
+    }
+
+    #[test]
+    fn update_quick_next_look_is_when_the_hour_has_passed() {
+        let world = World::new();
+        let next = |now| next_look(&world.state, now).as_secs();
+        world.check().unwrap();
+        assert_eq!(next(NOW), HOUR);
+        assert_eq!(next(NOW + 1), HOUR - 1);
+        assert_eq!(next(NOW + HOUR - 1), 1);
+        // A look that could not be noted, and a clock that went back.
+        assert_eq!(next(NOW + HOUR), HOUR);
+        assert_eq!(next(NOW - 1), HOUR);
+    }
+
+    #[test]
+    fn settings_check_now_works_with_the_look_off() {
         let world = World::new();
         Kept::switch(&world.state, true);
         assert!(Kept::load(&world.state).off);
@@ -1606,7 +1699,7 @@ mod tests {
         Kept::put_off(&world.state, offer.version, NOW);
         assert_eq!(world.check(), None);
         world.release("0.3.0", &world.archive(NEW));
-        // The same day, and the newest there is.
+        // Within the hour, and the newest there is.
         let found = check_now(&world.source, &world.state, "0.1.0", NOW).unwrap();
         assert_eq!(found.unwrap().version, Version(0, 3, 0));
         assert_eq!(Kept::load(&world.state).later, None);
