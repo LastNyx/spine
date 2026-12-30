@@ -797,7 +797,7 @@ fn only_ops_the_caches_and_tests_change_files() {
     ];
     // Spine's own files.
     const CACHES: [&str; 3] = ["preview_cache.rs", "index/store.rs", "log_file.rs"];
-    const ALLOWED: [(&str, &str); 32] = [
+    const ALLOWED: [(&str, &str); 37] = [
         // Spine's own program, the one kept before it, the folder beside them
         // in which a new one is checked, and the updater's state files.
         ("update.rs", "DirBuilder::"),
@@ -831,6 +831,12 @@ fn only_ops_the_caches_and_tests_change_files() {
         ("views.rs", "OpenOptions"),
         ("views.rs", "fs::rename"),
         ("views.rs", "remove_file"),
+        // Spine's own file of the pinned folders and its lock, there too.
+        ("pins.rs", "DirBuilder::"),
+        ("pins.rs", "File::options"),
+        ("pins.rs", "OpenOptions"),
+        ("pins.rs", "fs::rename"),
+        ("pins.rs", "remove_file"),
         // The sample folder of `--sample`, which it made itself.
         ("dnd.rs", "fs::write"),
         ("dnd.rs", "remove_dir"),
@@ -874,9 +880,10 @@ fn only_ops_the_caches_and_tests_change_files() {
                 && ["rename", "write", "copy", "symlink"]
                     .iter()
                     .any(|word| line.contains(word));
-            // Not the kept tabs or views: each file and its lock are written.
+            // Not the kept tabs, views or pins: each file and its lock are
+            // written.
             if ALLOWED.contains(&(name, "OpenOptions"))
-                && !["kept_tabs.rs", "views.rs"].contains(&name)
+                && !["kept_tabs.rs", "views.rs", "pins.rs"].contains(&name)
             {
                 hit |= [".write(", ".append(", ".create", ".truncate("]
                     .iter()

@@ -6,6 +6,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -440,7 +441,11 @@ fn fill(
     let Some((first, _)) = first else {
         return unreadable();
     };
-    let (from, wanted) = if second {
+    // One hidden thing is the archive's own: `.profile` from `x.tar` is not
+    // what was packed but a hidden file in the folder, so it goes into `x`.
+    let hidden = first.as_os_str().as_bytes().starts_with(b".");
+    let into_folder = second || hidden;
+    let (from, wanted) = if into_folder {
         (staging.to_path_buf(), archive::stem(archive))
     } else {
         kept.remove(0);
@@ -455,14 +460,14 @@ fn fill(
     control.checkpoint()?;
     let folder = parent(archive);
     let target = place(&from, folder, &wanted, &kept, out)?;
-    if second {
+    if into_folder {
         // Ours alone until it was in place.
         let mode = fs::Permissions::from_mode(folder_mode());
         fs::set_permissions(&target, mode).map_err(failed("set the permissions of", &target))?;
     }
     // Where each is now: what was in staging has lost the name of its top.
     for inner in removed {
-        let inner = if second {
+        let inner = if into_folder {
             &inner
         } else {
             inner.strip_prefix(&first).unwrap_or(&inner)

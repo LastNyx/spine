@@ -8,7 +8,7 @@ mod search_view;
 pub mod settings;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -47,7 +47,7 @@ use crate::stage::{
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
 use crate::{
-    Args, archive, dnd, frame, kept_tabs, listing, open, preview, stage, theme, title, video,
+    Args, archive, dnd, frame, kept_tabs, listing, open, pins, preview, stage, theme, title, video,
     views, watch,
 };
 use files::{Files, RowDrag};
@@ -70,6 +70,8 @@ const RESCAN_AFTER: Duration = Duration::from_secs(1);
 const DROPPED_SHOWN: usize = 100;
 /// Width of the places column.
 const PLACES: f32 = 132.0;
+/// How faint a pin whose folder is not there is drawn.
+const PIN_GONE: f32 = 0.45;
 /// How often the free space of the drives is asked for.
 const SPACE_EVERY: Duration = Duration::from_secs(30);
 /// Width of the files column.
@@ -126,6 +128,12 @@ fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
         .text_system()
         .layout_line(text, px(size), &[run], None);
     f32::from(line.width)
+}
+
+/// How faint a pin whose folder is not there is drawn; a pin that is there
+/// is drawn as any other place.
+fn pin_opacity(missing: bool) -> f32 {
+    if missing { PIN_GONE } else { 1.0 }
 }
 
 /// Kept free around a sheet on the stage.
@@ -671,6 +679,15 @@ pub struct Shell {
     /// A press on the top row that becomes a window move if the pointer moves.
     moving: bool,
     places: Vec<Place>,
+    /// The pinned folders, in the user's order.
+    pins: pins::Pins,
+    /// Where the pins are kept; `None` while measuring.
+    pins_store: Option<pins::Store>,
+    /// The pins whose folder is not there now, checked off the UI thread.
+    pins_missing: HashSet<PathBuf>,
+    /// How many changes to the pins there have been, so that what was read
+    /// before one is dropped.
+    pins_asks: u64,
     /// Free bytes of the drives that have answered.
     free: HashMap<PathBuf, u64>,
     asking: Asking,
@@ -742,6 +759,7 @@ impl Shell {
         args: Args,
         kept: Option<kept_tabs::Owner>,
         (store, views): (Option<views::Store>, views::Views),
+        (pins_store, pins): (Option<pins::Store>, pins::Pins),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -811,6 +829,10 @@ impl Shell {
             strip: Strip::default(),
             moving: false,
             places: Vec::new(),
+            pins,
+            pins_store,
+            pins_missing: HashSet::new(),
+            pins_asks: 0,
             free: HashMap::new(),
             asking: Asking::default(),
             changes: 0,
@@ -885,9 +907,13 @@ impl Shell {
                 .update(cx, |this, cx| this.may_close(cx))
                 .unwrap_or(true)
         });
-        // The menu does not stay over a window that is left.
+        // The menu does not stay over a window that is left; another window
+        // may have pinned or moved a folder since it was last at the front.
         cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                this.sync_pins(cx);
+                this.check_pins(cx);
+            } else {
                 this.close_menu(cx);
             }
         })
@@ -896,6 +922,7 @@ impl Shell {
         shell.read_cut_off(cx);
         shell.start_reads(window, cx);
         shell.follow_places(cx);
+        shell.check_pins(cx);
         shell.follow_clipboard(window, cx);
         shell.find_monospace(cx);
         shell
@@ -999,6 +1026,8 @@ impl Shell {
                         index.set_drives(drives.map(|place| place.path.clone()).collect());
                     }
                     this.places = places;
+                    // A drive of a pin may have come or gone with the mounts.
+                    this.check_pins(cx);
                     this.read_mounts(cx);
                     this.measure(cx);
                     cx.notify();
@@ -1044,45 +1073,186 @@ impl Shell {
         }
     }
 
-    /// The column of places, the one holding the open folder in bold.
-    fn places_column(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let current =
-            places::current(&self.places, self.tabs.active().path()).filter(|_| !self.in_trash());
-        let first_drive = self.places.iter().position(|place| place.drive);
-        let mut column = div()
+    /// Writes the pins not yet written, at once, for a window that is closing.
+    fn flush_pins(&self) {
+        if let Some(Err(error)) = self.pins_store.as_ref().map(pins::Store::sync) {
+            log::error!("pins: {error}");
+        }
+    }
+
+    /// Writes what has been pinned or moved and reads the file, off the UI
+    /// thread.
+    fn sync_pins(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.pins_store.clone() else {
+            return;
+        };
+        let asks = self.pins_asks;
+        let reader = store.clone();
+        let synced = cx.background_spawn(async move { reader.sync() });
+        cx.spawn(async move |this, cx| {
+            let synced = synced.await;
+            this.update(cx, |this, cx| match synced {
+                Ok(pins) if this.pins_asks == asks => {
+                    let changed = this.pins != pins;
+                    this.pins = pins;
+                    let kept = &this.pins;
+                    this.pins_missing.retain(|path| kept.has(path));
+                    if changed {
+                        this.check_pins(cx);
+                        cx.notify();
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => store.failed(&error),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Checks off the UI thread which pins are not there now.
+    fn check_pins(&mut self, cx: &mut Context<Self>) {
+        let paths = self.pins.paths().to_vec();
+        if paths.is_empty() {
+            if !self.pins_missing.is_empty() {
+                self.pins_missing.clear();
+                cx.notify();
+            }
+            return;
+        }
+        let asked = paths.clone();
+        let found = cx.background_spawn(async move { places::missing(&asked) });
+        cx.spawn(async move |this, cx| {
+            let missing = found.await;
+            this.update(cx, |this, cx| {
+                if this.pins.paths() != paths.as_slice() {
+                    return;
+                }
+                if this.pins_missing != missing {
+                    this.pins_missing = missing;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Pins or unpins `path`, and writes the file off the UI thread.
+    fn set_pin(&mut self, path: PathBuf, pin: bool, cx: &mut Context<Self>) {
+        if pin && !self.pins.has(&path) && self.pins.paths().len() >= pins::MOST {
+            return self.say(&format!("No more than {} pinned folders", pins::MOST), cx);
+        }
+        let change = if pin {
+            pins::Change::Pin(path.clone())
+        } else {
+            pins::Change::Unpin(path.clone())
+        };
+        self.pins.apply(&change);
+        self.pins_asks += 1;
+        if let Some(store) = &self.pins_store {
+            store.ask(change);
+        }
+        let name = places::last_part(&path);
+        let said = if pin { "Pinned" } else { "Unpinned" };
+        self.say(&format!("{said} {name}"), cx);
+        let kept = &self.pins;
+        self.pins_missing.retain(|path| kept.has(path));
+        self.check_pins(cx);
+        self.sync_pins(cx);
+        cx.notify();
+    }
+
+    /// Moves the pin `path` one place up or down.
+    fn move_pin(&mut self, path: &Path, up: bool, cx: &mut Context<Self>) {
+        let change = pins::Change::Move {
+            path: path.to_path_buf(),
+            up,
+        };
+        self.pins.apply(&change);
+        self.pins_asks += 1;
+        if let Some(store) = &self.pins_store {
+            store.ask(change);
+        }
+        self.sync_pins(cx);
+        cx.notify();
+    }
+
+    /// The column of places: the standard folders, the pins, then the drives,
+    /// with the open folder in bold. Settings stays in reach below them.
+    fn places_column(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let in_trash = self.in_trash();
+        let open = self.tabs.active().path();
+        let mut rows = places::column(&self.places, &self.pins, &self.pins_missing, open);
+        if in_trash {
+            // In the Trash, the Trash is the place that is here.
+            for row in &mut rows {
+                row.current = false;
+            }
+        }
+        let mut list = div()
             .id("places")
-            .w(px(PLACES))
-            .h_full()
-            .flex_shrink_0()
+            .w_full()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .overflow_y_scroll()
             .pt(px(17.))
-            .pb(px(9.))
-            .pl(px(20.))
-            .pr(px(8.));
-        for (ix, place) in self.places.iter().enumerate() {
-            let bold = current == Some(ix);
-            let free = self.free.get(&place.path);
-            let (here, behind) = (place.path.clone(), place.path.clone());
-            let target = place.path.clone();
-            let row = div()
-                .id(("place", ix))
+            .pb(px(9.));
+        let mut first_pin = true;
+        let mut first_drive = true;
+        for (ix, row) in rows.iter().enumerate() {
+            let place = &row.place;
+            let bold = row.current;
+            let missing = row.missing;
+            let gap = (row.pin && first_pin) || (place.drive && first_drive);
+            if row.pin {
+                first_pin = false;
+            }
+            if place.drive {
+                first_drive = false;
+            }
+            let free = if row.pin {
+                None
+            } else {
+                self.free.get(&place.path)
+            };
+            let (here, behind, target) =
+                (place.path.clone(), place.path.clone(), place.path.clone());
+            let name = if row.pin {
+                let face = font("Spine Text");
+                let face = if bold { face.bold() } else { face };
+                let room = PLACES - 20.0 - 8.0;
+                let clean = place.name.replace(char::is_control, " ");
+                listing::cut_middle(&clean, room, |text| {
+                    line_width(window, &face, ROW_TEXT, text)
+                })
+            } else {
+                place.name.replace(char::is_control, " ")
+            };
+            let row_id = if row.pin { "pin" } else { "place" };
+            let mut element = div()
+                .id((row_id, ix))
                 .min_h(px(28.))
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .justify_center()
-                .when(first_drive == Some(ix), |d| d.mt(px(16.)))
+                .when(gap, |d| d.mt(px(16.)))
                 .text_color(rgb(if bold {
                     theme::now().text
                 } else {
                     theme::now().dim
                 }))
+                .opacity(pin_opacity(missing))
                 .hover(|d| d.text_color(rgb(theme::now().text)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
+                        if missing {
+                            return this.say(&places::gone(&here), cx);
+                        }
                         // The current place too: it ends a search.
                         this.close_settings(cx);
                         let path = here.clone();
@@ -1096,29 +1266,45 @@ impl Shell {
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(move |this, _, window, cx| {
+                        if missing {
+                            return this.say(&places::gone(&behind), cx);
+                        }
                         let path = behind.clone();
                         this.change(window, cx, |tabs| tabs.open_path_in_background(path));
                     }),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .truncate()
-                        .when(bold, |d| d.font_weight(FontWeight::BOLD))
-                        .child(place.name.replace(char::is_control, " ")),
-                )
-                .children(free.map(|&free| {
-                    div()
-                        .w_full()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(rgb(theme::now().dim))
-                        .child(format!("{} free", listing::format_size(free)))
-                }));
-            column = column.child(self.drop_target(row, target, false, cx));
+                );
+            if row.pin {
+                let path = target.clone();
+                let full: SharedString = place.path.to_string_lossy().into_owned().into();
+                element = element
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let at = (f32::from(event.position.x), f32::from(event.position.y));
+                            this.menu_on_pin(&path, at, cx);
+                        }),
+                    )
+                    .tooltip(move |_, cx| cx.new(|_| DragName(full.clone())).into());
+            }
+            element = element.child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .when(bold, |d| d.font_weight(FontWeight::BOLD))
+                    .child(name),
+            );
+            element = element.children(free.map(|&free| {
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::now().dim))
+                    .child(format!("{} free", listing::format_size(free)))
+            }));
+            list = list.child(self.drop_target(element, target, false, cx));
         }
-        let in_trash = self.in_trash();
-        let column = column.child(
+        let list = list.child(
             div()
                 .id("trash-place")
                 .min_h(px(28.))
@@ -1157,8 +1343,17 @@ impl Shell {
                 cx.listener(|this, _, window, cx| this.switch_settings(window, cx)),
             )
             .child("Settings");
-        // At the bottom, or below the places where they fill the column.
-        column.child(div().mt_auto().pt(px(16.)).flex_shrink_0().child(settings))
+        // The list scrolls; Settings stays at the bottom, in reach.
+        div()
+            .w(px(PLACES))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .pl(px(20.))
+            .pr(px(8.))
+            .child(list)
+            .child(div().pt(px(16.)).pb(px(9.)).flex_shrink_0().child(settings))
     }
 
     /// Reads, off the UI thread, every folder the tabs have asked for, and then
@@ -2910,6 +3105,7 @@ impl Shell {
     /// Writes the kept tabs, and the choices of view not yet written, at once,
     /// for a window that is closing.
     fn flush_kept(&mut self) {
+        self.flush_pins();
         self.flush_views();
         let Some(owner) = self.kept.clone() else {
             return;
@@ -3910,7 +4106,7 @@ impl Render for Shell {
                             .children(notes),
                     )
                 } else {
-                    body.child(self.places_column(cx))
+                    body.child(self.places_column(window, cx))
                         .child(
                             div()
                                 .map(|d| {
@@ -4195,5 +4391,11 @@ mod tests {
         }
         // And still tells that it is cut.
         assert!(cut_fade(true, true).1 < 1.0 && cut_fade(true, false).0 < 1.0);
+    }
+
+    #[test]
+    fn pins_a_gone_pin_is_faint() {
+        assert_eq!(pin_opacity(false), 1.0);
+        assert!(pin_opacity(true) < 0.5);
     }
 }

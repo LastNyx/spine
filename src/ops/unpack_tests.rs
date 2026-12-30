@@ -195,6 +195,28 @@ fn unpack_one_thing_lands_as_it_is() {
 }
 
 #[test]
+fn unpack_one_hidden_file_goes_into_a_folder_named_after_the_archive() {
+    let world = World::new();
+    let archive = world.archive("dots.tar.gz", &[".profile"]);
+    let done = world.unpack(&archive);
+    assert_eq!(done.said, None);
+    assert_eq!(done.made, Some(world.at("dots")));
+    assert_eq!(world.names(), ["dots", "dots.tar.gz"]);
+    assert_eq!(read(world.at("dots/.profile")), ".profile");
+}
+
+#[test]
+fn unpack_one_hidden_folder_goes_into_a_folder_named_after_the_archive() {
+    let world = World::new();
+    let archive = world.archive("secret.tar.gz", &[".config/spine"]);
+    let done = world.unpack(&archive);
+    assert_eq!(done.said, None);
+    assert_eq!(done.made, Some(world.at("secret")));
+    assert_eq!(world.names(), ["secret", "secret.tar.gz"]);
+    assert_eq!(read(world.at("secret/.config/spine")), ".config/spine");
+}
+
+#[test]
 fn unpack_several_things_of_each_format_go_into_a_folder_named_after_the_archive() {
     for ending in ["zip", "tar.gz", "tar.zst", "7z"] {
         let world = World::new();
