@@ -1010,6 +1010,11 @@ impl Shell {
         // Light on dark, and dark on light.
         let (paper, ink) = (theme::now().text, theme::now().background);
         let entity = cx.entity();
+        // An entry at an end takes the padding there, so its highlight
+        // reaches the edge of the menu.
+        let entry_at = |item: Option<&Item>| matches!(item, Some(Item::Entry { .. }));
+        let above = entry_at(menu.items.first());
+        let below = entry_at(menu.items.last());
         let rows = menu.items.iter().enumerate().map(|(ix, item)| match item {
             Item::Head(text) => div()
                 .h(px(HEAD))
@@ -1033,9 +1038,13 @@ impl Shell {
                 .into_any_element(),
             Item::Entry { entry, label, off } => {
                 let off = *off;
+                let top = if ix == 0 { PAD } else { 0.0 };
+                let bottom = if ix + 1 == menu.items.len() { PAD } else { 0.0 };
                 div()
                     .id(("menu-entry", ix))
-                    .h(px(ROW))
+                    .h(px(ROW + top + bottom))
+                    .pt(px(top))
+                    .pb(px(bottom))
                     .flex_shrink_0()
                     .px(px(SIDE))
                     .flex()
@@ -1072,7 +1081,8 @@ impl Shell {
         let programs = listed.map(|first| {
             div()
                 .id("menu-programs")
-                .max_h(px(list_height(&menu.items, first, size.1)))
+                // Its last row is the menu's, and has the padding below.
+                .max_h(px(list_height(&menu.items, first, size.1) + PAD))
                 .flex()
                 .flex_col()
                 .overflow_y_scroll()
@@ -1104,7 +1114,8 @@ impl Shell {
                 .left(px(left))
                 .top(px(top))
                 .w(px(WIDTH))
-                .py(px(PAD))
+                .when(!above, |d| d.pt(px(PAD)))
+                .when(!below, |d| d.pb(px(PAD)))
                 .flex()
                 .flex_col()
                 .bg(rgb(paper))

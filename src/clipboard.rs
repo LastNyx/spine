@@ -855,7 +855,16 @@ mod tests {
             mode: Mode::Copy,
             id: 4,
         };
-        assert_eq!(reading.answer(start, "box"), Some(want));
+        // A child that another test is starting may hold the pipe open a while.
+        let end = Instant::now() + Duration::from_secs(10);
+        let content = loop {
+            if let Some(content) = reading.answer(start, "box") {
+                break content;
+            }
+            assert!(Instant::now() < end, "no end of the list");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(content, want);
     }
 
     #[test]

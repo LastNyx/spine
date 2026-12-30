@@ -31,6 +31,8 @@ const TITLE: f32 = 150.0;
 const WIDEST: f32 = 720.0;
 /// The height of a button, and of the line beside a title.
 const LINE: f32 = 32.0;
+/// Above and below a line of text beside a title: 26 px of text make `LINE`.
+const TEXT_PAD: f32 = 3.0;
 /// What is left free around a button that Tab has scrolled to.
 const ROOM: f32 = 14.0;
 
@@ -482,6 +484,9 @@ impl Shell {
         };
         let buttons = || div().flex().flex_wrap().gap(px(10.));
         let note = |text: SharedString| div().text_color(dim).child(text);
+        // Text that comes first beside its title lines up with it.
+        let beside = |d: gpui::Div| d.py(px(TEXT_PAD));
+        let text = |text: SharedString| beside(div().child(text));
 
         let commit = option_env!("SPINE_COMMIT").unwrap_or("unknown");
         let now = SystemTime::now()
@@ -489,9 +494,8 @@ impl Shell {
             .map_or(0, |since| since.as_secs());
         let version =
             body()
-                .child(format!(
-                    "Spine {}, commit {commit}",
-                    env!("CARGO_PKG_VERSION")
+                .child(text(
+                    format!("Spine {}, commit {commit}", env!("CARGO_PKG_VERSION")).into(),
                 ))
                 .child(
                     buttons()
@@ -569,32 +573,34 @@ impl Shell {
                 )
             };
         let opening = match &part_of_default.folders {
-            None => body().child(note("Asking the system…".into())),
-            Some(Err(why)) => body().child(note(
+            None => body().child(beside(note("Asking the system…".into()))),
+            Some(Err(why)) => body().child(beside(note(
                 format!("Could not ask which program opens folders: {why}.").into(),
-            )),
-            Some(Ok(Folders::NotInstalled)) => body().child(note(
+            ))),
+            Some(Ok(Folders::NotInstalled)) => body().child(beside(note(
                 "Spine can open folders only as an installed Spine, put there by install.sh."
                     .into(),
-            )),
+            ))),
             Some(Ok(Folders::Other(name))) => body()
-                .child(match name {
-                    Some(name) => folders_in(name),
+                .child(text(match name {
+                    Some(name) => folders_in(name).into(),
                     None => "No program is set to open folders".into(),
-                })
+                }))
                 .child(take()),
-            Some(Ok(Folders::Ours(Some(before)))) => body().child(folders_in("Spine")).child(
-                buttons().child(
-                    self.choice("set-default-back", "", false, cx)
-                        .child(format!("Use {before} again"))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.press_default_app(true, cx);
-                        })),
-                ),
+            Some(Ok(Folders::Ours(Some(before)))) => {
+                body().child(text(folders_in("Spine").into())).child(
+                    buttons().child(
+                        self.choice("set-default-back", "", false, cx)
+                            .child(format!("Use {before} again"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.press_default_app(true, cx);
+                            })),
+                    ),
+                )
+            }
+            Some(Ok(Folders::Ours(None))) => body().child(text(folders_in("Spine").into())).child(
+                note("To use another program, choose it in the system settings.".into()),
             ),
-            Some(Ok(Folders::Ours(None))) => body().child(folders_in("Spine")).child(note(
-                "To use another program, choose it in the system settings.".into(),
-            )),
         }
         .children(
             part_of_default
