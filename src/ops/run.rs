@@ -104,6 +104,10 @@ impl<'a> Run<'a> {
     /// because it was to.
     fn node(&mut self, node: &Node) -> Result<bool, Error> {
         self.control().checkpoint()?;
+        if self.walk.skips(&node.source) {
+            self.passed(node);
+            return Ok(true);
+        }
         if side_at(&node.source)?.is_none_or(|now| now.kind != node.side.kind) {
             self.problem(&node.source, ProblemKind::SourceChanged);
             return Ok(true);
@@ -318,6 +322,7 @@ pub fn run(
         claimed,
         emptied: Vec::new(),
     };
+    run.walk.skip = Some(&plan.skip);
     control.expect(plan.items, plan.bytes);
     let done = control
         .checkpoint()

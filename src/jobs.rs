@@ -739,13 +739,14 @@ pub fn travel(
                 ..Done::default()
             };
         }
-        // Taken before: the step is passed over, and no longer the next.
+        // Taken before: once done again, the step is no longer the next.
+        let passed = history.steps()[position].gone_for_good();
         let gone = left_lines(&history.passed_over());
         let Some(report) = step.with(&mut history, |history| history.redo(redo, trash, control))
         else {
             break;
         };
-        if !gone.is_empty() {
+        if passed {
             for left in &gone {
                 step.problem(left);
             }
@@ -758,10 +759,16 @@ pub fn travel(
             step.problem(&clash);
         }
         told.extend(ran(&report));
-        if history.position() == position {
-            if told.is_empty() {
-                told.push(format!("Nothing changed, so not done again: {what}"));
-            }
+        let stayed = history.position() == position;
+        if stayed && told.is_empty() {
+            told.push(format!("Nothing changed, so not done again: {what}"));
+        }
+        // Of a step partly gone, what the run left alone, as undo names it.
+        for left in &gone {
+            step.problem(left);
+        }
+        told.extend(gone);
+        if stayed {
             break;
         }
     }
@@ -1077,6 +1084,25 @@ mod tests {
         assert_eq!(go(To::Undo).said, said);
         assert_eq!(history.lock().unwrap().position(), 0);
         assert_eq!(fs::read_to_string(&a).unwrap(), "new");
+    }
+
+    #[test]
+    fn empty_trash_redo_names_what_is_gone_from_a_step_partly_done_again() {
+        let t = Temp::new();
+        let a = t.file("a", "a");
+        let b = t.file("b", "b");
+        let history = t.history();
+        let (control, trashed) = (Control::default(), t.trash());
+        trash(&history, &[a.clone(), b.clone()], &trashed, &control);
+        let mut items = trashed.list().items;
+        items.retain(|item| item.original == a);
+        purge(&history, &items, &trashed, &control);
+        let go = |to| travel(&history, to, &Answers::new(), &trashed, &control);
+        let said = Some("a was deleted for good".to_string());
+        assert_eq!(go(To::Undo).said, said);
+        assert_eq!(go(To::Redo).said, said);
+        assert_eq!(history.lock().unwrap().position(), 1);
+        assert!(!b.exists());
     }
 
     #[test]

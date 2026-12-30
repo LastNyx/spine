@@ -2030,6 +2030,16 @@ impl Shell {
                 }
             })
         };
+        // Put back keeps the accent when it is on.
+        let restore = button("restore", "Put back", !view.picked.is_empty()).map(|d| {
+            if view.picked.is_empty() {
+                d.opacity(0.4)
+            } else {
+                d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.put_back_picked(window, cx);
+                }))
+            }
+        });
         let delete = act(
             "purge",
             "Delete for good…",
@@ -2094,13 +2104,7 @@ impl Shell {
                         .gap(px(ROW_GAP))
                         .px(px(ROW_LEFT))
                         .py(px(10.))
-                        .child(
-                            button("restore", "Put back", !view.picked.is_empty()).on_click(
-                                cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.put_back_picked(window, cx);
-                                }),
-                            ),
-                        )
+                        .child(restore)
                         .child(delete)
                         .child(div().flex_1())
                         .child(empty),

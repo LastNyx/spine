@@ -14,10 +14,12 @@
 
 - "Open with…" on an executable script starts on a text editor, or on nothing if there is none.
 - Steps in the history whose files were deleted for good are greyed and say so. Undo and redo pass over them without touching a file.
+- Where only some files of a step were deleted for good, redo leaves those alone, names them and does the rest.
 - A new version is told of right after the start, and Spine looks for one at most once an hour instead of once a day.
 
 **Fixed**
 
+- In the Trash, "Put back" is off when nothing is selected.
 - In Settings, "Version" and "Default program" line up with the text beside them.
 - A thin strip no longer shows above or below the highlighted first or last entry of the right-click menu.
 
