@@ -39,6 +39,9 @@ jobs:
             echo "::error::the tag is $GITHUB_REF_NAME, Cargo.toml says $version"
             exit 1
           fi
+      # A release without a section stops here, before anything is built.
+      - name: CHANGELOG.md has a section for the tag
+        run: packaging/notes.sh "${GITHUB_REF_NAME#v}" >/dev/null
       # For the release job, which has no checkout. Empty if the constant is.
       - name: The public key Spine is built with
         id: key
@@ -74,7 +77,14 @@ jobs:
       - name: Release text
         run: |
           glibc=$(objdump -T target/release/spine | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1)
+          changes=$(packaging/notes.sh "${GITHUB_REF_NAME#v}")
           cat >target/dist/notes.md <<EOF
+          ## What changed
+
+          $changes
+
+          ## Install
+
           For x86_64 Linux. Needs **glibc ${glibc#GLIBC_} or newer**, libxkbcommon, libxkbcommon-x11,
           libxcb, Wayland, fontconfig and a GPU with Vulkan.
 

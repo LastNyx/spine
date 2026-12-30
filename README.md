@@ -115,6 +115,8 @@ This puts Spine into `~/.local` for your user: the program, a menu entry and the
 
 Run it again from a newer release or build to update; a Spine that is open goes on until you close it. `--prefix DIR` installs into another folder, and `--remove` (with the same `--prefix`) takes those three files away again, and the `spine.previous` an update has kept. Where an icon cache is already there (`share/icons/hicolor/icon-theme.cache`), an install and `--remove` refresh it, or else touch the `hicolor` folder so that the old cache is ignored. Your settings, journals and logs in `~/.local/state/spine` stay. Installing never makes Spine your default file manager; [Settings](#settings) can. `--remove` gives folders back to the program that had them if Spine has them at that time, and says so.
 
+What is new in each version is in [CHANGELOG.md](CHANGELOG.md).
+
 ## Settings
 
 **Settings**, at the bottom of the places column, or Ctrl+comma, lays a panel over the preview. Ctrl+comma, Escape or **Close** takes it away, as does selecting a file or opening a folder. Tab and Shift+Tab go from button to button, scrolling to it if need be, Space or Enter presses one.

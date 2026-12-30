@@ -1,5 +1,6 @@
 //! `packaging/pack.sh`, run with a stand-in program and an output folder in a
-//! temp folder; nothing is built.
+//! temp folder; nothing is built. And `packaging/notes.sh`, which takes the
+//! release text out of CHANGELOG.md.
 
 use std::fs::{self, File, FileTimes, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -178,4 +179,93 @@ fn without_a_program_nothing_is_written() {
     let told = String::from_utf8_lossy(&output.stderr);
     assert!(told.contains("cargo build --release"), "{told}");
     assert!(!sandbox.0.join("out").exists());
+}
+
+/// A changelog for the `notes_*` tests.
+const CHANGES: &str = "# Changelog
+
+## 0.1.10
+
+- Ten.
+
+## 0.1.2
+
+## 0.1.1
+
+**New**
+
+- One.
+
+## 0x1x3
+
+- Not a version.
+
+## 0.1.0
+
+First public version.
+";
+
+/// `packaging/notes.sh`, copied into the sandbox beside [`CHANGES`].
+fn notes(version: &str) -> Output {
+    let sandbox = Sandbox::new();
+    let script = sandbox.0.join("packaging/notes.sh");
+    fs::create_dir(sandbox.0.join("packaging")).unwrap();
+    fs::copy(source("packaging/notes.sh"), &script).unwrap();
+    fs::write(sandbox.0.join("CHANGELOG.md"), CHANGES).unwrap();
+    Command::new("/usr/bin/bash")
+        .arg(script)
+        .arg(version)
+        .output()
+        .unwrap()
+}
+
+fn assert_section(version: &str, section: &str) {
+    let output = notes(version);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), section);
+}
+
+fn assert_refused(version: &str, reason: &str) {
+    let output = notes(version);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let told = String::from_utf8_lossy(&output.stderr);
+    assert!(told.contains(reason), "{told}");
+}
+
+#[test]
+fn notes_print_a_section_without_its_heading() {
+    assert_section("0.1.10", "- Ten.\n");
+}
+
+#[test]
+fn notes_print_the_last_section() {
+    assert_section("0.1.0", "First public version.\n");
+}
+
+#[test]
+fn notes_refuse_a_missing_section() {
+    assert_refused("9.9.9", "no section");
+}
+
+#[test]
+fn notes_refuse_an_empty_section() {
+    assert_refused("0.1.2", "empty");
+}
+
+#[test]
+fn notes_compare_the_version_as_text() {
+    assert_section("0.1.1", "**New**\n\n- One.\n");
+    assert_refused("0.1.3", "no section");
+    assert_refused("0.1", "no section");
+}
+
+#[test]
+fn notes_have_a_section_for_the_version_in_cargo_toml() {
+    let output = Command::new("/usr/bin/bash")
+        .arg(source("packaging/notes.sh"))
+        .arg(VERSION)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 }
