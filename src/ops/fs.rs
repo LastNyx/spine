@@ -135,7 +135,7 @@ pub(super) fn discard(temp: &Path, problems: &mut Vec<Problem>) {
     }
 }
 
-fn temporary_name(folder: &Path) -> PathBuf {
+pub(super) fn temporary_name(folder: &Path) -> PathBuf {
     let random = std::collections::hash_map::RandomState::new()
         .build_hasher()
         .finish();
@@ -1090,8 +1090,8 @@ pub(super) fn remove_sources(
     Ok(())
 }
 
-/// Temporary files in `folder` that no living process holds. They are only
-/// listed: removing them is for the user to decide.
+/// Temporary files and staging folders in `folder` that no living process
+/// holds. They are only listed: removing them is for the user to decide.
 pub fn leftovers(folder: &Path) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(folder)? {
@@ -1101,7 +1101,8 @@ pub fn leftovers(folder: &Path) -> io::Result<Vec<PathBuf>> {
         if !name.starts_with(PREFIX.as_bytes()) || !name.ends_with(SUFFIX.as_bytes()) {
             continue;
         }
-        let held = entry.file_type()?.is_file()
+        let kind = entry.file_type()?;
+        let held = (kind.is_file() || kind.is_dir())
             && File::options()
                 .read(true)
                 .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)

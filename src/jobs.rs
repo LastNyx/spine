@@ -19,6 +19,7 @@ use crate::ops::purge::Purged;
 use crate::ops::run::{Report, run};
 use crate::ops::trash::{Item, Trash};
 use crate::ops::undo::{History, Left, Undone, Why};
+use crate::ops::unpack;
 use crate::ops::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind, Progress};
 
 /// Where a running step is, for the line that shows it.
@@ -310,6 +311,7 @@ fn trouble(problem: &Problem) -> String {
             format!("is in the Trash at {}: {reason}", file.display())
         }
         ProblemKind::ModeKept(why) => format!("keeps its permissions: {why}"),
+        ProblemKind::LeftOut(what) => what.clone(),
     };
     format!("{} {what}", name_of(&problem.path))
 }
@@ -860,6 +862,37 @@ pub fn new_folder(history: &Mutex<History>, folder: &Path, control: &Control) ->
         };
     }
     Done::default()
+}
+
+/// Unpacks `archive` beside itself, as one step. The history is not held
+/// while it runs, which may be long.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn unpack(history: &Mutex<History>, archive: &Path, control: &Control) -> Done {
+    let mut step = Logged::start("extract", 1, archive.parent(), None);
+    let journal = match step.held(history, |history| history.start()) {
+        Ok(journal) => journal,
+        Err(error) => {
+            step.error(&error);
+            step.end();
+            return Done::told(error.to_string());
+        }
+    };
+    let out = unpack::unpack(archive, journal, control);
+    step.held(history, |history| {
+        history.record_unpack(archive, &out.changes)
+    });
+    step.outcome(&out);
+    step.end();
+    Done {
+        said: match out.error {
+            // Nothing of it stays, unlike what other steps had done.
+            Some(Error::Cancelled) => Some("Cancelled; nothing was extracted".into()),
+            _ => said(&out, Vec::new()),
+        },
+        touched: touched(&out.changes),
+        made: out.changes.first().map(|change| change.path().into()),
+        ..Done::default()
+    }
 }
 
 /// Switches permission bits on and off, as one step.

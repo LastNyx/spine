@@ -1,11 +1,11 @@
 //! What an archive holds, from the listing of `bsdtar` run by `sandbox`, as a
-//! folder for the mosaic. Nothing is unpacked, and the names are only ever
-//! text: none is used as a path. It blocks, so call it off the UI thread. No
-//! GPUI types.
+//! folder for the mosaic. Nothing is unpacked here (`ops::unpack` does that),
+//! and the listed names are only ever text: none is used as a path. It blocks,
+//! so call it off the UI thread. No GPUI types.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
 use crate::mosaic::{Folder, INNER_TILES, Item, Kind, Size, TILES};
@@ -16,29 +16,56 @@ const ENTRIES: usize = 20_000;
 /// The most an entry counts for, so that no sum of claims overflows.
 const HUGE: u64 = 1 << 40;
 
+const ENDINGS: [&str; 16] = [
+    ".zip",
+    ".tar",
+    ".tar.gz",
+    ".tgz",
+    ".tar.bz2",
+    ".tbz2",
+    ".tar.xz",
+    ".txz",
+    ".tar.zst",
+    ".tzst",
+    ".tar.lz",
+    ".tar.lz4",
+    ".tar.lzma",
+    ".7z",
+    ".rar",
+    ".iso",
+];
+
 /// Whether the name says it is an archive that can be listed.
 pub fn is_archive(path: &Path) -> bool {
-    const ENDINGS: [&str; 16] = [
-        ".zip",
-        ".tar",
-        ".tar.gz",
-        ".tgz",
-        ".tar.bz2",
-        ".tbz2",
-        ".tar.xz",
-        ".txz",
-        ".tar.zst",
-        ".tzst",
-        ".tar.lz",
-        ".tar.lz4",
-        ".tar.lzma",
-        ".7z",
-        ".rar",
-        ".iso",
-    ];
     let name = path.file_name().unwrap_or_default();
     let name = name.to_string_lossy().to_ascii_lowercase();
     ENDINGS.iter().any(|ending| name.ends_with(ending))
+}
+
+/// The name of the archive without its ending, `.tar.gz` as a whole, for the
+/// folder that takes what is in it.
+pub fn stem(path: &Path) -> OsString {
+    let name = path.file_name().unwrap_or_default().as_bytes();
+    let lower = name.to_ascii_lowercase();
+    let ending = ENDINGS
+        .iter()
+        .filter(|ending| lower.ends_with(ending.as_bytes()))
+        .map(|ending| ending.len())
+        .max()
+        .unwrap_or(0);
+    match &name[..name.len() - ending] {
+        // None of these names a new folder.
+        b"" | b"." | b".." => "archive".into(),
+        stem => OsString::from_vec(stem.to_vec()),
+    }
+}
+
+/// The bytes a listing of `bsdtar -tvf` claims for the entries in it.
+pub fn claimed(said: &[u8]) -> u64 {
+    String::from_utf8_lossy(said)
+        .split_terminator('\n')
+        .filter_map(entry)
+        .fold(0, |sum, found| sum.saturating_add(found.bytes.min(HUGE)))
 }
 
 /// Undoes how `bsdtar` prints what is not to go to a terminal.

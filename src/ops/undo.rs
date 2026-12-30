@@ -24,6 +24,7 @@ use super::journal::Journal;
 use super::plan::{Choice, Clash, Kind, Mode, Plan, Side, plan};
 use super::run::{Report, run};
 use super::trash::{Item, NAME_MAX, Trash, numbered, put_back, take_out};
+use super::unpack::unpack_into;
 use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
 
 /// Why a change was not taken back.
@@ -645,6 +646,10 @@ pub enum Action {
         add: u32,
         remove: u32,
     },
+    /// An archive unpacked beside itself.
+    Unpack {
+        archive: PathBuf,
+    },
 }
 
 impl Action {
@@ -656,6 +661,7 @@ impl Action {
             Action::Trash { paths } => paths.first().map(|path| parent(path)),
             Action::Restore { items } => items.first().map(|(_, original)| parent(original)),
             Action::Permissions { items, .. } => items.first().map(|(path, _)| parent(path)),
+            Action::Unpack { archive } => Some(parent(archive)),
         }
     }
 }
@@ -816,7 +822,10 @@ impl Step {
                 add: *add,
                 remove: *remove,
             }),
-            Action::Transfer { .. } | Action::Rename { .. } | Action::NewFolder { .. } => None,
+            Action::Transfer { .. }
+            | Action::Rename { .. }
+            | Action::NewFolder { .. }
+            | Action::Unpack { .. } => None,
         }
     }
 
@@ -948,6 +957,12 @@ impl History {
         self.push(action, &report.outcome.changes);
     }
 
+    /// Adds what unpacking `archive` made as a new step.
+    pub fn record_unpack(&mut self, archive: &Path, changes: &[Change]) {
+        let archive = plain(archive);
+        self.push(Action::Unpack { archive }, changes);
+    }
+
     /// Does what needs no plan, recording it.
     fn act(&self, action: &Action, trash: Option<&Trash>, control: &Control) -> Outcome {
         let mut out = Outcome::default();
@@ -965,6 +980,7 @@ impl History {
             Action::Trash { .. } => "trash",
             Action::Restore { .. } => "put back",
             Action::Permissions { .. } => "permissions",
+            Action::Unpack { .. } => "unpack",
         };
         if let Some(folder) = action.folder() {
             out.begin(doing, folder);
@@ -995,6 +1011,7 @@ impl History {
                 })
             }
             Action::Rename { from, to } => move_into(from, to, control, &mut out),
+            Action::Unpack { archive } => unpack_into(archive, control, &mut out),
             Action::NewFolder { path } => new_folder_into(path, control, &mut out),
             Action::Trash { paths } => {
                 let mut first = None;

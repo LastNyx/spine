@@ -113,10 +113,11 @@ impl Journal {
         &self.path
     }
 
-    pub(super) fn append(&self, done: bool, change: &Change) -> io::Result<()> {
-        let line = line(done, change);
+    /// A line for each change, synced together.
+    pub(super) fn append(&self, done: bool, changes: &[Change]) -> io::Result<()> {
+        let lines: String = changes.iter().map(|change| line(done, change)).collect();
         gate(Op::Write, &self.path)?;
-        self.write(&line)?;
+        self.write(&lines)?;
         gate(Op::Sync, &self.path)?;
         self.file.sync_data()
     }
@@ -479,6 +480,7 @@ impl Unfinished {
             Some("put back") => "Put back into",
             Some("undo") => "Undo in",
             Some("permissions") => "Permissions in",
+            Some("unpack") => "Extract into",
             _ => "A step in",
         };
         let folder = match &self.folder {
