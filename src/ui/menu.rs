@@ -20,7 +20,7 @@ use crate::ops::plan::Mode;
 use crate::ops::trash::Item as Trashed;
 use crate::shelf::Item as Held;
 use crate::tabs::{ROW_HEIGHT, Tabs};
-use crate::{frame, theme};
+use crate::{archive, frame, listing, theme};
 
 const WIDTH: f32 = 250.0;
 const ROW: f32 = 32.0;
@@ -50,6 +50,7 @@ pub(super) enum Entry {
     Cut,
     Rename,
     Trash,
+    Extract,
     Properties,
     PutBack,
     /// In the Trash only, and it asks first.
@@ -86,7 +87,8 @@ impl Entry {
             | Entry::OpenWith
             | Entry::With { .. }
             | Entry::CopyPath
-            | Entry::Terminal => return None,
+            | Entry::Terminal
+            | Entry::Extract => return None,
         })
     }
 
@@ -102,7 +104,8 @@ impl Entry {
             Entry::Paste => "Ctrl V",
             Entry::With { default: true, .. } => "Default",
             Entry::DeleteForGood => "Delete",
-            Entry::PutBack
+            Entry::Extract
+            | Entry::PutBack
             | Entry::EmptyTrash
             | Entry::OpenWith
             | Entry::With { .. }
@@ -118,6 +121,7 @@ impl Entry {
             Entry::Cut => "Cut",
             Entry::Rename => "Rename",
             Entry::Trash => "Move to Trash",
+            Entry::Extract => "Extract here",
             Entry::Properties => "Properties",
             Entry::PutBack => "Put back",
             Entry::DeleteForGood => "Delete for good…",
@@ -191,8 +195,34 @@ fn paste_entry(pasted: Pasted) -> Item {
     }
 }
 
+/// What the menu knows of the picks for "Extract here".
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Unpack {
+    /// Every picked item is an archive.
+    pub archives: bool,
+    /// The folder they are in can be written to.
+    pub writable: bool,
+}
+
+/// The "Extract here" entry: only when every pick is an archive, and off
+/// when the folder cannot be written to.
+fn unpack_entry(count: usize, unpack: Unpack) -> Option<Item> {
+    if !unpack.archives {
+        return None;
+    }
+    let label = match count {
+        1 => "Extract here".into(),
+        _ => format!("Extract {} archives here", listing::group(count)),
+    };
+    Some(Item::Entry {
+        entry: Entry::Extract,
+        label,
+        off: !unpack.writable,
+    })
+}
+
 /// The menu of `count` selected rows; `folder` if it is one folder.
-fn row_items(place: Place, count: usize, folder: bool) -> Vec<Item> {
+fn row_items(place: Place, count: usize, folder: bool, unpack: Unpack) -> Vec<Item> {
     if place == Place::Trash {
         return vec![
             entry(Entry::PutBack),
@@ -230,7 +260,11 @@ fn row_items(place: Place, count: usize, folder: bool) -> Vec<Item> {
     if count == 1 {
         items.push(entry(Entry::Rename));
     }
-    items.extend([entry(Entry::Trash), Item::Line, entry(Entry::Properties)]);
+    items.extend([entry(Entry::Trash), Item::Line]);
+    if let Some(extract) = unpack_entry(count, unpack) {
+        items.extend([extract, Item::Line]);
+    }
+    items.push(entry(Entry::Properties));
     items
 }
 
@@ -373,6 +407,20 @@ impl View {
 /// Which file a path holds. Not its size or time of change, which a file that
 /// is being written changes while staying itself.
 type Mark = Option<(u64, u64, Option<SystemTime>)>;
+
+/// Whether every pick is an archive: a file whose name says so, never a folder.
+fn archive_picks(picks: &[Held]) -> bool {
+    !picks.is_empty()
+        && picks
+            .iter()
+            .all(|item| !item.is_dir && archive::is_archive(&item.path))
+}
+
+/// Whether the folder `path` is in can be written to. Not for the UI thread.
+fn parent_writable(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|folder| rustix::fs::access(folder, rustix::fs::Access::WRITE_OK).is_ok())
+}
 
 /// Not for the UI thread.
 fn marks(paths: &[PathBuf]) -> Vec<Mark> {
@@ -552,28 +600,49 @@ impl Shell {
         cx.notify();
     }
 
-    /// The menu of the files `paths`; `folder` if it is one folder.
-    fn open_files_menu(
-        &mut self,
-        at: (f32, f32),
-        paths: Vec<PathBuf>,
-        folder: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if paths.is_empty() {
+    /// The menu of the picked `files`; the folder is written to while the
+    /// answer is on its way.
+    fn open_files_menu(&mut self, at: (f32, f32), files: Vec<Held>, cx: &mut Context<Self>) {
+        if files.is_empty() {
             return;
         }
-        let items = row_items(self.menu_view_now().place, paths.len(), folder);
+        let count = files.len();
+        let folder = count == 1 && files[0].is_dir;
+        let archives = archive_picks(&files);
+        let paths: Vec<PathBuf> = files.into_iter().map(|item| item.path).collect();
+        let unpack = Unpack {
+            archives,
+            writable: true,
+        };
+        let items = row_items(self.menu_view_now().place, count, folder, unpack);
         let asked = paths.clone();
         let seen = cx.background_spawn(async move { marks(&asked) });
-        self.open_menu(at, items, Target::Files { paths, seen }, cx);
+        let check = archives.then(|| {
+            let checked = paths.clone();
+            cx.background_spawn(async move { checked.iter().all(|path| parent_writable(path)) })
+        });
+        self.open_menu(
+            at,
+            items,
+            Target::Files {
+                paths: paths.clone(),
+                seen,
+            },
+            cx,
+        );
+        if let Some(check) = check {
+            cx.spawn(async move |this, cx| {
+                let writable = check.await;
+                this.update(cx, |this, cx| this.menu_unpackable(&paths, writable, cx))
+                    .ok();
+            })
+            .detach();
+        }
     }
 
     fn selected_menu(&mut self, at: (f32, f32), cx: &mut Context<Self>) {
         let files = self.selected_files();
-        let folder = files.len() == 1 && files[0].is_dir;
-        let paths = files.into_iter().map(|item| item.path).collect();
-        self.open_files_menu(at, paths, folder, cx);
+        self.open_files_menu(at, files, cx);
     }
 
     /// A right click on row `ix` of the folder.
@@ -614,10 +683,14 @@ impl Shell {
         let Some(ix) = hits.iter().position(|hit| hit.path == path) else {
             return;
         };
-        let folder = hits[ix].row.is_dir;
+        let is_dir = hits[ix].row.is_dir;
         self.search.cursor = ix;
         self.moved = true;
-        self.open_files_menu(at, vec![path.to_path_buf()], folder, cx);
+        let held = Held {
+            path: path.to_path_buf(),
+            is_dir,
+        };
+        self.open_files_menu(at, vec![held], cx);
         cx.notify();
     }
 
@@ -627,7 +700,15 @@ impl Shell {
         if items.is_empty() {
             return;
         }
-        let entries = row_items(Place::Trash, items.len(), false);
+        let entries = row_items(
+            Place::Trash,
+            items.len(),
+            false,
+            Unpack {
+                archives: false,
+                writable: true,
+            },
+        );
         self.open_menu(at, entries, Target::Trashed(items), cx);
     }
 
@@ -690,6 +771,43 @@ impl Shell {
             ) {
                 *item = paste_entry(pasted);
             }
+        }
+        if !menu.cursor.is_some_and(|ix| enabled(&menu.items[ix])) {
+            menu.cursor = step(&menu.items, None, "home");
+        }
+        cx.notify();
+    }
+
+    /// Whether the folder of `paths` can be written to, for the Extract entry
+    /// of their menu.
+    pub(super) fn menu_unpackable(
+        &mut self,
+        paths: &[PathBuf],
+        writable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = &mut self.menu else {
+            return;
+        };
+        match &menu.target {
+            Target::Files { paths: shown, .. } if shown.as_slice() == paths => {}
+            _ => return,
+        }
+        let mut changed = false;
+        for item in &mut menu.items {
+            if let Item::Entry {
+                entry: Entry::Extract,
+                off,
+                ..
+            } = item
+                && *off != !writable
+            {
+                *off = !writable;
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
         }
         if !menu.cursor.is_some_and(|ix| enabled(&menu.items[ix])) {
             menu.cursor = step(&menu.items, None, "home");
@@ -910,6 +1028,7 @@ impl Shell {
                             }
                             (Entry::Terminal, Some(path)) => this.open_terminal(path, cx),
                             (Entry::CopyPath, _) => this.copy_paths(&paths, cx),
+                            (Entry::Extract, _) => this.unpack_paths(&paths, window, cx),
                             _ if view.place == Place::Results => {
                                 this.run_on_result(entry, &paths, window, cx)
                             }
@@ -994,7 +1113,8 @@ impl Shell {
             | Entry::OpenWith
             | Entry::With { .. }
             | Entry::CopyPath
-            | Entry::Terminal => {}
+            | Entry::Terminal
+            | Entry::Extract => {}
         }
         cx.notify();
     }
@@ -1176,6 +1296,22 @@ mod tests {
         all.iter().map(OsString::from).collect()
     }
 
+    const NOT_ARCHIVES: Unpack = Unpack {
+        archives: false,
+        writable: true,
+    };
+
+    fn extract_of(items: &[Item]) -> Option<(String, bool)> {
+        items.iter().find_map(|item| match item {
+            Item::Entry {
+                entry: Entry::Extract,
+                label,
+                off,
+            } => Some((label.clone(), *off)),
+            _ => None,
+        })
+    }
+
     struct Dir(PathBuf);
 
     impl Drop for Dir {
@@ -1194,20 +1330,123 @@ mod tests {
     fn menu_of_one_row_and_of_several() {
         use Entry::*;
         for place in [Place::Folder, Place::Results] {
-            let one = row_items(place, 1, false);
+            let one = row_items(place, 1, false, NOT_ARCHIVES);
             let file = [
                 Open, OpenWith, Copy, Cut, CopyPath, Rename, Trash, Properties,
             ];
             assert_eq!(entries(&one), file);
             assert_eq!(lines(&one), 3);
         }
-        let folder = row_items(Place::Folder, 1, true);
+        let folder = row_items(Place::Folder, 1, true, NOT_ARCHIVES);
         assert_eq!(entries(&folder)[..2], [Open, Terminal]);
         assert!(!entries(&folder).contains(&OpenWith));
-        let several = row_items(Place::Folder, 3, false);
+        let several = row_items(Place::Folder, 3, false, NOT_ARCHIVES);
         assert_eq!(several[0], Item::Head("3 selected".into()));
         assert_eq!(entries(&several), [Copy, Cut, CopyPath, Trash, Properties]);
         assert_eq!(lines(&several), 3);
+    }
+
+    #[test]
+    fn unpack_menu_only_when_every_pick_is_an_archive() {
+        use Entry::*;
+        let pick = |name: &str, is_dir: bool| Held {
+            path: PathBuf::from("/a").join(name),
+            is_dir,
+        };
+        assert!(archive_picks(&[pick("fonts.zip", false)]));
+        assert!(archive_picks(&[
+            pick("a.tar.gz", false),
+            pick("b.iso", false)
+        ]));
+        assert!(!archive_picks(&[pick("notes.txt", false)]));
+        assert!(!archive_picks(&[
+            pick("a.zip", false),
+            pick("notes.txt", false)
+        ]));
+        assert!(!archive_picks(&[pick("a.zip", true)]));
+        assert!(!archive_picks(&[]));
+        let unpack = Unpack {
+            archives: true,
+            writable: true,
+        };
+        for place in [Place::Folder, Place::Results] {
+            let items = row_items(place, 2, false, unpack);
+            assert_eq!(
+                entries(&items),
+                [Copy, Cut, CopyPath, Trash, Extract, Properties]
+            );
+            assert_eq!(lines(&items), 4);
+            // One row of an archive offers it too.
+            let one = row_items(place, 1, false, unpack);
+            assert_eq!(
+                entries(&one),
+                [
+                    Open, OpenWith, Copy, Cut, CopyPath, Rename, Trash, Extract, Properties
+                ]
+            );
+            assert_eq!(lines(&one), 4);
+        }
+        // A folder named like one is still a folder, and a mixed pick has none.
+        let folder = row_items(Place::Folder, 1, true, NOT_ARCHIVES);
+        assert_eq!(extract_of(&folder), None);
+        let mixed = row_items(Place::Folder, 2, false, NOT_ARCHIVES);
+        assert_eq!(extract_of(&mixed), None);
+    }
+
+    #[test]
+    fn unpack_menu_says_how_many_archives() {
+        let label = |count| {
+            let unpack = Unpack {
+                archives: true,
+                writable: true,
+            };
+            extract_of(&row_items(Place::Folder, count, false, unpack))
+        };
+        assert_eq!(label(1), Some(("Extract here".into(), false)));
+        assert_eq!(label(3), Some(("Extract 3 archives here".into(), false)));
+        assert_eq!(
+            label(1200),
+            Some(("Extract 1,200 archives here".into(), false))
+        );
+    }
+
+    #[test]
+    fn unpack_menu_not_in_the_trash() {
+        let unpack = Unpack {
+            archives: true,
+            writable: true,
+        };
+        let items = row_items(Place::Trash, 2, false, unpack);
+        assert_eq!(extract_of(&items), None);
+        assert_eq!(
+            entries(&items),
+            [Entry::PutBack, Entry::DeleteForGood, Entry::Properties]
+        );
+    }
+
+    #[test]
+    fn unpack_menu_off_in_a_read_only_folder() {
+        let unpack = |writable| Unpack {
+            archives: true,
+            writable,
+        };
+        let open = row_items(Place::Folder, 1, false, unpack(true));
+        assert_eq!(extract_of(&open), Some(("Extract here".into(), false)));
+        let shut = row_items(Place::Folder, 2, false, unpack(false));
+        assert_eq!(
+            extract_of(&shut),
+            Some(("Extract 2 archives here".into(), true))
+        );
+        // A folder without write permission reads as read-only.
+        let dir = dir("read-only");
+        let file = dir.0.join("a.zip");
+        std::fs::write(&file, b"").unwrap();
+        assert!(parent_writable(&file));
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |bits| std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(bits));
+        mode(0o500).unwrap();
+        assert!(!parent_writable(&file));
+        mode(0o700).unwrap();
     }
 
     #[test]
@@ -1223,7 +1462,7 @@ mod tests {
 
     #[test]
     fn menu_in_the_trash_puts_back() {
-        let items = row_items(Place::Trash, 2, false);
+        let items = row_items(Place::Trash, 2, false, NOT_ARCHIVES);
         let all = [Entry::PutBack, Entry::DeleteForGood, Entry::Properties];
         assert_eq!(entries(&items), all);
     }
@@ -1299,7 +1538,7 @@ mod tests {
 
     #[test]
     fn menu_height_adds_up_its_rows() {
-        let items = row_items(Place::Trash, 1, false);
+        let items = row_items(Place::Trash, 1, false, NOT_ARCHIVES);
         let want = 2.0 * PAD + 3.0 * ROW + 2.0 * GAP + 1.0;
         assert_eq!(height(&items, 600.0), want);
     }
@@ -1364,7 +1603,7 @@ mod tests {
         let odd = PathBuf::from(OsString::from_vec(b"/a/\xff".to_vec()));
         assert_eq!(path_text(&[one, odd]), None);
         let label = |count| {
-            let items = row_items(Place::Folder, count, false);
+            let items = row_items(Place::Folder, count, false, NOT_ARCHIVES);
             items.into_iter().find_map(|item| match item {
                 Item::Entry {
                     entry: Entry::CopyPath,

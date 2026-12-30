@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::archive;
-use crate::listing::Row;
+use crate::listing::{self, Row};
 use crate::mosaic::Folder;
 use crate::mosaic::Touched;
 use crate::sandbox::{Cancel, Ticket};
@@ -94,8 +94,29 @@ pub fn has_picture(path: &Path) -> bool {
 /// of itself.
 #[derive(Clone)]
 pub enum Found<T> {
-    Archive(Arc<Folder>),
+    Archive(Archived),
     Song(Song<T>),
+}
+
+/// An archive on the stage: what it holds, and whether all of it was listed.
+#[derive(Clone)]
+pub struct Archived {
+    pub folder: Arc<Folder>,
+    pub complete: bool,
+}
+
+/// The sizes over an archive's contents: what it takes packed, and, when the
+/// listing was whole, what it unpacks to.
+pub fn packed_line(packed: u64, unpacked: u64, complete: bool) -> String {
+    let packed = listing::format_size(packed);
+    if complete {
+        format!(
+            "{packed} packed, {} unpacked.",
+            listing::format_size(unpacked)
+        )
+    } else {
+        format!("{packed} packed.")
+    }
 }
 
 #[derive(Clone)]
@@ -362,6 +383,18 @@ impl<T: Clone> Stage<T> {
 
     pub fn view(&self) -> &View<T> {
         &self.view
+    }
+
+    /// The archive on the stage and the file it came from; `None` unless one
+    /// was listed.
+    pub fn archived(&self) -> Option<(&File, &Archived)> {
+        let Target::Look(file) = &self.target else {
+            return None;
+        };
+        match &self.view {
+            View::Found(Found::Archive(archived)) => Some((file, archived)),
+            _ => None,
+        }
     }
 
     /// The wanted picture, once it is the one on the stage.
@@ -1684,8 +1717,14 @@ mod tests {
         // A late answer changes nothing, and its cover is freed.
         stage.finish_look(&file("a.mp3"), Some(Ok(song(1))));
         assert_eq!(stage.spent(), [1]);
-        let found = Found::Archive(Arc::new(Folder::default()));
+        let found = Found::Archive(Archived {
+            folder: Arc::new(Folder::default()),
+            complete: true,
+        });
         stage.finish_look(&file("b.zip"), Some(Ok(found)));
+        let (on_stage, archived) = stage.archived().unwrap();
+        assert_eq!(on_stage.path, Path::new("b.zip"));
+        assert!(archived.complete);
         assert!(matches!(stage.view(), View::Found(Found::Archive(_))));
         assert_eq!(look(&mut stage, "b.zip"), []);
         look(&mut stage, "c.mp3");
@@ -1694,6 +1733,15 @@ mod tests {
         assert_eq!(stage.spent(), [2]);
         stage.finish_look(&file("d.7z"), Some(Err("locked".into())));
         assert!(matches!(stage.view(), View::Refused(7, why) if why == "locked"));
+    }
+
+    #[test]
+    fn unpack_stage_sizes_line() {
+        assert_eq!(
+            packed_line(31_000_000, 74_000_000, true),
+            "31 MB packed, 74 MB unpacked."
+        );
+        assert_eq!(packed_line(31_000_000, 74_000_000, false), "31 MB packed.");
     }
 
     #[test]

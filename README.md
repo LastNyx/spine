@@ -43,6 +43,8 @@ Most file managers give the right half of the window to a small thumbnail and a 
 
 It also shows SVG, the contents of archives without unpacking them, text and code, and the title and artist of sound files.
 
+An archive shows what it holds as a treemap. Above it are its name, `31 MB packed, 74 MB unpacked.` (the unpacked part only when the whole listing was read) and an accent **Extract here** button; Tab reaches the button and Space or Enter presses it.
+
 ## The grid
 
 **List** and **Grid**, at the right of the breadcrumbs, or Ctrl+1 and Ctrl+2, show the files as rows or as tiles. The choice is remembered for the folder on show and everything below it, until another is made there. A tile shows the picture, the video or the first page of a PDF, the first lines of a text, what is in a folder, or else the extension, and below it the name and what the files are sorted by. **Smaller** and **Larger**, or Ctrl and the wheel, go through three sizes: tiles at least 112, 164 or 236 px wide.
@@ -79,7 +81,7 @@ Copy, move, rename, new folder, Trash and permission changes are steps you can u
 
 In the Trash, **Put back** and **Delete for good…** act on the selected items, and **Empty Trash…** on all that is listed; the Delete key and the right-click menu do the same. Spine first asks, with the names and sizes and the focus on **Keep them**. What is deleted for good cannot be undone, and steps of the history that needed it are greyed; undo and redo pass over them without touching a file.
 
-The right-click menu also opens a file with another installed program, copies paths as text, and opens your terminal in a folder.
+The right-click menu also opens a file with another installed program, copies paths as text, and opens your terminal in a folder. When every picked item is an archive, it has **Extract here**, or **Extract N archives here**: never in the Trash, and greyed where the folder cannot be written to. Each archive is a step of its own, so each can be undone on its own, with the same progress and Cancel as other steps. A name already taken gets a number: `name (2).ext` for a file, `folder (2)` for a folder. An archive that leaves entries out says so in the report, as other steps do.
 
 ## Measured
 

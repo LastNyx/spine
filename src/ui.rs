@@ -42,7 +42,7 @@ use crate::preview_cache::{self, Store, Warm};
 use crate::reader::{Reader, Ticket, Update};
 use crate::search::{self, Engine, Queries, Search};
 use crate::stage::{
-    Found, Job, Quality, Song, Stage, Steps, Target, Text, Travel, View, Wheel, Wide,
+    Archived, Found, Job, Quality, Song, Stage, Steps, Target, Text, Travel, View, Wheel, Wide,
 };
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
@@ -138,6 +138,8 @@ const DWELL: Duration = Duration::from_millis(500);
 const SCRUB_LINE: f32 = 3.0;
 /// The artist and length of a sound.
 const SONG_TEXT: f32 = 19.0;
+/// The header above an archive's contents: its name, sizes and Extract button.
+const ARCHIVE_HEAD: f32 = 124.0;
 
 /// The length of a video, or once dragged `across` it the time there too.
 fn time_at(across: Option<f32>, length: f64) -> String {
@@ -503,6 +505,39 @@ fn light_appearance(appearance: WindowAppearance) -> bool {
     )
 }
 
+/// What a key does to the Extract button over an archive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StageKey {
+    Nothing,
+    /// Tab goes to the button.
+    ToButton,
+    /// Tab goes back to the list.
+    ToList,
+    /// Space or Enter: the focused button sees the key itself.
+    Pressed,
+}
+
+/// The keys of the stage while it shows an archive and nothing else has the
+/// keyboard.
+fn stage_key(
+    key: &str,
+    control: bool,
+    other: bool,
+    shift: bool,
+    open: bool,
+    on_button: bool,
+) -> StageKey {
+    if !open || control || other {
+        return StageKey::Nothing;
+    }
+    match key {
+        "tab" if on_button => StageKey::ToList,
+        "tab" => StageKey::ToButton,
+        "enter" | "space" if on_button && !shift => StageKey::Pressed,
+        _ => StageKey::Nothing,
+    }
+}
+
 /// What Space does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Space {
@@ -593,6 +628,8 @@ pub struct Shell {
     /// The visit whose scroll position `scroll` holds.
     shown: Option<u64>,
     focus: FocusHandle,
+    /// The Extract button over an archive, reached with Tab.
+    extract_focus: FocusHandle,
     /// The shelf, the rename field and the running steps.
     files: Files,
     /// The strip, the reports, the clash choosing and the Trash view.
@@ -750,6 +787,7 @@ impl Shell {
             handle_of: None,
             shown: None,
             focus,
+            extract_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             files: Files::default(),
             panels: Panels::default(),
             menu: None,
@@ -1407,7 +1445,11 @@ impl Shell {
     fn sync_archive(&mut self, window: &Window) {
         let (width, height) = self.stage_size(window);
         self.archive_tiles = match self.stage.view() {
-            View::Found(Found::Archive(folder)) => mosaic::tiles(folder, width, height),
+            View::Found(Found::Archive(archived)) => mosaic::tiles(
+                archived.folder.as_ref(),
+                width,
+                (height - ARCHIVE_HEAD).max(1.0),
+            ),
             _ => Vec::new(),
         };
         self.archive_numbers
@@ -1969,27 +2011,101 @@ impl Shell {
         }))
     }
 
-    /// The treemap of what an archive holds. Its tiles lead nowhere: nothing
+    /// The treemap of what an archive holds, under its name, sizes and the
+    /// button that extracts it beside itself. Its tiles lead nowhere: nothing
     /// in it is a file.
     fn archive_view(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
-        let area = div().relative().size_full().overflow_hidden();
-        if self.archive_tiles.is_empty() {
-            return area
-                .flex()
+        let Some((file, archived)) = self.stage.archived() else {
+            return div().size_full();
+        };
+        let head = self.archive_head(file, archived, cx);
+        let area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden();
+        let inside = if self.archive_tiles.is_empty() {
+            area.flex()
                 .items_center()
                 .justify_center()
                 .text_color(rgb(theme::now().dim))
-                .child("Empty");
+                .child("Empty")
+        } else {
+            area.children(
+                self.archive_tiles
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(ix, tile)| {
+                        let numbers = self.archive_numbers[ix].clone();
+                        self.tile(ix, tile, None, numbers, window, cx)
+                    }),
+            )
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(head)
+            .child(inside)
+    }
+
+    /// What sits above an archive's contents: its name, its sizes, and an
+    /// accent button that extracts it beside itself.
+    fn archive_head(
+        &self,
+        file: &stage::File,
+        archived: &Archived,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let name = folder_name(&file.path).replace(char::is_control, " ");
+        let reachable = self.archive_button_shown();
+        let mut button = files::button("archive-extract", "Extract here", true)
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.extract_stage(window, cx);
+            }));
+        if reachable {
+            button = button
+                .track_focus(&self.extract_focus)
+                .focus_visible(|style| style.border_color(rgb(theme::now().text)));
         }
-        area.children(
-            self.archive_tiles
-                .iter()
-                .enumerate()
-                .flat_map(|(ix, tile)| {
-                    let numbers = self.archive_numbers[ix].clone();
-                    self.tile(ix, tile, None, numbers, window, cx)
-                }),
-        )
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(ARCHIVE_HEAD))
+            .px(px(28.))
+            .pt(px(20.))
+            .flex()
+            .flex_col()
+            .items_start()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_size(px(22.))
+                    .line_height(px(28.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(name),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .mt(px(4.))
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .text_color(rgb(theme::now().dim))
+                    .child(stage::packed_line(
+                        file.len,
+                        archived.folder.bytes,
+                        archived.complete,
+                    )),
+            )
+            .child(div().mt(px(10.)).child(button))
     }
 
     /// The cover of a sound, or else what it says of itself: the title in large
@@ -2389,7 +2505,12 @@ impl Shell {
                             })
                         })
                     } else {
-                        archive::list(&path, &stop).map(|folder| Found::Archive(Arc::new(folder)))
+                        archive::list(&path, &stop).map(|listing| {
+                            Found::Archive(Archived {
+                                folder: Arc::new(listing.folder),
+                                complete: listing.complete,
+                            })
+                        })
                     }
                 });
                 cx.spawn_in(window, async move |this, cx| {
@@ -2957,6 +3078,12 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        // Tab reaches the Extract button of an archive, and Space or Enter
+        // presses it there.
+        if self.stage_key_taken(key, held, event.is_held, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if key == "space" && !(held.control || held.alt || held.platform || held.shift) {
             let taken = self.choosing() || self.in_trash();
             let renaming = self.files.rename.is_some();
@@ -3029,6 +3156,63 @@ impl Shell {
             self.run(command, window, cx);
         }
         cx.stop_propagation();
+    }
+
+    /// True for a key that the stage's Extract button has taken.
+    fn stage_key_taken(
+        &mut self,
+        key: &str,
+        held: gpui::Modifiers,
+        repeated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let on_button = self.extract_focus.is_focused(window);
+        let open = self.archive_button_shown();
+        match stage_key(
+            key,
+            held.control,
+            held.alt || held.platform,
+            held.shift,
+            open,
+            on_button,
+        ) {
+            StageKey::Nothing => false,
+            StageKey::ToButton => {
+                if !repeated {
+                    if held.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                }
+                true
+            }
+            StageKey::ToList => {
+                if !repeated {
+                    window.focus(&self.focus, cx);
+                }
+                true
+            }
+            StageKey::Pressed => true,
+        }
+    }
+
+    /// Whether the stage's Extract button is on screen and hears keys.
+    fn archive_button_shown(&self) -> bool {
+        self.stage.archived().is_some()
+            && !self.stage_hidden()
+            && !self.settings_open()
+            && !self.choosing()
+            && self.files.rename.is_none()
+            && !self.asking_to_close()
+    }
+
+    /// Returns the keyboard to the list when the Extract button is gone.
+    fn sync_extract_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.archive_button_shown() && self.extract_focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
     }
 
     /// Whether there are rows that no frame has laid out yet.
@@ -3575,6 +3759,7 @@ impl Render for Shell {
             self.sync_mosaic(window, cx);
             self.sync_archive(window);
         }
+        self.sync_extract_focus(window, cx);
         let rows = self.tabs.active().rows();
         self.painted = rows.and_then(|rows| {
             let rows = rows.as_ref().ok()?;
@@ -3670,6 +3855,16 @@ impl Render for Shell {
             .text_size(px(14.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            // A click anywhere takes the keyboard back to the list, also from
+            // the Extract button.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    if this.extract_focus.is_focused(window) {
+                        window.focus(&this.focus, cx);
+                    }
+                }),
+            )
             .group("window")
             .on_drop(dropped)
             // The line under a drag follows the keys.
@@ -3906,6 +4101,25 @@ mod tests {
         // Left and right are not the list's.
         assert_eq!(command("left", false, false, false), None);
         assert_eq!(command("right", false, false, false), None);
+    }
+
+    #[test]
+    fn unpack_stage_tab_reaches_the_button() {
+        use StageKey::*;
+        let open = |key, control, other, shift, on_button| {
+            stage_key(key, control, other, shift, true, on_button)
+        };
+        assert_eq!(open("tab", false, false, false, false), ToButton);
+        assert_eq!(open("tab", false, false, true, false), ToButton);
+        assert_eq!(open("tab", false, false, false, true), ToList);
+        assert_eq!(open("enter", false, false, false, true), Pressed);
+        assert_eq!(open("space", false, false, false, true), Pressed);
+        // Not without an archive on the stage, not with a modifier.
+        assert_eq!(stage_key("tab", false, false, false, false, false), Nothing);
+        assert_eq!(open("enter", false, false, false, false), Nothing);
+        assert_eq!(open("space", false, false, true, true), Nothing);
+        assert_eq!(open("tab", true, false, false, false), Nothing);
+        assert_eq!(open("tab", false, true, false, false), Nothing);
     }
 
     #[test]

@@ -866,7 +866,6 @@ pub fn new_folder(history: &Mutex<History>, folder: &Path, control: &Control) ->
 
 /// Unpacks `archive` beside itself, as one step. The history is not held
 /// while it runs, which may be long.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn unpack(history: &Mutex<History>, archive: &Path, control: &Control) -> Done {
     let mut step = Logged::start("extract", 1, archive.parent(), None);
     let journal = match step.held(history, |history| history.start()) {

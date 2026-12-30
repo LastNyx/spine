@@ -30,6 +30,8 @@ const FLOOR: u64 = 1 << 30;
 const LISTING: Duration = Duration::from_secs(20);
 /// What is read of that listing.
 const LISTED: usize = 16 << 20;
+/// How often the bytes that have reached the staging folder are added up.
+const PROGRESS: Duration = Duration::from_millis(100);
 /// Reasons told of the entries left out.
 const REASONS: usize = 3;
 /// What is kept of a line the program complains.
@@ -180,10 +182,31 @@ impl Complaints {
     }
 }
 
+/// The bytes of regular files below `top`, as they are now.
+fn staged(top: &Path) -> u64 {
+    let mut sum = 0u64;
+    let mut open = vec![top.to_path_buf()];
+    while let Some(folder) = open.pop() {
+        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                open.push(entry.path());
+            } else if kind.is_file() {
+                sum = sum.saturating_add(entry.metadata().map_or(0, |meta| meta.len()));
+            }
+        }
+    }
+    sum
+}
+
 /// Unpacks into `staging` and answers what is to be told of entries left out.
 fn extract(archive: &Path, staging: &Path, control: &Control) -> Result<Option<String>, Error> {
     let args = ["LC_ALL=C.UTF-8", "bsdtar", "-xf", sandbox::INPUT];
     let mut heard = Complaints::default();
+    let mut told = 0u64;
+    let mut looked = Instant::now();
     let ended = sandbox::run_long(
         "env",
         &args,
@@ -200,6 +223,14 @@ fn extract(archive: &Path, staging: &Path, control: &Control) -> Result<Option<S
             room(staging, 0)?;
             if control.is_cancelled() {
                 return Err(Error::Cancelled);
+            }
+            if looked.elapsed() >= PROGRESS {
+                let now = staged(staging);
+                if now > told {
+                    control.add_bytes(now - told);
+                    told = now;
+                }
+                looked = Instant::now();
             }
             Ok(())
         },
@@ -472,7 +503,11 @@ pub(super) fn unpack_into(
         return refuse("bwrap is not installed");
     }
     let folder = parent(&archive);
-    room(folder, claimed(&archive, control)?)?;
+    let asked = claimed(&archive, control)?;
+    // The total is what the listing claims; a listing that claims nothing
+    // leaves the step open-ended.
+    control.expect(0, asked);
+    room(folder, asked)?;
     let staging = temporary_name(folder);
     gate(Op::Mkdir, &staging)
         .and_then(|()| fs::DirBuilder::new().mode(0o700).create(&staging))

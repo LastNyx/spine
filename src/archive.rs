@@ -194,9 +194,16 @@ impl Node {
     }
 }
 
-/// The first `ENTRIES` of a listing as a folder; `cut` if there is more than
-/// was read.
-fn tree(said: &[u8], cut: bool) -> Folder {
+/// What listing an archive came to: what it holds, and whether that was all of
+/// it.
+pub struct Listing {
+    pub folder: Folder,
+    pub complete: bool,
+}
+
+/// The first `ENTRIES` of a listing as a folder, and whether that was all of
+/// it; `cut` if there is more than was read.
+fn tree(said: &[u8], cut: bool) -> (Folder, bool) {
     let said = String::from_utf8_lossy(said);
     let mut lines = said.split_terminator('\n');
     let mut root = Node::default();
@@ -224,10 +231,10 @@ fn tree(said: &[u8], cut: bool) -> Folder {
         }
     }
     let cut = cut || lines.next().is_some();
-    root.folder(TILES, 1, cut)
+    (root.folder(TILES, 1, cut), !cut)
 }
 
-pub fn list(path: &Path, cancel: &Cancel) -> Result<Folder, String> {
+pub fn list(path: &Path, cancel: &Cancel) -> Result<Listing, String> {
     // In a UTF-8 locale names are printed as they are.
     let args = ["LC_ALL=C.UTF-8", "bsdtar", "-tvf", sandbox::INPUT];
     let limits = Limits {
@@ -237,7 +244,10 @@ pub fn list(path: &Path, cancel: &Cancel) -> Result<Folder, String> {
     };
     let (said, ended) = sandbox::run_partial("env", &args, path, limits, cancel);
     match ended {
-        Ok(()) => Ok(tree(&said, false)),
+        Ok(()) => {
+            let (folder, complete) = tree(&said, false);
+            Ok(Listing { folder, complete })
+        }
         Err(Error::Cancelled) => Err(Error::Cancelled.to_string()),
         // What was listed before it went wrong is shown.
         Err(_) if said.contains(&b'\n') => {
@@ -245,7 +255,10 @@ pub fn list(path: &Path, cancel: &Cancel) -> Result<Folder, String> {
                 .iter()
                 .rposition(|&b| b == b'\n')
                 .map_or(0, |at| at + 1);
-            Ok(tree(&said[..whole], true))
+            Ok(Listing {
+                folder: tree(&said[..whole], true).0,
+                complete: false,
+            })
         }
         Err(Error::Failed(why)) if why.to_ascii_lowercase().contains("passphrase") => {
             Err("encrypted: it needs a password".into())
@@ -290,7 +303,7 @@ mod tests {
         let temp = Sample::create().unwrap();
         let path = temp.dir().join(name);
         fs::write(&path, bytes).unwrap();
-        list(&path, &Cancel::default())
+        list(&path, &Cancel::default()).map(|listing| listing.folder)
     }
 
     fn names(folder: &Folder) -> Vec<String> {
@@ -336,13 +349,28 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_says_whether_it_is_whole() {
+        let temp = Sample::create().unwrap();
+        let whole = temp.dir().join("whole.tar");
+        fs::write(&whole, tar(&[("a", 0)])).unwrap();
+        let listing = list(&whole, &Cancel::default()).unwrap();
+        assert!(listing.complete);
+        assert_eq!(listing.folder.items.len(), 1);
+        let cut = temp.dir().join("cut.tar");
+        fs::write(&cut, tar(&[("big", 1 << 50)])).unwrap();
+        let listing = list(&cut, &Cancel::default()).unwrap();
+        assert!(!listing.complete);
+        assert_eq!(listing.folder.items.len(), 1);
+    }
+
+    #[test]
     fn huge_claims_do_not_overflow() {
         // The bodies are missing, so the listing ends early with an error.
         let folder = listed("huge.tar", &tar(&[("big", 1 << 50)])).unwrap();
         let size = folder.items[0].size.unwrap();
         assert_eq!((size.bytes, size.over), (HUGE, true));
         let line = "-rw-r--r--  0 a b 18446744073709551615 Jan  1  1970 x\n";
-        let folder = tree(line.repeat(100).as_bytes(), false);
+        let (folder, _) = tree(line.repeat(100).as_bytes(), false);
         assert_eq!(folder.bytes, 100 * HUGE);
     }
 
@@ -351,9 +379,10 @@ mod tests {
         let many: String = (0..ENTRIES + 5)
             .map(|i| format!("drwxr-xr-x  0 a b 0 Jan  1 12:00 d/{i}/\n"))
             .collect();
-        let folder = tree(many.as_bytes(), false);
+        let (folder, complete) = tree(many.as_bytes(), false);
         assert_eq!(folder.items[0].inside.as_ref().unwrap().count, ENTRIES);
         assert!(folder.items[0].size.unwrap().over);
+        assert!(!complete);
     }
 
     #[test]

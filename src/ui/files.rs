@@ -927,6 +927,41 @@ impl Shell {
         );
     }
 
+    /// Extracts `paths` beside themselves, each archive a step of its own so
+    /// that each can be undone on its own.
+    pub(super) fn unpack_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(first) = paths.first() else {
+            return;
+        };
+        let lane = jobs::drive_of(first, &self.files.mounts);
+        for path in paths {
+            let title = format!(
+                "Extracting {}",
+                folder_name(path).replace(char::is_control, " ")
+            );
+            self.queue(lane.clone(), title, None, false, window, cx, {
+                let path = path.clone();
+                move |history, control| jobs::unpack(history, &path, control)
+            });
+        }
+    }
+
+    /// Extracts the archive on the stage beside itself.
+    pub(super) fn extract_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.archive_button_shown() {
+            return;
+        }
+        let Some(path) = self.stage.archived().map(|(file, _)| file.path.clone()) else {
+            return;
+        };
+        self.unpack_paths(&[path], window, cx);
+    }
+
     /// Reads the mount table, off the UI thread.
     pub(super) fn read_mounts(&self, cx: &mut Context<Self>) {
         let read = cx.background_spawn(async { mounts() });
