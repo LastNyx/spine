@@ -1011,6 +1011,7 @@ pub fn trash(
 pub fn trash_rebuilt(
     history: &Mutex<History>,
     items: &[Rebuilt],
+    home: Option<&Path>,
     trash: &Trash,
     control: &Control,
 ) -> Done {
@@ -1018,7 +1019,7 @@ pub fn trash_rebuilt(
     let mut paths = Vec::new();
     let mut left = Vec::new();
     for item in items {
-        match sizes::still_rebuildable(item) {
+        match sizes::still_rebuildable(item, home) {
             Ok(()) => paths.push(item.path.clone()),
             Err(why) => {
                 let line = format!("{} {why}", name_of(&item.path));
@@ -1794,6 +1795,7 @@ mod tests {
     fn rebuild_trash_is_one_step_and_undo_brings_all_back() {
         let t = Temp::new();
         t.file("app/package.json", "{}");
+        t.file("app/yarn.lock", "");
         t.file("app/node_modules/a.js", "a");
         t.file(
             "menu/target/CACHEDIR.TAG",
@@ -1804,7 +1806,7 @@ mod tests {
         let (trash, control) = (t.trash(), Control::default());
         let items = rebuilt(&t);
         assert_eq!(items.len(), 2);
-        let done = trash_rebuilt(&history, &items, &trash, &control);
+        let done = trash_rebuilt(&history, &items, None, &trash, &control);
         assert_eq!(done.said, None);
         assert_eq!(done.gone.len(), 2);
         assert!(!t.at("app/node_modules").exists());
@@ -1827,6 +1829,7 @@ mod tests {
     fn rebuild_trash_leaves_one_that_changed_and_says_it() {
         let t = Temp::new();
         t.file("app/package.json", "{}");
+        t.file("app/yarn.lock", "");
         t.file("app/node_modules/a.js", "a");
         t.file(
             "menu/target/CACHEDIR.TAG",
@@ -1838,7 +1841,7 @@ mod tests {
         // A new file in target since it was listed.
         std::thread::sleep(Duration::from_millis(10));
         t.file("menu/target/new", "new");
-        let done = trash_rebuilt(&history, &items, &trash, &control);
+        let done = trash_rebuilt(&history, &items, None, &trash, &control);
         assert_eq!(
             done.said.as_deref(),
             Some("target changed since it was listed")

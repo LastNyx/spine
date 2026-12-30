@@ -925,6 +925,7 @@ impl Shell {
         let title = format!("Moving {} to the Trash", item_count(picked.len()));
         self.close_rebuilt(cx);
         self.note_trashing(&paths);
+        let home = super::sizes::home();
         self.queue(
             lane,
             title,
@@ -933,7 +934,9 @@ impl Shell {
             window,
             cx,
             move |history, control| match Trash::from_env() {
-                Ok(trash) => jobs::trash_rebuilt(history, &picked, &trash, control),
+                Ok(trash) => {
+                    jobs::trash_rebuilt(history, &picked, home.as_deref(), &trash, control)
+                }
                 Err(error) => Done::told(format!("The Trash is not there: {error}")),
             },
         );

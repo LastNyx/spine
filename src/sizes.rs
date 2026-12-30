@@ -28,6 +28,15 @@ pub const LEAST: f32 = 26.0;
 const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 /// How much of a CACHEDIR.TAG is read.
 const TAG_HEAD: usize = 128;
+/// What an install leaves beside `package.json`, to make the same again.
+const LOCKS: [&str; 6] = [
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+];
 /// A folder changed less than this before it was listed may be in use.
 const IN_USE: i64 = 3600;
 /// How deep the map goes, the folder's own tiles included.
@@ -191,7 +200,7 @@ struct Shared {
     queue: Mutex<Queue>,
     more: Condvar,
     stop: AtomicBool,
-    /// Where a dot folder is no cache to list.
+    /// Below a dot folder in it nothing is listed.
     home: Option<PathBuf>,
     /// The number of the filesystem a folder is on.
     device_of: DeviceOf,
@@ -225,8 +234,8 @@ pub struct Sum {
 
 impl Count {
     /// Starts counting `root`. Returns at once: nothing is read on this
-    /// thread. `home` is the home folder, where a dot folder like `~/.cache`
-    /// is not listed as something a build makes again.
+    /// thread. `home` is the home folder: nothing in or below a dot folder
+    /// like `~/.cache` there is listed as something a build makes again.
     pub fn start(root: PathBuf, home: Option<PathBuf>) -> Count {
         Count::start_on(root, home, |_, meta| meta.dev())
     }
@@ -399,11 +408,12 @@ fn run(root: &Path, shared: &Arc<Shared>) {
     let (device, own) = meta.as_ref().map_or((0, 0), |meta| {
         ((shared.device_of)(root, meta), meta.blocks() * 512)
     });
+    let quiet = barred(root, shared.home.as_deref());
     {
         let mut tree = lock(&shared.tree);
         tree.space = space;
         tree.folders
-            .push(Folder::new(None, root.as_os_str(), own, false));
+            .push(Folder::new(None, root.as_os_str(), own, quiet));
     }
     *lock(&shared.queue) = Queue {
         waiting: vec![(0, root.to_path_buf())],
@@ -461,8 +471,9 @@ fn read(shared: &Shared, at: u32, path: &Path, device: u64) -> Vec<(u32, PathBuf
     let mut subs = Vec::new();
     let mut away = Vec::new();
     // A folder a build or an install makes again is a `node_modules` with a
-    // `package.json` beside it, or one with a `CACHEDIR.TAG` of its own.
-    let (mut beside, mut tagged) = (false, false);
+    // `package.json` and a lock file beside it, or one with a `CACHEDIR.TAG`
+    // of its own.
+    let (mut package, mut locked, mut tagged) = (false, false, false);
     let mut failed = false;
     match fs::read_dir(path) {
         Err(_) => failed = true,
@@ -491,7 +502,8 @@ fn read(shared: &Shared, at: u32, path: &Path, device: u64) -> Vec<(u32, PathBuf
                     }
                     continue;
                 }
-                beside |= name == "package.json";
+                package |= name == "package.json";
+                locked |= LOCKS.iter().any(|&lock| name == lock);
                 tagged |= name == "CACHEDIR.TAG";
                 if meta.nlink() > 1 {
                     linked.push((files.len(), (meta.dev(), meta.ino())));
@@ -506,8 +518,9 @@ fn read(shared: &Shared, at: u32, path: &Path, device: u64) -> Vec<(u32, PathBuf
         }
     }
     let quiet = lock(&shared.tree).folders[at as usize].quiet;
+    let quiet = quiet || shut(path, shared.home.as_deref());
     // Never inside one already noted: one is listed once.
-    let cache = (!quiet && tagged && is_tagged(path) && !dot_in_home(path, shared.home.as_deref()))
+    let cache = (!quiet && tagged && is_tagged(path))
         .then(|| identity_of(path).map(|id| (id, newest(path))))
         .flatten();
     let below = quiet || cache.is_some();
@@ -515,7 +528,7 @@ fn read(shared: &Shared, at: u32, path: &Path, device: u64) -> Vec<(u32, PathBuf
     let again: Vec<Option<i64>> = subs
         .iter()
         .map(|(name, _, _)| {
-            (beside && !below && name.as_bytes() == b"node_modules")
+            (package && locked && !below && name.as_bytes() == b"node_modules")
                 .then(|| newest(&path.join(name)))
         })
         .collect();
@@ -594,12 +607,42 @@ fn is_tagged(path: &Path) -> bool {
             .is_none_or(|&byte| byte == b'\n' || byte == b'\r')
 }
 
-/// Whether `path` is a dot folder directly in `home`.
-fn dot_in_home(path: &Path, home: Option<&Path>) -> bool {
-    let hidden = path
-        .file_name()
-        .is_some_and(|name| name.as_bytes().starts_with(b"."));
-    hidden && path.parent().is_some_and(|parent| Some(parent) == home)
+/// Whether nothing in `folder` or below it is listed: it is a Trash, or a dot
+/// folder directly in `home`, where installed programs keep their things.
+fn shut(folder: &Path, home: Option<&Path>) -> bool {
+    let Some(name) = folder.file_name().map(OsStr::as_bytes) else {
+        return false;
+    };
+    // The Trash of a drive: `.Trash`, or `.Trash-<uid>`.
+    let drives = name == b".Trash"
+        || name
+            .strip_prefix(b".Trash-")
+            .is_some_and(|uid| !uid.is_empty() && uid.iter().all(u8::is_ascii_digit));
+    let trash = name == b"Trash" && is_dir(&folder.join("files")) && is_dir(&folder.join("info"));
+    drives || trash || (name.starts_with(b".") && in_home(folder, home))
+}
+
+/// Whether `folder` is directly in `home`, by whatever links either is reached.
+fn in_home(folder: &Path, home: Option<&Path>) -> bool {
+    let (Some(parent), Some(home)) = (folder.parent(), home) else {
+        return false;
+    };
+    let known = |path| fs::metadata(path).map(|meta| (meta.dev(), meta.ino()));
+    matches!((known(parent), known(home)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether `path`, or a folder it is in, is shut. Both as it is written and
+/// with its links followed.
+fn barred(path: &Path, home: Option<&Path>) -> bool {
+    let real = fs::canonicalize(path).ok();
+    let real = real.iter().flat_map(|real| real.ancestors());
+    path.ancestors()
+        .chain(real)
+        .any(|folder| shut(folder, home))
+}
+
+fn is_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 /// What the folder at `path` is now, as it is now.
@@ -622,19 +665,17 @@ fn newest(path: &Path) -> i64 {
     newest
 }
 
-/// Whether `path` is a `node_modules` with a `package.json` beside it.
+/// Whether `path` is a `node_modules` with a `package.json` and a lock file
+/// beside it.
 fn packages_beside(path: &Path) -> bool {
     let Some(parent) = path.parent() else {
         return false;
     };
+    let file = |name: &str| fs::symlink_metadata(parent.join(name)).is_ok_and(|m| !m.is_dir());
     path.file_name()
         .is_some_and(|name| name.as_bytes() == b"node_modules")
-        && fs::read_dir(parent).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                entry.file_name().as_bytes() == b"package.json"
-                    && entry.metadata().is_ok_and(|meta| !meta.is_dir())
-            })
-        })
+        && file("package.json")
+        && LOCKS.iter().any(|&lock| file(lock))
 }
 
 /// What a tile stands for.
@@ -891,7 +932,7 @@ pub fn freed(bytes: u64) -> String {
 /// What makes a folder one that a build or an install makes again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
-    /// A `node_modules` with a `package.json` beside it.
+    /// A `node_modules` with a `package.json` and a lock file beside it.
     Packages,
     /// A folder with a `CACHEDIR.TAG` carrying the signature line.
     Cache,
@@ -917,8 +958,9 @@ impl Rebuilt {
 }
 
 /// Whether `item` may still go: it is still there as it was when it was
-/// listed, and still rebuildable. Otherwise what is wrong with it.
-pub fn still_rebuildable(item: &Rebuilt) -> Result<(), &'static str> {
+/// listed, and still rebuildable. Otherwise what is wrong with it. `home` is
+/// the home folder, as for [`Count::start`].
+pub fn still_rebuildable(item: &Rebuilt, home: Option<&Path>) -> Result<(), &'static str> {
     let meta = fs::symlink_metadata(&item.path).map_err(|_| "is not there")?;
     if !meta.is_dir() {
         return Err("is not a folder now");
@@ -930,7 +972,7 @@ pub fn still_rebuildable(item: &Rebuilt) -> Result<(), &'static str> {
         Kind::Packages => packages_beside(&item.path),
         Kind::Cache => is_tagged(&item.path),
     };
-    if !rebuildable {
+    if !rebuildable || barred(&item.path, home) {
         return Err("is not rebuildable now");
     }
     Ok(())
@@ -1472,6 +1514,7 @@ mod tests {
         let temp = Temp::new("rebuild-kinds");
         temp.file("app/src/main.rs", 100);
         temp.text("app/package.json", "{}");
+        temp.text("app/package-lock.json", "{}");
         temp.file("app/node_modules/a/index.js", 30_000);
         tagged(&temp, "app/menu/target");
         // The signature and nothing else is one too.
@@ -1513,6 +1556,8 @@ mod tests {
         temp.file("web/node_modules/b/index.js", 3_000);
         // In the folder above, not beside it.
         temp.text("package.json", "{}");
+        temp.text("app/yarn.lock", "");
+        temp.text("web/yarn.lock", "");
         let count = counted(&temp.0);
         assert!(count.rebuilds(&temp.0).is_empty());
     }
@@ -1537,14 +1582,17 @@ mod tests {
     fn rebuild_nested_ones_are_listed_once() {
         let temp = Temp::new("rebuild-nested");
         temp.text("app/package.json", "{}");
+        temp.text("app/yarn.lock", "");
         temp.file("app/node_modules/x.js", 1_000);
         // A cache and another node_modules inside it.
         tagged(&temp, "app/node_modules/a/target");
         temp.text("app/node_modules/a/package.json", "{}");
+        temp.text("app/node_modules/a/yarn.lock", "");
         temp.file("app/node_modules/a/node_modules/y.js", 1_000);
         // A node_modules inside a cache.
         tagged(&temp, "site/target");
         temp.text("site/target/debug/package.json", "{}");
+        temp.text("site/target/debug/yarn.lock", "");
         temp.file("site/target/debug/node_modules/z.js", 1_000);
         let count = counted(&temp.0);
         assert_eq!(
@@ -1562,6 +1610,7 @@ mod tests {
         tagged(&temp, ".cache");
         tagged(&temp, "projects/.cache");
         temp.text("app/package.json", "{}");
+        temp.text("app/yarn.lock", "");
         temp.file("app/node_modules/a.js", 1_000);
         let count = counted_in(&temp.0, &temp.0);
         assert_eq!(
@@ -1571,6 +1620,139 @@ mod tests {
                 (temp.0.join("projects/.cache"), Kind::Cache),
             ]
         );
+    }
+
+    /// A project with what an install made: `package.json`, `lock` and
+    /// `node_modules`.
+    fn project(temp: &Temp, folder: &str, lock: &str) {
+        temp.text(&format!("{folder}/package.json"), "{}");
+        temp.text(&format!("{folder}/{lock}"), "");
+        temp.file(&format!("{folder}/node_modules/a.js"), 1_000);
+    }
+
+    /// A Trash folder holding a trashed target and a trashed project.
+    fn trash_of(temp: &Temp, trash: &str) {
+        fs::create_dir_all(temp.0.join(trash).join("info")).unwrap();
+        tagged(temp, &format!("{trash}/files/target"));
+        project(temp, &format!("{trash}/files/app"), "package-lock.json");
+    }
+
+    #[test]
+    fn rebuild_nothing_in_a_trash_is_listed() {
+        let temp = Temp::new("rebuild-trash");
+        trash_of(&temp, ".local/share/Trash");
+        trash_of(&temp, "data/Trash");
+        // Named Trash alone is an ordinary folder.
+        tagged(&temp, "notes/Trash/target");
+        symlink(temp.0.join("data/Trash/files"), temp.0.join("link")).unwrap();
+        let listed = [(temp.0.join("notes/Trash/target"), Kind::Cache)];
+        for home in [Some(temp.0.as_path()), None] {
+            let count = waited(Count::start(temp.0.clone(), home.map(Path::to_path_buf)));
+            assert_eq!(rebuilt(&count, &temp.0), listed);
+            assert!(count.rebuilds(&temp.0.join("data")).is_empty());
+            assert!(count.rebuilds(&temp.0.join("data/Trash/files")).is_empty());
+        }
+        for inside in [
+            "data/Trash",
+            "data/Trash/files",
+            "data/Trash/files/app",
+            "link",
+        ] {
+            let count = counted(&temp.0.join(inside));
+            assert!(count.rebuilds(count.root()).is_empty(), "{inside}");
+        }
+        // The sizes go on counting it.
+        let count = counted(&temp.0);
+        assert_eq!(bytes(&count, &temp.0), walked(&temp.0, &mut HashSet::new()));
+    }
+
+    #[test]
+    fn rebuild_nothing_in_a_drives_trash_is_listed() {
+        let temp = Temp::new("rebuild-drive");
+        trash_of(&temp, ".Trash-1000");
+        trash_of(&temp, ".Trash/1000");
+        tagged(&temp, "site/target");
+        let count = counted(&temp.0);
+        assert_eq!(
+            rebuilt(&count, &temp.0),
+            [(temp.0.join("site/target"), Kind::Cache)]
+        );
+        for inside in [".Trash-1000/files", ".Trash/1000/files"] {
+            let count = counted(&temp.0.join(inside));
+            assert!(count.rebuilds(count.root()).is_empty(), "{inside}");
+        }
+    }
+
+    #[test]
+    fn rebuild_a_node_modules_needs_a_lock_file() {
+        let temp = Temp::new("rebuild-lock");
+        temp.text("bare/package.json", "{}");
+        temp.file("bare/node_modules/a.js", 1_000);
+        temp.text("locked/package-lock.json", "{}");
+        temp.file("locked/node_modules/a.js", 1_000);
+        let locks = [
+            "bun.lock",
+            "bun.lockb",
+            "npm-shrinkwrap.json",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+        ];
+        for lock in locks {
+            project(&temp, &format!("with/{lock}"), lock);
+        }
+        let count = counted(&temp.0);
+        let listed = locks.map(|lock| {
+            let path = temp.0.join("with").join(lock).join("node_modules");
+            (path, Kind::Packages)
+        });
+        assert_eq!(rebuilt(&count, &temp.0), listed);
+    }
+
+    #[test]
+    fn rebuild_nothing_below_a_dot_folder_in_the_home_is_listed() {
+        let temp = Temp::new("rebuild-installed");
+        project(&temp, ".vscode/extensions/x", "package-lock.json");
+        project(&temp, ".npm/_npx/y", "package-lock.json");
+        tagged(&temp, ".rustup/toolchains/z/target");
+        project(&temp, "projects/app/.worktrees/a", "yarn.lock");
+        let listed = [(
+            temp.0.join("projects/app/.worktrees/a/node_modules"),
+            Kind::Packages,
+        )];
+        let count = counted_in(&temp.0, &temp.0);
+        assert_eq!(rebuilt(&count, &temp.0), listed);
+        for inside in [".vscode", ".vscode/extensions/x", ".rustup/toolchains"] {
+            let count = counted_in(&temp.0.join(inside), &temp.0);
+            assert!(count.rebuilds(count.root()).is_empty(), "{inside}");
+        }
+    }
+
+    #[test]
+    fn rebuild_the_press_refuses_by_the_same_rules() {
+        let temp = Temp::new("rebuild-press");
+        tagged(&temp, "Trash/target");
+        project(&temp, "app", "yarn.lock");
+        tagged(&temp, ".rustup/target");
+        let count = counted(&temp.0);
+        let items = count.rebuilds(&temp.0);
+        assert_eq!(items.len(), 3);
+        let at = |name: &str| {
+            let path = temp.0.join(name);
+            items.iter().find(|item| item.path == path).unwrap()
+        };
+        let refused = Err("is not rebuildable now");
+        // Its folder has become a Trash since it was listed.
+        fs::create_dir(temp.0.join("Trash/files")).unwrap();
+        fs::create_dir(temp.0.join("Trash/info")).unwrap();
+        assert_eq!(still_rebuildable(at("Trash/target"), None), refused);
+        // Below a dot folder in the home.
+        let installed = at(".rustup/target");
+        assert_eq!(still_rebuildable(installed, None), Ok(()));
+        assert_eq!(still_rebuildable(installed, Some(&temp.0)), refused);
+        // Its lock file is gone.
+        fs::remove_file(temp.0.join("app/yarn.lock")).unwrap();
+        assert_eq!(still_rebuildable(at("app/node_modules"), None), refused);
     }
 
     #[test]
@@ -1588,9 +1770,11 @@ mod tests {
     fn rebuild_one_that_changed_between_listing_and_pressing_stays() {
         let temp = Temp::new("rebuild-changed");
         temp.text("app/package.json", "{}");
+        temp.text("app/yarn.lock", "");
         temp.file("app/node_modules/a.js", 10_000);
         tagged(&temp, "menu/target");
         temp.text("site/package.json", "{}");
+        temp.text("site/yarn.lock", "");
         temp.file("site/node_modules/b.js", 10_000);
         let count = counted(&temp.0);
         let items = count.rebuilds(&temp.0);
@@ -1602,24 +1786,28 @@ mod tests {
                 .unwrap()
         };
         // Each one is still as it was listed.
-        assert!(items.iter().all(|item| still_rebuildable(item).is_ok()));
+        assert!(
+            items
+                .iter()
+                .all(|item| still_rebuildable(item, None).is_ok())
+        );
         // A new file in it, and it is no longer the one that was listed.
         thread::sleep(Duration::from_millis(10));
         temp.file("menu/target/new", 10);
         assert_eq!(
-            still_rebuildable(at("menu/target")),
+            still_rebuildable(at("menu/target"), None),
             Err("changed since it was listed")
         );
         // Its package.json is gone: no longer one a build makes again.
         fs::remove_file(temp.0.join("app/package.json")).unwrap();
         assert_eq!(
-            still_rebuildable(at("app/node_modules")),
+            still_rebuildable(at("app/node_modules"), None),
             Err("is not rebuildable now")
         );
         // And one that is gone.
         fs::remove_dir_all(temp.0.join("site/node_modules")).unwrap();
         assert_eq!(
-            still_rebuildable(at("site/node_modules")),
+            still_rebuildable(at("site/node_modules"), None),
             Err("is not there")
         );
     }

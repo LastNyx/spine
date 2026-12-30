@@ -111,7 +111,6 @@ fn journals(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// What is wrong with the tree left in `root`, if anything.
 /// `text` with each `%XX` of a journal's paths as the byte it stands for.
 fn decoded(text: &str) -> String {
     let mut parts = text.split('%');
@@ -130,6 +129,7 @@ fn decoded(text: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// What is wrong with the tree left in `root`, if anything.
 fn check(root: &Path, mut required: HashSet<Vec<u8>>) -> Vec<String> {
     let intruders = fs::read(root.join("state/intruders")).unwrap_or_default();
     required.extend(
