@@ -21,6 +21,7 @@ use rustix::fs::{FlockOperation, OFlags, flock};
 use rustix::io::Errno;
 
 use super::fs::{Op, gate, leftovers, parent};
+use super::rename_many::net;
 use super::trash::encode;
 use super::{Change, Identity};
 use crate::lock::Locked;
@@ -150,6 +151,14 @@ impl Journal {
     pub(super) fn copying(&self, from: &Path, to: &Path) {
         let line = format!("copying\t{}\t{}\n", encode(to), encode(from));
         self.note(&line, false);
+    }
+
+    /// An item about to wait under a temporary name. It has no identity of its
+    /// own: the change after it, which syncs both, tells that.
+    pub(super) fn hop(&self, temp: &Path, from: &Path, to: &Path) -> io::Result<()> {
+        gate(Op::Write, &self.path)?;
+        let (temp, from, to) = (encode(temp), encode(from), encode(to));
+        self.write(&format!("hop\t{temp}\t{from}\t{to}\n"))
     }
 
     /// The closing line: `done`, `cancelled` or `failed`.
@@ -293,6 +302,8 @@ struct Read {
     copies: Vec<(PathBuf, PathBuf)>,
     /// The copy started after the last record.
     copying: Option<(PathBuf, PathBuf)>,
+    /// The temporary name, the old and the new one of each item that hopped.
+    hops: Vec<(PathBuf, PathBuf, PathBuf)>,
     empty: bool,
 }
 
@@ -317,6 +328,10 @@ impl Read {
                     let copy = (path_of(to), path_of(from));
                     read.copies.push(copy.clone());
                     read.copying = Some(copy);
+                }
+                [b"hop", temp, from, to] => {
+                    let hop = (path_of(temp), path_of(from), path_of(to));
+                    read.hops.push(hop);
                 }
                 [b"end", _] => read.ended = true,
                 [b"told"] => read.told = true,
@@ -353,6 +368,22 @@ impl Read {
     /// Items, not lines: a source removed after its copy is the same item, and
     /// what made way in a copy or move is none.
     fn done(&self) -> usize {
+        // A rename counts by where the items are, as one may have hopped or
+        // gone back.
+        if self.doing.as_deref() == Some("rename") || !self.hops.is_empty() {
+            let made: Vec<Change> = self
+                .records
+                .iter()
+                .filter(|record| record.done)
+                .map(|record| record.change.clone())
+                .collect();
+            if made.iter().all(|c| matches!(c, Change::Moved { .. })) {
+                return net(&made)
+                    .iter()
+                    .filter(|change| self.hop_of(change.path()).is_none())
+                    .count();
+            }
+        }
         let transfer = self.transfer();
         let items: HashSet<&Path> = self
             .records
@@ -374,6 +405,37 @@ impl Read {
             .collect();
         items.len()
     }
+
+    /// The hop whose temporary name is `path`.
+    fn hop_of(&self, path: &Path) -> Option<&(PathBuf, PathBuf, PathBuf)> {
+        self.hops.iter().find(|(temp, ..)| temp == path)
+    }
+}
+
+/// A line for each item that is still under a temporary name.
+fn halfway(read: &Read, mounts: &[(PathBuf, bool)]) -> Vec<String> {
+    let name = |path: &Path| {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        name.to_string_lossy().into_owned()
+    };
+    read.hops
+        .iter()
+        .filter_map(|(temp, from, to)| {
+            let start = format!("{}, renamed halfway", name(from));
+            if remote(temp, mounts) {
+                let temp = temp.display();
+                return Some(format!(
+                    "{start}: not checked, it is on a network drive: {temp}"
+                ));
+            }
+            seen(temp)?;
+            Some(format!(
+                "{start}: it is now named {} and was to be named {}",
+                temp.display(),
+                name(to)
+            ))
+        })
+        .collect()
 }
 
 /// The text of a regular file, and the file, still open. A link is not
@@ -466,6 +528,8 @@ pub struct Unfinished {
     pub leftovers: Vec<PathBuf>,
     /// The item it stopped at and where that is now.
     stopped: Option<String>,
+    /// The items left under a temporary name.
+    halfway: Vec<String>,
 }
 
 impl Unfinished {
@@ -494,6 +558,7 @@ impl Unfinished {
         };
         let mut lines = vec![format!("{folder} was cut off. {done}")];
         lines.extend(self.stopped.clone());
+        lines.extend(self.halfway.clone());
         lines.extend(
             self.leftovers
                 .iter()
@@ -594,7 +659,17 @@ fn stopped(read: &Read, mounts: &[(PathBuf, bool)]) -> Option<String> {
         (None, None) => return None,
     };
     let item = old.or(new)?;
-    let name = item.file_name().unwrap_or(item.as_os_str());
+    // An item that hopped is told by its own name, and by `halfway` while it
+    // is still under the temporary one.
+    let hopped = [old, new]
+        .into_iter()
+        .flatten()
+        .find_map(|path| read.hop_of(path));
+    if hopped.is_some_and(|(temp, ..)| seen(temp).is_some()) {
+        return None;
+    }
+    let item_named = hopped.map_or(item, |(_, from, _)| from);
+    let name = item_named.file_name().unwrap_or(item_named.as_os_str());
     let name = name.to_string_lossy();
     let start = format!("Stopped {how} {name}");
     if [old, new]
@@ -773,6 +848,7 @@ pub(super) fn unfinished_on(
                 change,
                 on_disk,
                 stopped: stopped(&read, mounts),
+                halfway: halfway(&read, mounts),
                 leftovers: left_in(&read, mounts),
                 done: read.done(),
                 folder: read

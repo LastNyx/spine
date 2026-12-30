@@ -17,6 +17,7 @@ use crate::ops::journal::{self, Unfinished};
 use crate::ops::pack;
 use crate::ops::plan::{Choice, Clash, Mode, plan};
 use crate::ops::purge::Purged;
+use crate::ops::rename_many::{Pair, net};
 use crate::ops::run::{Report, run};
 use crate::ops::trash::{Item, Trash};
 use crate::ops::undo::{History, Left, Undone, Why};
@@ -313,6 +314,7 @@ fn trouble(problem: &Problem) -> String {
         }
         ProblemKind::ModeKept(why) => format!("keeps its permissions: {why}"),
         ProblemKind::LeftOut(what) => what.clone(),
+        ProblemKind::NotRenamed(why) => format!("was not renamed: {why}"),
     };
     format!("{} {what}", name_of(&problem.path))
 }
@@ -840,6 +842,39 @@ pub fn rename(history: &Mutex<History>, from: &Path, name: &str, control: &Contr
         touched: touched(&out.changes),
         gone: vec![from.into()],
         made: Some(from.with_file_name(name)),
+        ..Done::default()
+    }
+}
+
+/// Renames items of `folder` together. What has its new name is to be picked.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn rename_many(
+    history: &Mutex<History>,
+    folder: &Path,
+    pairs: Vec<Pair>,
+    control: &Control,
+) -> Done {
+    let mut step = Logged::start("rename", pairs.len(), Some(folder), None);
+    let out = step.held(history, |history| {
+        history.rename_many(folder, pairs, control)
+    });
+    step.outcome(&out);
+    step.end();
+    let (mut from, mut to) = (Vec::new(), Vec::new());
+    for change in net(&out.changes) {
+        if let Change::Moved {
+            from: old, path, ..
+        } = change
+        {
+            from.push(old);
+            to.push(path);
+        }
+    }
+    Done {
+        said: said(&out, Vec::new()),
+        touched: touched(&out.changes),
+        gone: gone_from(&from),
+        copies: to,
         ..Done::default()
     }
 }

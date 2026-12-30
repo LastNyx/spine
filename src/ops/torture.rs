@@ -16,11 +16,12 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 
-use super::Control;
 use super::fs::{Op, inject};
 use super::plan::{Choice, Mode, plan};
+use super::rename_many::Pair;
 use super::trash::Trash;
 use super::undo::History;
+use super::{Control, Identity};
 
 /// What the parent puts in a folder that may be tortured.
 const MARKER: &str = ".spine-torture";
@@ -120,12 +121,63 @@ fn some(entries: &[PathBuf], random: &mut Random) -> Vec<PathBuf> {
     chosen
 }
 
+/// Renames some entries of one folder together: their names go round, or all
+/// but one do and the last gets a new name.
+fn batch(
+    history: &mut History,
+    entries: &[PathBuf],
+    folders: &[PathBuf],
+    random: &mut Random,
+    control: &Control,
+) {
+    let folder = &folders[random.below(folders.len())];
+    let mut inside: Vec<&PathBuf> = entries
+        .iter()
+        .filter(|path| path.parent() == Some(folder))
+        .collect();
+    for at in (1..inside.len()).rev() {
+        inside.swap(at, random.below(at + 1));
+    }
+    if inside.len() < 2 {
+        return;
+    }
+    let names: Vec<_> = inside.iter().filter_map(|path| path.file_name()).collect();
+    // One or two groups, so that a batch may hold two circles.
+    let cut = if names.len() >= 4 && random.one_in(2) {
+        names.len() / 2
+    } else {
+        names.len()
+    };
+    let mut pairs = Vec::new();
+    for group in [&names[..cut], &names[cut..]] {
+        for (at, &from) in group.iter().enumerate() {
+            let Ok(meta) = fs::symlink_metadata(folder.join(from)) else {
+                return;
+            };
+            let chain = at + 1 == group.len() && random.one_in(4);
+            let to = if chain {
+                format!("new {}", random.below(1000)).into()
+            } else {
+                group[(at + 1) % group.len()].to_os_string()
+            };
+            pairs.push(Pair {
+                from: from.into(),
+                to,
+                id: Identity::of(&meta),
+            });
+        }
+    }
+    history.rename_many(folder, pairs, control);
+}
+
 /// Runs random steps in `root`, whose `a`, `b` and, when `full`, small
 /// filesystem `t` hold the tree. `hold_at` is the call to stop at; 0 is none.
 pub fn child(root: &Path, seed: u64, hold_at: u64, full: bool) -> io::Result<()> {
     if !root.join(MARKER).is_file() {
         return Err(io::Error::other("this folder is not marked for torture"));
     }
+    // The marker says whether the steps are to be mostly batches of renames.
+    let batches = fs::read(root.join(MARKER))? == b"batch";
     let root = fs::canonicalize(root)?;
     let mut sides = vec![root.join("a"), root.join("b")];
     let mut mounts = vec![root.clone()];
@@ -202,6 +254,10 @@ pub fn child(root: &Path, seed: u64, hold_at: u64, full: bool) -> io::Result<()>
         // Undo brings back a tree that has mostly gone to the Trash.
         let action = if entries.len() < 8 {
             8
+        } else if batches && !random.one_in(4) {
+            // Not across drives, which a rename of a batch does not do.
+            far.set(false);
+            12
         } else {
             random.below(12)
         };
@@ -250,6 +306,7 @@ pub fn child(root: &Path, seed: u64, hold_at: u64, full: bool) -> io::Result<()>
             8 | 9 => {
                 history.undo(&trash, &control);
             }
+            12 => batch(&mut history, &entries, &folders, &mut random, &control),
             10 => {
                 if let Some(Ok(mut redo)) = history.prepare_redo(&control) {
                     for clash in &redo.ask {

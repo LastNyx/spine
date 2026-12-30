@@ -15,6 +15,9 @@ mod props_tests;
 pub mod purge;
 #[cfg(test)]
 mod purge_tests;
+pub mod rename_many;
+#[cfg(test)]
+mod rename_many_tests;
 pub mod run;
 #[cfg(test)]
 mod tests;
@@ -252,6 +255,8 @@ pub enum ProblemKind {
     ModeKept(String),
     /// Of the archive not all was unpacked: how much not, and why.
     LeftOut(String),
+    /// It was to get another name in a batch, and why it did not.
+    NotRenamed(String),
 }
 
 /// Why a step ended early.
@@ -271,6 +276,8 @@ pub enum Error {
     Unpack(String),
     /// Why no archive was made.
     Pack(String),
+    /// Why nothing of a batch was renamed.
+    Rename(String),
     /// Seen before anything was changed.
     NoSpace {
         needed: u64,
@@ -299,7 +306,7 @@ impl std::fmt::Display for Error {
             Error::TrashUnavailable { path, reason } => {
                 write!(f, "{} cannot go to the Trash: {reason}", path.display())
             }
-            Error::Unpack(why) | Error::Pack(why) => f.write_str(why),
+            Error::Unpack(why) | Error::Pack(why) | Error::Rename(why) => f.write_str(why),
             Error::NoSpace { needed, free } => {
                 write!(f, "{needed} bytes are needed and {free} are free")
             }
@@ -350,6 +357,19 @@ impl Outcome {
         if let Some(journal) = &self.journal {
             journal.copying(from, to);
         }
+    }
+
+    /// Says in the journal that `from` is about to wait at `temp` for the name
+    /// `to`. Synced with the change that follows.
+    fn hop(&self, temp: &Path, from: &Path, to: &Path) -> Result<(), Error> {
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        journal.hop(temp, from, to).map_err(|error| Error::Io {
+            doing: "record the step in",
+            path: journal.path().into(),
+            error,
+        })
     }
 
     /// Writes the closing line: the step has ended, however it went.
