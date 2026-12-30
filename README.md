@@ -59,6 +59,8 @@ The tiles of the folder itself work like rows: click, Ctrl+click, double click o
 
 Spine counts the blocks used: a file with several names once, links not followed, nothing on another filesystem. The count is kept in memory only, serves the folders below too, and is made anew after changes in them that Spine sees, or with F5. Sizes belongs to the tab, goes along into other folders and is not remembered. The Trash, search results and archives have none.
 
+The line above the map also says what can be rebuilt, when anything can: **66.1 GB can be rebuilt…** opens the panel of the folders a build or an install makes again, largest first. One is a `node_modules` with a `package.json` beside it, or a folder whose `CACHEDIR.TAG` has the standard signature line, and not a dot folder in your home itself, like `~/.cache`; never by the name `target`, `build` or `dist` alone, and one inside another is listed once. Each row shows its parent and name, where it is and how much room it takes, with a box to pick it. All are picked but those changed in the last hour, which may be in use and say **changed just now**. **Move to Trash** is one step with one undo and nothing is deleted for good; each folder is looked at once more before it goes, and one that is not there, is no longer the same folder or is not rebuildable now stays and is said. Tab goes between **Cancel** and **Move to Trash**, Space or Enter presses, Escape keeps.
+
 ## Search is the title
 
 <img src="docs/images/search.jpg" width="100%" alt="Search results for a word typed into the folder title">

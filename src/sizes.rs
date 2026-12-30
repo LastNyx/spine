@@ -7,19 +7,29 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
+use rustix::fs::OFlags;
+
 use crate::listing::format_size;
 use crate::mosaic::{self, Rect, Touched};
+use crate::ops::Identity;
 use crate::stage;
 
 /// A tile whose short side would be under this is not drawn alone.
 pub const LEAST: f32 = 26.0;
+/// What a folder's CACHEDIR.TAG starts with, when the folder is a cache.
+const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+/// How much of a CACHEDIR.TAG is read.
+const TAG_HEAD: usize = 128;
+/// A folder changed less than this before it was listed may be in use.
+const IN_USE: i64 = 3600;
 /// How deep the map goes, the folder's own tiles included.
 const LEVELS: u8 = 4;
 /// Around what is in a framed folder.
@@ -48,18 +58,22 @@ struct Folder {
     bytes: u64,
     /// Folders here and below that could not be read.
     unread: u32,
+    /// It or a folder above it is one a build makes again, so neither it nor
+    /// what is below it is looked at for more.
+    quiet: bool,
     names: Box<[u8]>,
     files: Box<[File]>,
     folders: Box<[u32]>,
 }
 
 impl Folder {
-    fn new(parent: Option<u32>, name: &OsStr, bytes: u64) -> Folder {
+    fn new(parent: Option<u32>, name: &OsStr, bytes: u64, quiet: bool) -> Folder {
         Folder {
             parent,
             name: name.into(),
             bytes,
             unread: 0,
+            quiet,
             names: Box::default(),
             files: Box::default(),
             folders: Box::default(),
@@ -78,6 +92,8 @@ struct Tree {
     folders: Vec<Folder>,
     /// Files with several names that have been counted.
     links: HashSet<(u64, u64)>,
+    /// The folders a build or an install makes again, as they were noted.
+    rebuilds: Vec<Noted>,
     /// Free and whole, of the drive.
     space: Option<(u64, u64)>,
     done: bool,
@@ -123,6 +139,42 @@ impl Tree {
         let files = folder.files.iter();
         subs.chain(files.map(|file| (folder.name_of(file), file.bytes, None)))
     }
+
+    /// Whether folder `at` is below `folder`, that one itself not counted.
+    fn below(&self, mut at: u32, folder: u32) -> bool {
+        while let Some(parent) = self.folders[at as usize].parent {
+            if parent == folder {
+                return true;
+            }
+            at = parent;
+        }
+        false
+    }
+
+    /// Where folder `at` is, the counted folder as it was given.
+    fn path(&self, at: u32) -> PathBuf {
+        let mut parts = Vec::new();
+        let mut here = at;
+        while let Some(parent) = self.folders[here as usize].parent {
+            parts.push(&*self.folders[here as usize].name);
+            here = parent;
+        }
+        let mut path = PathBuf::from(&*self.folders[here as usize].name);
+        for part in parts.into_iter().rev() {
+            path.push(part);
+        }
+        path
+    }
+}
+
+/// A folder a build or an install makes again, as it was noted in the count.
+struct Noted {
+    /// The folder it is.
+    at: u32,
+    kind: Kind,
+    id: Identity,
+    /// The newest change of it and of what is in it, in seconds.
+    changed_at: i64,
 }
 
 #[derive(Default)]
@@ -137,6 +189,8 @@ struct Shared {
     queue: Mutex<Queue>,
     more: Condvar,
     stop: AtomicBool,
+    /// Where a dot folder is no cache to list.
+    home: Option<PathBuf>,
 }
 
 /// The count of one folder. Dropping it stops it.
@@ -164,13 +218,16 @@ pub struct Sum {
 }
 
 impl Count {
-    /// Starts counting `root`. Returns at once: nothing is read on this thread.
-    pub fn start(root: PathBuf) -> Count {
+    /// Starts counting `root`. Returns at once: nothing is read on this
+    /// thread. `home` is the home folder, where a dot folder like `~/.cache`
+    /// is not listed as something a build makes again.
+    pub fn start(root: PathBuf, home: Option<PathBuf>) -> Count {
         let shared = Arc::new(Shared {
             tree: Mutex::default(),
             queue: Mutex::default(),
             more: Condvar::new(),
             stop: AtomicBool::new(false),
+            home,
         });
         let (at, theirs) = (root.clone(), shared.clone());
         thread::spawn(move || run(&at, &theirs));
@@ -234,6 +291,29 @@ impl Count {
         found
     }
 
+    /// The folders below `folder` that a build or an install makes again, as
+    /// far as counted.
+    pub fn rebuilds(&self, folder: &Path) -> Vec<Rebuilt> {
+        let Ok(below) = folder.strip_prefix(&self.root) else {
+            return Vec::new();
+        };
+        let tree = lock(&self.shared.tree);
+        let Some(folder) = tree.find(below) else {
+            return Vec::new();
+        };
+        tree.rebuilds
+            .iter()
+            .filter(|noted| tree.below(noted.at, folder))
+            .map(|noted| Rebuilt {
+                path: tree.path(noted.at),
+                bytes: tree.folders[noted.at as usize].bytes,
+                kind: noted.kind,
+                id: noted.id,
+                changed_at: noted.changed_at,
+            })
+            .collect()
+    }
+
     /// The map of `folder` in `width` by `height`. `rows` are the names of its
     /// own tiles.
     pub fn map(&self, folder: &Path, rows: &[&OsStr], width: f32, height: f32) -> Map {
@@ -288,7 +368,8 @@ fn run(root: &Path, shared: &Arc<Shared>) {
     {
         let mut tree = lock(&shared.tree);
         tree.space = space;
-        tree.folders.push(Folder::new(None, root.as_os_str(), own));
+        tree.folders
+            .push(Folder::new(None, root.as_os_str(), own, false));
     }
     *lock(&shared.queue) = Queue {
         waiting: vec![(0, root.to_path_buf())],
@@ -344,6 +425,9 @@ fn read(shared: &Shared, at: u32, path: &Path, device: u64) -> Vec<(u32, PathBuf
     let mut files = Vec::new();
     let mut linked = Vec::new();
     let mut subs = Vec::new();
+    // A folder a build or an install makes again is a `node_modules` with a
+    // `package.json` beside it, or one with a `CACHEDIR.TAG` of its own.
+    let (mut beside, mut tagged) = (false, false);
     let mut failed = false;
     match fs::read_dir(path) {
         Err(_) => failed = true,
@@ -366,10 +450,12 @@ fn read(shared: &Shared, at: u32, path: &Path, device: u64) -> Vec<(u32, PathBuf
                 if meta.is_dir() {
                     // Never onto another filesystem.
                     if meta.dev() == device {
-                        subs.push((name, bytes));
+                        subs.push((name, bytes, Identity::of(&meta)));
                     }
                     continue;
                 }
+                beside |= name == "package.json";
+                tagged |= name == "CACHEDIR.TAG";
                 if meta.nlink() > 1 {
                     linked.push((files.len(), (meta.dev(), meta.ino())));
                 }
@@ -382,6 +468,20 @@ fn read(shared: &Shared, at: u32, path: &Path, device: u64) -> Vec<(u32, PathBuf
             }
         }
     }
+    let quiet = lock(&shared.tree).folders[at as usize].quiet;
+    // Never inside one already noted: one is listed once.
+    let cache = (!quiet && tagged && is_tagged(path) && !dot_in_home(path, shared.home.as_deref()))
+        .then(|| identity_of(path).map(|id| (id, newest(path))))
+        .flatten();
+    let below = quiet || cache.is_some();
+    // Which of the folders here are one, and when each last changed.
+    let again: Vec<Option<i64>> = subs
+        .iter()
+        .map(|(name, _, _)| {
+            (beside && !below && name.as_bytes() == b"node_modules")
+                .then(|| newest(&path.join(name)))
+        })
+        .collect();
     let mut tree = lock(&shared.tree);
     for (ix, link) in linked {
         if !tree.links.insert(link) {
@@ -389,14 +489,35 @@ fn read(shared: &Shared, at: u32, path: &Path, device: u64) -> Vec<(u32, PathBuf
         }
     }
     let mut total: u64 = files.iter().map(|file| file.bytes).sum();
+    if let Some((id, changed_at)) = cache {
+        tree.rebuilds.push(Noted {
+            at,
+            kind: Kind::Cache,
+            id,
+            changed_at,
+        });
+    }
     let mut found = Vec::with_capacity(subs.len());
     let mut ids = Vec::with_capacity(subs.len());
-    for (name, bytes) in subs {
-        let id = tree.folders.len() as u32;
-        tree.folders.push(Folder::new(Some(at), &name, bytes));
+    for ((name, bytes, id), changed) in subs.into_iter().zip(again) {
+        let folder = tree.folders.len() as u32;
+        if let Some(changed_at) = changed {
+            tree.rebuilds.push(Noted {
+                at: folder,
+                kind: Kind::Packages,
+                id,
+                changed_at,
+            });
+        }
+        tree.folders.push(Folder::new(
+            Some(at),
+            &name,
+            bytes,
+            below || changed.is_some(),
+        ));
         total += bytes;
-        ids.push(id);
-        found.push((id, path.join(name)));
+        ids.push(folder);
+        found.push((folder, path.join(name)));
     }
     let folder = &mut tree.folders[at as usize];
     folder.names = names.into();
@@ -404,6 +525,79 @@ fn read(shared: &Shared, at: u32, path: &Path, device: u64) -> Vec<(u32, PathBuf
     folder.folders = ids.into();
     tree.add(at, total, u32::from(failed));
     found
+}
+
+/// Whether `path` is a folder holding a CACHEDIR.TAG with the signature line.
+fn is_tagged(path: &Path) -> bool {
+    let Ok(file) = fs::File::options()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path.join("CACHEDIR.TAG"))
+    else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let mut head = [0u8; TAG_HEAD];
+    let mut filled = 0;
+    let mut reader = &file;
+    while filled < head.len() {
+        match reader.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    let head = &head[..filled];
+    head.starts_with(SIGNATURE)
+        && head
+            .get(SIGNATURE.len())
+            .is_none_or(|&byte| byte == b'\n' || byte == b'\r')
+}
+
+/// Whether `path` is a dot folder directly in `home`.
+fn dot_in_home(path: &Path, home: Option<&Path>) -> bool {
+    let hidden = path
+        .file_name()
+        .is_some_and(|name| name.as_bytes().starts_with(b"."));
+    hidden && path.parent().is_some_and(|parent| Some(parent) == home)
+}
+
+/// What the folder at `path` is now, as it is now.
+fn identity_of(path: &Path) -> Option<Identity> {
+    fs::symlink_metadata(path)
+        .ok()
+        .map(|meta| Identity::of(&meta))
+}
+
+/// The newest change of `path` and of what is directly in it, in seconds.
+fn newest(path: &Path) -> i64 {
+    let mut newest = fs::symlink_metadata(path).map_or(i64::MIN, |meta| meta.mtime());
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                newest = newest.max(meta.mtime());
+            }
+        }
+    }
+    newest
+}
+
+/// Whether `path` is a `node_modules` with a `package.json` beside it.
+fn packages_beside(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    path.file_name()
+        .is_some_and(|name| name.as_bytes() == b"node_modules")
+        && fs::read_dir(parent).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry.file_name().as_bytes() == b"package.json"
+                    && entry.metadata().is_ok_and(|meta| !meta.is_dir())
+            })
+        })
 }
 
 /// What a tile stands for.
@@ -644,6 +838,207 @@ pub fn freed(bytes: u64) -> String {
     format!("{} is free once you empty the Trash", format_size(bytes))
 }
 
+/// What makes a folder one that a build or an install makes again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// A `node_modules` with a `package.json` beside it.
+    Packages,
+    /// A folder with a `CACHEDIR.TAG` carrying the signature line.
+    Cache,
+}
+
+/// One folder a build makes again, as it was when the count found it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rebuilt {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub kind: Kind,
+    /// What it was when the count found it.
+    pub id: Identity,
+    /// The newest change of it and of what is in it, in seconds.
+    pub changed_at: i64,
+}
+
+impl Rebuilt {
+    /// Whether it changed so recently that it may be in use.
+    pub fn just_changed(&self, now: i64) -> bool {
+        now - self.changed_at < IN_USE
+    }
+}
+
+/// Whether `item` may still go: it is still there as it was when it was
+/// listed, and still rebuildable. Otherwise what is wrong with it.
+pub fn still_rebuildable(item: &Rebuilt) -> Result<(), &'static str> {
+    let meta = fs::symlink_metadata(&item.path).map_err(|_| "is not there")?;
+    if !meta.is_dir() {
+        return Err("is not a folder now");
+    }
+    if Identity::of(&meta) != item.id {
+        return Err("changed since it was listed");
+    }
+    let rebuildable = match item.kind {
+        Kind::Packages => packages_beside(&item.path),
+        Kind::Cache => is_tagged(&item.path),
+    };
+    if !rebuildable {
+        return Err("is not rebuildable now");
+    }
+    Ok(())
+}
+
+/// Where `path` is, with `home` called Home and each part apart.
+pub fn place_text(path: &Path, home: Option<&Path>) -> String {
+    let shown = |name: &OsStr| name.to_string_lossy().replace(char::is_control, " ");
+    if let Some(home) = home
+        && let Ok(below) = path.strip_prefix(home)
+    {
+        let mut parts = vec!["Home".to_string()];
+        for part in below.components() {
+            if let Component::Normal(name) = part {
+                parts.push(shown(name));
+            }
+        }
+        return parts.join(" / ");
+    }
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(shown(name)),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        "/".into()
+    } else {
+        parts.join(" / ")
+    }
+}
+
+/// Where the keyboard is in the "Can be rebuilt" panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spot {
+    Cancel,
+    Trash,
+}
+
+/// What a key does while the "Can be rebuilt" panel is open.
+#[derive(Debug, PartialEq)]
+pub enum Press {
+    /// The key does what it always does.
+    Pass,
+    Nothing,
+    Close,
+    Trash,
+}
+
+/// One row of the panel.
+pub struct Row {
+    pub folder: Rebuilt,
+    /// Its box is ticked.
+    pub picked: bool,
+    /// It changed so recently that it may be in use.
+    pub changed: bool,
+}
+
+/// The "Can be rebuilt" panel, holding the folders as they were when it was
+/// opened.
+pub struct Panel {
+    rows: Vec<Row>,
+    spot: Spot,
+}
+
+impl Panel {
+    /// Holds `items` as they are now, largest first. All are picked but those
+    /// that changed just now, which may be in use.
+    pub fn open(items: &[Rebuilt], now: i64) -> Panel {
+        let mut items = items.to_vec();
+        items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+        let rows = items
+            .into_iter()
+            .map(|folder| {
+                let changed = folder.just_changed(now);
+                Row {
+                    folder,
+                    picked: !changed,
+                    changed,
+                }
+            })
+            .collect();
+        Panel {
+            rows,
+            spot: Spot::Cancel,
+        }
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn spot(&self) -> Spot {
+        self.spot
+    }
+
+    /// Switches the box of one row.
+    pub fn flip(&mut self, ix: usize) {
+        if let Some(row) = self.rows.get_mut(ix) {
+            row.picked = !row.picked;
+        }
+    }
+
+    /// Those picked, in the order shown.
+    pub fn picked(&self) -> Vec<Rebuilt> {
+        self.rows
+            .iter()
+            .filter(|row| row.picked)
+            .map(|row| row.folder.clone())
+            .collect()
+    }
+
+    /// What the foot says of what is picked.
+    pub fn foot(&self) -> String {
+        let bytes: u64 = self
+            .rows
+            .iter()
+            .filter(|row| row.picked)
+            .map(|row| row.folder.bytes)
+            .sum();
+        if bytes == 0 {
+            return "Pick what may go.".into();
+        }
+        format!(
+            "{}. The space is free once you empty the Trash.",
+            format_size(bytes)
+        )
+    }
+
+    /// A key while the panel is open. A held key that repeats presses nothing,
+    /// as in the question on emptying the Trash.
+    pub fn key(&mut self, key: &str, combined: bool, repeated: bool) -> Press {
+        if repeated {
+            return Press::Nothing;
+        }
+        if combined {
+            return Press::Pass;
+        }
+        match key {
+            "escape" => Press::Close,
+            "tab" => {
+                self.spot = match self.spot {
+                    Spot::Cancel => Spot::Trash,
+                    Spot::Trash => Spot::Cancel,
+                };
+                Press::Nothing
+            }
+            "space" | "enter" => match self.spot {
+                Spot::Cancel => Press::Close,
+                Spot::Trash if self.rows.iter().any(|row| row.picked) => Press::Trash,
+                Spot::Trash => Press::Nothing,
+            },
+            _ => Press::Nothing,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Seek, SeekFrom, Write};
@@ -667,6 +1062,13 @@ mod tests {
             let path = self.0.join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, vec![1; bytes]).unwrap();
+            path
+        }
+
+        fn text(&self, name: &str, text: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
             path
         }
     }
@@ -698,14 +1100,22 @@ mod tests {
         bytes
     }
 
-    fn counted(path: &Path) -> Count {
-        let count = Count::start(path.to_path_buf());
+    fn waited(count: Count) -> Count {
         let start = Instant::now();
         while !count.done() {
             assert!(start.elapsed() < Duration::from_secs(120), "never done");
             thread::sleep(Duration::from_millis(1));
         }
         count
+    }
+
+    fn counted(path: &Path) -> Count {
+        waited(Count::start(path.to_path_buf(), None))
+    }
+
+    /// Counted with `home` as the home folder.
+    fn counted_in(path: &Path, home: &Path) -> Count {
+        waited(Count::start(path.to_path_buf(), Some(home.to_path_buf())))
     }
 
     fn bytes(count: &Count, folder: &Path) -> u64 {
@@ -783,7 +1193,7 @@ mod tests {
         for folder in 0..200 {
             temp.file(&format!("{folder}/file"), 1);
         }
-        let count = Count::start(temp.0.clone());
+        let count = Count::start(temp.0.clone(), None);
         let shared = count.shared.clone();
         drop(count);
         let start = Instant::now();
@@ -917,6 +1327,274 @@ mod tests {
         );
         sum.done = false;
         assert_eq!(line(Some(sum), 0), "Counting… 92 GB so far");
+    }
+
+    /// A CACHEDIR.TAG that says its folder is a cache.
+    const TAG: &str =
+        "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag.\n";
+
+    /// A folder that says it is a cache, with something in it.
+    fn tagged(temp: &Temp, folder: &str) {
+        temp.text(&format!("{folder}/CACHEDIR.TAG"), TAG);
+        temp.file(&format!("{folder}/debug/object"), 20_000);
+    }
+
+    /// The folders below `folder` a build makes again, and what makes each one.
+    fn rebuilt(count: &Count, folder: &Path) -> Vec<(PathBuf, Kind)> {
+        let mut found: Vec<(PathBuf, Kind)> = count
+            .rebuilds(folder)
+            .into_iter()
+            .map(|item| (item.path, item.kind))
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    }
+
+    fn folder(path: &str, bytes: u64, changed_at: i64) -> Rebuilt {
+        Rebuilt {
+            path: PathBuf::from(path),
+            bytes,
+            kind: Kind::Cache,
+            id: Identity::default(),
+            changed_at,
+        }
+    }
+
+    #[test]
+    fn rebuild_both_kinds_are_listed_with_their_size() {
+        let temp = Temp::new("rebuild-kinds");
+        temp.file("app/src/main.rs", 100);
+        temp.text("app/package.json", "{}");
+        temp.file("app/node_modules/a/index.js", 30_000);
+        tagged(&temp, "app/menu/target");
+        // The signature and nothing else is one too.
+        temp.text(
+            "plain/CACHEDIR.TAG",
+            std::str::from_utf8(SIGNATURE).unwrap(),
+        );
+        temp.file("plain/blob", 1_000);
+        let count = counted(&temp.0);
+        assert_eq!(
+            rebuilt(&count, &temp.0),
+            [
+                (temp.0.join("app/menu/target"), Kind::Cache),
+                (temp.0.join("app/node_modules"), Kind::Packages),
+                (temp.0.join("plain"), Kind::Cache),
+            ]
+        );
+        for item in count.rebuilds(&temp.0) {
+            assert_eq!(
+                item.bytes,
+                walked(&item.path, &mut HashSet::new()),
+                "{item:?}"
+            );
+        }
+        // What is inside one is counted as it always was.
+        assert_eq!(bytes(&count, &temp.0), walked(&temp.0, &mut HashSet::new()));
+        // Never the folder itself, and only those below the one asked about.
+        assert!(count.rebuilds(&temp.0.join("app/menu/target")).is_empty());
+        assert_eq!(
+            rebuilt(&count, &temp.0.join("app/menu")),
+            [(temp.0.join("app/menu/target"), Kind::Cache)]
+        );
+    }
+
+    #[test]
+    fn rebuild_a_node_modules_without_a_package_json_beside_it_is_not_listed() {
+        let temp = Temp::new("rebuild-alone");
+        temp.file("app/node_modules/a/index.js", 3_000);
+        temp.file("web/node_modules/b/index.js", 3_000);
+        // In the folder above, not beside it.
+        temp.text("package.json", "{}");
+        let count = counted(&temp.0);
+        assert!(count.rebuilds(&temp.0).is_empty());
+    }
+
+    #[test]
+    fn rebuild_a_folder_needs_the_signature_line() {
+        let temp = Temp::new("rebuild-sign");
+        // The same line with the last sign changed.
+        temp.text(
+            "wrong/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc56\n",
+        );
+        temp.text("text/CACHEDIR.TAG", "This folder is a cache.\n");
+        temp.file("empty/CACHEDIR.TAG", 0);
+        // A folder named CACHEDIR.TAG is no tag.
+        fs::create_dir_all(temp.0.join("folder/CACHEDIR.TAG")).unwrap();
+        let count = counted(&temp.0);
+        assert!(count.rebuilds(&temp.0).is_empty());
+    }
+
+    #[test]
+    fn rebuild_nested_ones_are_listed_once() {
+        let temp = Temp::new("rebuild-nested");
+        temp.text("app/package.json", "{}");
+        temp.file("app/node_modules/x.js", 1_000);
+        // A cache and another node_modules inside it.
+        tagged(&temp, "app/node_modules/a/target");
+        temp.text("app/node_modules/a/package.json", "{}");
+        temp.file("app/node_modules/a/node_modules/y.js", 1_000);
+        // A node_modules inside a cache.
+        tagged(&temp, "site/target");
+        temp.text("site/target/debug/package.json", "{}");
+        temp.file("site/target/debug/node_modules/z.js", 1_000);
+        let count = counted(&temp.0);
+        assert_eq!(
+            rebuilt(&count, &temp.0),
+            [
+                (temp.0.join("app/node_modules"), Kind::Packages),
+                (temp.0.join("site/target"), Kind::Cache),
+            ]
+        );
+    }
+
+    #[test]
+    fn rebuild_a_dot_folder_in_the_home_itself_is_not_listed() {
+        let temp = Temp::new("rebuild-home");
+        tagged(&temp, ".cache");
+        tagged(&temp, "projects/.cache");
+        temp.text("app/package.json", "{}");
+        temp.file("app/node_modules/a.js", 1_000);
+        let count = counted_in(&temp.0, &temp.0);
+        assert_eq!(
+            rebuilt(&count, &temp.0),
+            [
+                (temp.0.join("app/node_modules"), Kind::Packages),
+                (temp.0.join("projects/.cache"), Kind::Cache),
+            ]
+        );
+    }
+
+    #[test]
+    fn rebuild_a_folder_named_target_build_or_dist_is_not_listed_alone() {
+        let temp = Temp::new("rebuild-names");
+        temp.file("target/debug/object", 20_000);
+        temp.file("build/object", 20_000);
+        temp.file("dist/app.js", 20_000);
+        temp.file("site/target/debug/object", 20_000);
+        let count = counted(&temp.0);
+        assert!(count.rebuilds(&temp.0).is_empty());
+    }
+
+    #[test]
+    fn rebuild_one_that_changed_between_listing_and_pressing_stays() {
+        let temp = Temp::new("rebuild-changed");
+        temp.text("app/package.json", "{}");
+        temp.file("app/node_modules/a.js", 10_000);
+        tagged(&temp, "menu/target");
+        temp.text("site/package.json", "{}");
+        temp.file("site/node_modules/b.js", 10_000);
+        let count = counted(&temp.0);
+        let items = count.rebuilds(&temp.0);
+        assert_eq!(items.len(), 3);
+        let at = |name: &str| {
+            items
+                .iter()
+                .find(|item| item.path == temp.0.join(name))
+                .unwrap()
+        };
+        // Each one is still as it was listed.
+        assert!(items.iter().all(|item| still_rebuildable(item).is_ok()));
+        // A new file in it, and it is no longer the one that was listed.
+        thread::sleep(Duration::from_millis(10));
+        temp.file("menu/target/new", 10);
+        assert_eq!(
+            still_rebuildable(at("menu/target")),
+            Err("changed since it was listed")
+        );
+        // Its package.json is gone: no longer one a build makes again.
+        fs::remove_file(temp.0.join("app/package.json")).unwrap();
+        assert_eq!(
+            still_rebuildable(at("app/node_modules")),
+            Err("is not rebuildable now")
+        );
+        // And one that is gone.
+        fs::remove_dir_all(temp.0.join("site/node_modules")).unwrap();
+        assert_eq!(
+            still_rebuildable(at("site/node_modules")),
+            Err("is not there")
+        );
+    }
+
+    #[test]
+    fn rebuild_panel_picks_all_but_those_changed_just_now() {
+        let now = 2_000_000;
+        let items = [
+            folder("/a/old", 5_000_000, now - 2 * IN_USE),
+            folder("/a/busy", 9_000_000, now - 60),
+            folder("/a/older", 1_000, now - 3 * IN_USE),
+        ];
+        let mut panel = Panel::open(&items, now);
+        let shown: Vec<_> = panel
+            .rows()
+            .iter()
+            .map(|row| (row.folder.path.to_str().unwrap(), row.picked, row.changed))
+            .collect();
+        // Largest first, and the one that changed just now is not picked.
+        assert_eq!(
+            shown,
+            [
+                ("/a/busy", false, true),
+                ("/a/old", true, false),
+                ("/a/older", true, false),
+            ]
+        );
+        assert_eq!(panel.spot(), Spot::Cancel);
+        assert_eq!(panel.picked().len(), 2);
+        assert_eq!(
+            panel.foot(),
+            format!(
+                "{}. The space is free once you empty the Trash.",
+                format_size(5_001_000)
+            )
+        );
+        panel.flip(0);
+        assert_eq!(panel.picked().len(), 3);
+        panel.flip(0);
+        panel.flip(1);
+        panel.flip(2);
+        assert!(panel.picked().is_empty());
+        assert_eq!(panel.foot(), "Pick what may go.");
+    }
+
+    #[test]
+    fn rebuild_panel_keys_do_not_repeat() {
+        let now = 2_000_000;
+        let items = [folder("/a/cache", 5_000_000, now - 2 * IN_USE)];
+        let mut panel = Panel::open(&items, now);
+        // A held key that repeats presses nothing.
+        assert_eq!(panel.key("tab", false, true), Press::Nothing);
+        assert_eq!(panel.spot(), Spot::Cancel);
+        assert_eq!(panel.key("space", false, true), Press::Nothing);
+        assert_eq!(panel.spot(), Spot::Cancel);
+        // Tab goes to Move to Trash and back, and Space presses it.
+        assert_eq!(panel.key("tab", false, false), Press::Nothing);
+        assert_eq!(panel.spot(), Spot::Trash);
+        assert_eq!(panel.key("tab", false, false), Press::Nothing);
+        assert_eq!(panel.spot(), Spot::Cancel);
+        assert_eq!(panel.key("space", false, false), Press::Close);
+        assert_eq!(panel.key("escape", false, false), Press::Close);
+        panel.key("tab", false, false);
+        assert_eq!(panel.key("enter", false, false), Press::Trash);
+        // With nothing picked there is nothing to press.
+        panel.flip(0);
+        assert_eq!(panel.key("enter", false, false), Press::Nothing);
+        // A command goes on to do what it always does.
+        assert_eq!(panel.key("z", true, false), Press::Pass);
+    }
+
+    #[test]
+    fn rebuild_place_text_names_the_home() {
+        let home = Path::new("/home/ben");
+        assert_eq!(
+            place_text(Path::new("/home/ben/Projects/spine"), Some(home)),
+            "Home / Projects / spine"
+        );
+        assert_eq!(place_text(home, Some(home)), "Home");
+        assert_eq!(place_text(Path::new("/"), Some(home)), "/");
+        assert_eq!(place_text(Path::new("/mnt/data"), Some(home)), "mnt / data");
+        assert_eq!(place_text(Path::new("/home/ben/a"), None), "home / ben / a");
     }
 
     /// Run by name, for the figures of the ticket.

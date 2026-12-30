@@ -21,7 +21,7 @@ use super::{ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, Shown, folder_name, item_count,
 use crate::clash::{self, Ask, Duel, From, Newer, Weight};
 use crate::doomed::{Doomed, Focus, Press, Question};
 use crate::history::Strip;
-use crate::jobs::{self, How, To};
+use crate::jobs::{self, Done, How, To};
 use crate::listing::{self, Date};
 use crate::ops::Control;
 use crate::ops::journal::{self, Journal, Unfinished};
@@ -31,6 +31,7 @@ use crate::ops::trash::{Item, Listing, Trash};
 use crate::rename_many;
 use crate::search::Line;
 use crate::shelf::{Held, Item as Picked};
+use crate::sizes;
 use crate::update::{self, Kept, Offer, Program, Source, Staged};
 use crate::{preview, props, stage, theme};
 
@@ -39,6 +40,11 @@ const PREVIEW: (u32, u32) = (480, 320);
 const TEXT_LINES: usize = 10;
 /// How often the panel shows how far a folder is counted.
 const COUNT_TICK: Duration = Duration::from_millis(100);
+/// What the "Can be rebuilt" panel says above the list.
+const REBUILT_LEAD: &str = concat!(
+    "Build output and downloaded packages. The next build brings them back, ",
+    "and takes longer that once."
+);
 
 /// What one version of a clash looks like.
 pub(super) enum Look {
@@ -225,6 +231,7 @@ pub(super) struct Panels {
     properties: Option<Properties>,
     pack: Option<Packing>,
     rename: Option<Renaming>,
+    rebuilt: Option<RebuiltView>,
     /// Selections the panel was opened on.
     selections: u64,
     pub(super) updates: Updates,
@@ -251,6 +258,13 @@ pub(super) struct Panels {
 fn now() -> Option<Date> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     Date::local(now.as_secs() as i64)
+}
+
+/// The "Can be rebuilt" panel, while it is open.
+struct RebuiltView {
+    /// The folder it was opened at; it goes when that one is left.
+    folder: PathBuf,
+    panel: sizes::Panel,
 }
 
 /// The day and the time, for telling two versions apart.
@@ -442,6 +456,7 @@ impl Shell {
     pub(super) fn close_properties(&mut self, cx: &mut Context<Self>) -> bool {
         self.close_pack(cx);
         self.close_rename_many(cx);
+        self.close_rebuilt(cx);
         let open = self.panels.properties.take().is_some();
         if open {
             cx.notify();
@@ -762,6 +777,269 @@ impl Shell {
                         )
                         .child(cancel)
                         .child(compress),
+                ),
+        )
+    }
+
+    pub(super) fn rebuilding(&self) -> bool {
+        self.panels.rebuilt.is_some()
+    }
+
+    pub(super) fn close_rebuilt(&mut self, cx: &mut Context<Self>) {
+        if self.panels.rebuilt.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// "66.1 GB can be rebuilt…": the panel, on what the count has found.
+    pub(super) fn open_rebuilt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.choosing() {
+            return;
+        }
+        let items = self.rebuilt_here();
+        if items.is_empty() {
+            return;
+        }
+        self.close_properties(cx);
+        self.close_settings(cx);
+        self.drop_question(cx);
+        self.end_rename(window, cx);
+        self.panels.rebuilt = Some(RebuiltView {
+            folder: self.tabs.active().path().to_path_buf(),
+            panel: sizes::Panel::open(&items, seconds() as i64),
+        });
+        cx.notify();
+    }
+
+    /// Closes the panel once the view or the folder on show has moved on.
+    pub(super) fn sync_rebuilt(&mut self, cx: &mut Context<Self>) {
+        let moved = self
+            .panels
+            .rebuilt
+            .as_ref()
+            .is_some_and(|open| !self.mapped() || open.folder != self.tabs.active().path());
+        if moved {
+            self.close_rebuilt(cx);
+        }
+    }
+
+    fn flip_rebuilt(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.panels.rebuilt {
+            open.panel.flip(ix);
+            cx.notify();
+        }
+    }
+
+    /// A key while the panel is open. False lets a command through.
+    pub(super) fn rebuild_key(
+        &mut self,
+        key: &str,
+        held: Modifiers,
+        repeated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let combined = held.control || held.alt || held.platform;
+        let Some(open) = &mut self.panels.rebuilt else {
+            return false;
+        };
+        match open.panel.key(key, combined, repeated) {
+            sizes::Press::Pass => return false,
+            sizes::Press::Nothing => cx.notify(),
+            sizes::Press::Close => self.close_rebuilt(cx),
+            sizes::Press::Trash => self.press_rebuilt(window, cx),
+        }
+        true
+    }
+
+    /// "Move to Trash": the picked folders, each looked at once more on the
+    /// step's thread, as one step that one undo brings back.
+    fn press_rebuilt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.panels.rebuilt else {
+            return;
+        };
+        let picked = open.panel.picked();
+        let Some(first) = picked.first() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = picked.iter().map(|item| item.path.clone()).collect();
+        let lane = jobs::drive_of(&first.path, self.files.mounts());
+        let title = format!("Moving {} to the Trash", item_count(picked.len()));
+        self.close_rebuilt(cx);
+        self.note_trashing(&paths);
+        self.queue(
+            lane,
+            title,
+            None,
+            false,
+            window,
+            cx,
+            move |history, control| match Trash::from_env() {
+                Ok(trash) => jobs::trash_rebuilt(history, &picked, &trash, control),
+                Err(error) => Done::told(format!("The Trash is not there: {error}")),
+            },
+        );
+    }
+
+    /// The "Can be rebuilt" panel, over the stage.
+    pub(super) fn rebuild_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let open = self.panels.rebuilt.as_ref()?;
+        let panel = &open.panel;
+        let theme = theme::now();
+        let dim = rgb(theme.dim);
+        let home = super::sizes::home();
+        let box_of = |picked: bool| {
+            let frame = div()
+                .flex_shrink_0()
+                .w(px(20.))
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_2()
+                .border_color(rgb(if picked { theme.accent } else { theme.dim }))
+                .bg(rgb(if picked {
+                    theme.accent
+                } else {
+                    theme.background
+                }));
+            if picked {
+                frame.child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme.on_accent))
+                        .child("✓"),
+                )
+            } else {
+                frame
+            }
+        };
+        let rows = panel.rows().iter().enumerate().map(|(ix, row)| {
+            let path = &row.folder.path;
+            let parent = path.parent().unwrap_or(Path::new("/"));
+            let above = parent.parent().unwrap_or(Path::new("/"));
+            let place = sizes::place_text(above, home.as_deref());
+            let where_it_is = if row.changed {
+                format!("in {place} · changed just now")
+            } else {
+                format!("in {place}")
+            };
+            let name = format!("{} / {}", folder_name(parent), folder_name(path));
+            div()
+                .id(("rebuilt-row", ix))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(rgb(theme.line))
+                .hover(|d| d.bg(rgb(theme.raised)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.flip_rebuilt(ix, cx)))
+                .child(box_of(row.picked))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .truncate()
+                                .child(plain(&name)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(dim)
+                                .truncate()
+                                .child(plain(&where_it_is)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(dim)
+                        .child(listing::format_size(row.folder.bytes)),
+                )
+        });
+        // The ring shows where the keyboard is.
+        let ringed = |button: gpui::Stateful<gpui::Div>, focused: bool| {
+            button.border_2().border_color(rgb(if focused {
+                theme.text
+            } else {
+                theme.background
+            }))
+        };
+        let any = !panel.picked().is_empty();
+        let cancel = ringed(
+            button("rebuilt-cancel", "Cancel", false),
+            panel.spot() == sizes::Spot::Cancel,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_rebuilt(cx)));
+        let go = ringed(
+            button("rebuilt-trash", "Move to Trash", true).when(!any, |d| d.text_color(dim)),
+            panel.spot() == sizes::Spot::Trash,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press_rebuilt(window, cx)));
+        Some(
+            div()
+                .id("rebuilt")
+                .absolute()
+                .inset_0()
+                // Nothing below is clicked or scrolled through it.
+                .occlude()
+                .p(px(24.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .bg(rgb(theme.background))
+                .text_color(rgb(theme.text))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::BOLD)
+                        .child("Can be rebuilt"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(px(560.))
+                        .text_color(dim)
+                        .child(REBUILT_LEAD),
+                )
+                .child(
+                    div()
+                        .id("rebuilt-rows")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .border_t_1()
+                        .border_color(rgb(theme.line))
+                        .children(rows),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(ROW_GAP))
+                        .pt(px(12.))
+                        .border_t_1()
+                        .border_color(rgb(theme.line))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(dim)
+                                .child(plain(&panel.foot())),
+                        )
+                        .child(cancel)
+                        .child(go),
                 ),
         )
     }

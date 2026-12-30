@@ -2972,6 +2972,7 @@ impl Shell {
         area = area
             .children(self.properties_view(cx))
             .children(self.pack_view(cx))
+            .children(self.rebuild_view(cx))
             .children(self.rename_many_view(cx))
             .children(self.settings_view(cx));
         area.child(
@@ -3296,6 +3297,12 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        // The "Can be rebuilt" panel has the keyboard; a command goes on past
+        // it.
+        if self.rebuilding() && self.rebuild_key(key, held, event.is_held, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         // The "Compress" panel has the keyboard; plain typing reaches its
         // name through the input handler.
         if self.packing() {
@@ -3440,6 +3447,7 @@ impl Shell {
             && !self.stage_hidden()
             && !self.settings_open()
             && !self.packing()
+            && !self.rebuilding()
             && !self.renaming()
             && !self.choosing()
             && self.files.rename.is_none()
@@ -3993,6 +4001,7 @@ impl Render for Shell {
         self.sync_properties(cx);
         self.sync_pack(cx);
         self.sync_rename_many(cx);
+        self.sync_rebuilt(cx);
         // A folder that was left gets no more small versions made.
         self.warm.open(self.tabs.active().visit());
         // The grid may have the stage's place.
@@ -4049,7 +4058,7 @@ impl Render for Shell {
             match mapped {
                 Some(rows) => (
                     crumbs,
-                    self.sizes_line().into_any_element(),
+                    self.sizes_line(cx).into_any_element(),
                     self.size_map(rows, window, cx),
                 ),
                 None => (crumbs, self.columns(cx).into_any_element(), self.list(cx)),

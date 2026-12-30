@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Window, canvas, div, img,
-    prelude::*, px, rgb,
+    ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Window, canvas, div,
+    img, prelude::*, px, rgb,
 };
 use image::Frame;
 
+use super::files::button;
 use super::{Motion, ROW_LEFT, ROW_RIGHT, Shell, Shown, TAB_TEXT};
 use crate::listing::{self, Key, Row};
 use crate::mosaic::{self, Content, Previews, Rect, Touched, Wanted};
@@ -90,6 +91,11 @@ fn shown_name(name: &OsStr) -> String {
     name.to_string_lossy().replace(char::is_control, " ")
 }
 
+/// The home folder: shown as Home, and where a dot folder is no cache to list.
+pub(super) fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
 impl Shell {
     /// Whether the files are a map: search results, the Trash and a clash have
     /// no Sizes.
@@ -164,7 +170,7 @@ impl Shell {
             if self.generated.is_some() {
                 return;
             }
-            self.sizes.count = Some(Count::start(folder.to_path_buf()));
+            self.sizes.count = Some(Count::start(folder.to_path_buf(), home()));
             self.sizes.tick += 1;
         }
         let sizes = &mut self.sizes;
@@ -185,7 +191,7 @@ impl Shell {
             && sizes.next.is_none()
             && sizes.counted.is_some_and(|at| at.elapsed() >= AGAIN)
         {
-            sizes.next = Some(Count::start(count.root().to_path_buf()));
+            sizes.next = Some(Count::start(count.root().to_path_buf(), home()));
             sizes.stale = false;
         }
         if (!done || sizes.stale || sizes.next.is_some()) && !sizes.polling {
@@ -241,8 +247,18 @@ impl Shell {
         map
     }
 
+    /// The folders below the one on show that a build makes again, once they
+    /// are counted.
+    pub(super) fn rebuilt_here(&self) -> Vec<sizes::Rebuilt> {
+        if !self.mapped() {
+            return Vec::new();
+        }
+        let count = self.sizes.count.as_ref().filter(|count| count.done());
+        count.map_or_else(Vec::new, |count| count.rebuilds(self.tabs.active().path()))
+    }
+
     /// The line above the map, where the column names are otherwise.
-    pub(super) fn sizes_line(&mut self) -> gpui::Div {
+    pub(super) fn sizes_line(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let rows = self.tabs.active().rows();
         let rows = rows.and_then(|rows| rows.as_ref().ok().map(|rows| rows.shown.clone()));
         // Before the room is known, nothing is left out yet.
@@ -252,14 +268,26 @@ impl Shell {
             .map_or(0, |rows| self.lay_map(&rows).hidden);
         let folder = self.tabs.active().path();
         let sum = self.sizes.count.as_ref().and_then(|c| c.sum(folder));
+        let rebuilt: u64 = self.rebuilt_here().iter().map(|item| item.bytes).sum();
+        let again = button(
+            "rebuilt",
+            format!("{} can be rebuilt…", listing::format_size(rebuilt)),
+            false,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_rebuilt(window, cx)));
         div()
             .flex_shrink_0()
             .pl(px(ROW_LEFT))
             .pr(px(ROW_RIGHT))
             .pb(px(8.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(18.))
             .text_size(px(TAB_TEXT))
             .text_color(rgb(theme::now().dim))
             .child(sizes::line(sum, hidden))
+            .when(rebuilt > 0, |d| d.child(again))
     }
 
     /// The tiles. Those of the folder itself are its rows.

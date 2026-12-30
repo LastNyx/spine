@@ -23,6 +23,7 @@ use crate::ops::trash::{Item, Trash};
 use crate::ops::undo::{History, Left, Undone, Why};
 use crate::ops::unpack;
 use crate::ops::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind, Progress};
+use crate::sizes::{self, Rebuilt};
 
 /// Where a running step is, for the line that shows it.
 #[derive(Debug)]
@@ -1004,6 +1005,46 @@ pub fn trash(
     }
 }
 
+/// Moves the folders a build makes again to the Trash, as one step. Each is
+/// looked at once more first: one that is not there, is no longer the same
+/// folder, or is not rebuildable now stays, and is said.
+pub fn trash_rebuilt(
+    history: &Mutex<History>,
+    items: &[Rebuilt],
+    trash: &Trash,
+    control: &Control,
+) -> Done {
+    let mut step = Logged::start("trash", items.len(), None, None);
+    let mut paths = Vec::new();
+    let mut left = Vec::new();
+    for item in items {
+        match sizes::still_rebuildable(item) {
+            Ok(()) => paths.push(item.path.clone()),
+            Err(why) => {
+                let line = format!("{} {why}", name_of(&item.path));
+                step.problem(&line);
+                left.push(line);
+            }
+        }
+    }
+    if paths.is_empty() {
+        step.end();
+        return Done {
+            said: (!left.is_empty()).then(|| left.join("\n")),
+            ..Done::default()
+        };
+    }
+    let out = step.held(history, |history| history.trash(&paths, trash, control));
+    step.outcome(&out);
+    step.end();
+    Done {
+        said: said(&out, left),
+        touched: touched(&out.changes),
+        gone: gone_from(&paths),
+        ..Done::default()
+    }
+}
+
 /// Deletes items of the Trash for good. The history is held, so that no undo
 /// runs meanwhile, but this is not a step of it and cannot be undone.
 pub fn purge(history: &Mutex<History>, items: &[Item], trash: &Trash, control: &Control) -> Done {
@@ -1736,6 +1777,74 @@ mod tests {
         assert_eq!(done.gone, std::slice::from_ref(&a));
         assert!(!a.exists());
         assert_eq!(history.lock().unwrap().steps().len(), 3);
+    }
+
+    /// The folders a build makes again in `t`, as a fresh count finds them.
+    fn rebuilt(t: &Temp) -> Vec<Rebuilt> {
+        let count = crate::sizes::Count::start(t.0.clone(), None);
+        let start = Instant::now();
+        while !count.done() {
+            assert!(start.elapsed() < Duration::from_secs(60), "never counted");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        count.rebuilds(&t.0)
+    }
+
+    #[test]
+    fn rebuild_trash_is_one_step_and_undo_brings_all_back() {
+        let t = Temp::new();
+        t.file("app/package.json", "{}");
+        t.file("app/node_modules/a.js", "a");
+        t.file(
+            "menu/target/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        t.file("menu/target/debug/object", "object");
+        let history = t.history();
+        let (trash, control) = (t.trash(), Control::default());
+        let items = rebuilt(&t);
+        assert_eq!(items.len(), 2);
+        let done = trash_rebuilt(&history, &items, &trash, &control);
+        assert_eq!(done.said, None);
+        assert_eq!(done.gone.len(), 2);
+        assert!(!t.at("app/node_modules").exists());
+        assert!(!t.at("menu/target").exists());
+        assert!(t.at("app/package.json").exists());
+        // One step, and one undo brings both back with what was in them.
+        assert_eq!(history.lock().unwrap().steps().len(), 1);
+        travel(&history, To::Undo, &Answers::new(), &trash, &control);
+        assert_eq!(
+            fs::read_to_string(t.at("app/node_modules/a.js")).unwrap(),
+            "a"
+        );
+        assert_eq!(
+            fs::read_to_string(t.at("menu/target/debug/object")).unwrap(),
+            "object"
+        );
+    }
+
+    #[test]
+    fn rebuild_trash_leaves_one_that_changed_and_says_it() {
+        let t = Temp::new();
+        t.file("app/package.json", "{}");
+        t.file("app/node_modules/a.js", "a");
+        t.file(
+            "menu/target/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        let history = t.history();
+        let (trash, control) = (t.trash(), Control::default());
+        let items = rebuilt(&t);
+        // A new file in target since it was listed.
+        std::thread::sleep(Duration::from_millis(10));
+        t.file("menu/target/new", "new");
+        let done = trash_rebuilt(&history, &items, &trash, &control);
+        assert_eq!(
+            done.said.as_deref(),
+            Some("target changed since it was listed")
+        );
+        assert!(t.at("menu/target/new").exists());
+        assert!(!t.at("app/node_modules").exists());
     }
 
     #[test]
