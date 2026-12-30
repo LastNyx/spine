@@ -132,9 +132,17 @@ impl Store {
     /// read.
     fn load(&self) -> Views {
         read(&self.inner.path).unwrap_or_else(|error| {
-            log::warn!("{}: {error}", self.inner.path.display());
+            self.failed(&error);
             Views::default()
         })
+    }
+
+    /// Says in the log, once a run, that the file could not be read or written.
+    pub fn failed(&self, error: &io::Error) {
+        let why = error.to_string();
+        if first_time(&self.inner.path, &why) {
+            log::warn!("{}: {why}", self.inner.path.display());
+        }
     }
 
     /// Notes a change for the next `sync`.
@@ -189,9 +197,23 @@ fn read(path: &Path) -> io::Result<Views> {
         parse(&bytes)
     };
     Ok(views.unwrap_or_else(|why| {
-        log::warn!("{}: {why}", path.display());
+        if first_time(path, &why) {
+            log::warn!("{}: {why}", path.display());
+        }
         Views::default()
     }))
+}
+
+/// Whether the log has not had this trouble with `path` yet. The file is read
+/// on every folder entry, and a broken one is said once a run.
+fn first_time(path: &Path, why: &str) -> bool {
+    static SAID: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    let new = !said.iter().any(|(at, what)| at == path && what == why);
+    if new {
+        said.push((path.to_path_buf(), why.to_string()));
+    }
+    new
 }
 
 /// Reads the file again under the lock beside it, applies `changes` alone and
@@ -429,6 +451,21 @@ mod tests {
         let store = Store::new(path.clone());
         save(&store, "/a", Shape::Grid);
         assert_eq!(read(&path).unwrap().shape_of(Path::new("/a")), Shape::Grid);
+    }
+
+    #[test]
+    fn views_a_broken_file_is_logged_once_a_run() {
+        let temp = Temp::new("views-once");
+        let path = temp.0.join("views");
+        fs::write(&path, b"junk").unwrap();
+        assert_eq!(read(&path).unwrap(), Views::default());
+        // Reading it has said so; no later read says it again.
+        let why = parse(b"junk").unwrap_err();
+        assert!(!first_time(&path, &why));
+        // Another trouble, or another file, is another matter.
+        assert!(first_time(&path, "another trouble"));
+        assert!(first_time(&temp.0.join("other"), &why));
+        assert!(!first_time(&temp.0.join("other"), &why));
     }
 
     #[test]

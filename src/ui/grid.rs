@@ -11,15 +11,17 @@ use gpui::{
 };
 use image::Frame;
 
+use super::files::FAN;
 use super::{
-    COLUMN, Motion, PLACES, ROW_TEXT, Shell, Shown, TAB_TEXT, TILE_LINE, cut_fade, line_width,
+    COLUMN, MINI, Mini, Motion, PLACES, ROW_TEXT, Shell, Shown, TAB_TEXT, TILE_LINE, cut_fade,
+    line_width,
 };
 use crate::grid::{self, Layout, Shape, Step};
 use crate::listing::{self, Date, Key, Row, Stat};
 use crate::mosaic::{self, Content, Previews, Rect, Wanted};
 use crate::stage::{self, Quality, Wheel};
 use crate::tabs::Pitch;
-use crate::{archive, preview, theme, views};
+use crate::{archive, preview, shelf, theme, views};
 
 /// The most things a folder's face shows.
 const INSIDE: usize = 6;
@@ -138,6 +140,24 @@ fn load(job: &Wanted, hidden: bool, cache: &Path) -> Content<Art> {
     preview::read_text(path).map_or(Content::Number, |lines| Content::Text(lines.into()))
 }
 
+/// The small pictures the shelf shows, which no row asks for while the grid is
+/// on show. Their length is not known without reading the disk.
+fn shelf_wanted(items: &[shelf::Item], size: (u32, u32)) -> Vec<Wanted> {
+    items
+        .iter()
+        .take(FAN)
+        .filter_map(|item| {
+            let name = item.path.file_name()?.to_os_string();
+            Mini::has_miniature(&Row::new(0, name, item.is_dir)).then(|| Wanted {
+                path: item.path.clone(),
+                len: 0,
+                size,
+                picture: !item.is_dir,
+            })
+        })
+        .collect()
+}
+
 /// Left and right, which move in the grid alone.
 pub(super) fn sideways(key: &str, control: bool, alt: bool, shift: bool) -> Option<super::Command> {
     let motion = match (control, alt, key) {
@@ -196,6 +216,9 @@ impl Shell {
                 drop_art(art, window, cx);
             }
         }
+        if self.gridded() {
+            self.shelf_pictures(window, cx);
+        }
         // While the list is not on screen, it stays as it was.
         if self.wide.on() || self.showing_results() || self.in_trash() || self.choosing() {
             return;
@@ -222,6 +245,20 @@ impl Shell {
             self.shown = None;
             self.grid.bring = true;
         }
+    }
+
+    /// Asks for the shelf's small pictures, as the rows of the list do.
+    fn shelf_pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Made-up rows have no files behind them.
+        if self.generated.is_some() {
+            return;
+        }
+        let scale = window.scale_factor();
+        let device = |length: f32| (length * scale).round().max(1.0) as u32;
+        let size = (device(MINI.0), device(MINI.1));
+        let held = self.files.shelf.held();
+        let wanted = held.map_or_else(Vec::new, |held| shelf_wanted(&held.items, size));
+        self.want_miniatures(wanted, window, cx);
     }
 
     /// After the scroll position is restored.
@@ -260,7 +297,8 @@ impl Shell {
             return;
         };
         let picks = self.grid.picks;
-        let synced = cx.background_spawn(async move { store.sync() });
+        let reader = store.clone();
+        let synced = cx.background_spawn(async move { reader.sync() });
         cx.spawn(async move |this, cx| {
             let synced = synced.await;
             this.update(cx, |this, cx| match synced {
@@ -271,7 +309,7 @@ impl Shell {
                     cx.notify();
                 }
                 Ok(_) => {}
-                Err(error) => log::error!("views: {error}"),
+                Err(error) => store.failed(&error),
             })
             .ok();
         })
@@ -786,6 +824,36 @@ fn ctrl_wheel(cx: &mut Context<Shell>) -> impl IntoElement + use<> {
 mod tests {
     use super::*;
     use crate::ui::Command;
+
+    #[test]
+    fn grid_the_shelf_asks_for_its_pictures_while_the_grid_is_on_show() {
+        let item = |path: &str, is_dir| crate::shelf::Item {
+            path: path.into(),
+            is_dir,
+        };
+        let items = [
+            item("/a/x.png", false),
+            item("/b/notes.txt", false),
+            item("/b/folder", true),
+            item("/b/paper.pdf", false),
+            item("/b/y.jpg", false),
+            item("/b/past_the_fan.png", false),
+        ];
+        let wanted: Vec<_> = shelf_wanted(&items, (28, 20))
+            .into_iter()
+            .map(|wanted| (wanted.path, wanted.picture, wanted.size))
+            .collect();
+        let want = |path: &str, picture| (PathBuf::from(path), picture, (28, 20));
+        assert_eq!(
+            wanted,
+            [
+                want("/a/x.png", true),
+                want("/b/folder", false),
+                want("/b/paper.pdf", true),
+                want("/b/y.jpg", true),
+            ]
+        );
+    }
 
     #[test]
     fn grid_left_and_right_move_by_one_with_and_without_shift() {

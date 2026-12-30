@@ -18,7 +18,7 @@ use crate::ops::plan::{Choice, Clash, Mode, plan};
 use crate::ops::purge::Purged;
 use crate::ops::run::{Report, run};
 use crate::ops::trash::{Item, Trash};
-use crate::ops::undo::{History, Undone, Why};
+use crate::ops::undo::{History, Left, Undone, Why};
 use crate::ops::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind, Progress};
 
 /// Where a running step is, for the line that shows it.
@@ -625,6 +625,7 @@ pub fn transfer(
             Vec::new()
         },
         ask: None,
+        purged: None,
     }
 }
 
@@ -639,7 +640,13 @@ pub enum To {
 
 fn left_behind(undone: &Undone) -> Vec<String> {
     let mut all = lines(&undone.outcome);
-    all.extend(undone.left.iter().map(|left| {
+    all.extend(left_lines(&undone.left));
+    all
+}
+
+/// A line for each path an undo or redo left alone.
+fn left_lines(left: &[Left]) -> Vec<String> {
+    let line = |left: &Left| {
         let name = name_of(&left.path);
         match &left.why {
             Why::Changed => format!("{name} changed since and was left as it is"),
@@ -649,8 +656,8 @@ fn left_behind(undone: &Undone) -> Vec<String> {
             Why::Purged => format!("{name} was deleted for good"),
             Why::Failed(why) => format!("{name} stays: {why}"),
         }
-    }));
-    all
+    };
+    left.iter().map(line).collect()
 }
 
 /// Undoes or does again until `to`, and stops at the first step that does not
@@ -732,10 +739,19 @@ pub fn travel(
                 ..Done::default()
             };
         }
+        // Taken before: the step is passed over, and no longer the next.
+        let gone = left_lines(&history.passed_over());
         let Some(report) = step.with(&mut history, |history| history.redo(redo, trash, control))
         else {
             break;
         };
+        if !gone.is_empty() {
+            for left in &gone {
+                step.problem(left);
+            }
+            told.extend(gone);
+            break;
+        }
         changed.add(report.outcome.changes.iter().flat_map(Change::paths));
         step.outcome(&report.outcome);
         for clash in left_alone(&report.clashes) {
@@ -1037,6 +1053,30 @@ mod tests {
         assert_eq!(history.lock().unwrap().steps().len(), 1);
         assert!(trashed.list().items.is_empty());
         assert_eq!(fs::read_to_string(marker).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn empty_trash_redo_passes_over_a_step_deleted_for_good() {
+        let t = Temp::new();
+        let a = t.file("a", "old");
+        let history = t.history();
+        let (control, trashed) = (Control::default(), t.trash());
+        trash(&history, std::slice::from_ref(&a), &trashed, &control);
+        purge(&history, &trashed.list().items, &trashed, &control);
+        let go = |to| travel(&history, to, &Answers::new(), &trashed, &control);
+        let said = Some("a was deleted for good".to_string());
+        assert_eq!(go(To::Undo).said, said);
+        assert_eq!(history.lock().unwrap().position(), 0);
+        // Something else has the path now: the step is not run on it.
+        fs::write(&a, "new").unwrap();
+        assert_eq!(go(To::Redo).said, said);
+        assert_eq!(history.lock().unwrap().position(), 1);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "new");
+        assert!(trashed.list().items.is_empty());
+        // And back again, as often as wanted.
+        assert_eq!(go(To::Undo).said, said);
+        assert_eq!(history.lock().unwrap().position(), 0);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "new");
     }
 
     #[test]

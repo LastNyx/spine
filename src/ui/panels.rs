@@ -2235,15 +2235,17 @@ mod tests {
             drive: None,
         }];
         let control = Arc::new(Control::default());
-        let mut panels = Panels::default();
-        panels.trash = Some(TrashView {
-            asked: Some(Asked {
-                question: Question::new(doomed, 1).unwrap(),
-                control: control.clone(),
-                id: 1,
+        let mut panels = Panels {
+            trash: Some(TrashView {
+                asked: Some(Asked {
+                    question: Question::new(doomed, 1).unwrap(),
+                    control: control.clone(),
+                    id: 1,
+                }),
+                ..TrashView::default()
             }),
-            ..TrashView::default()
-        });
+            ..Panels::default()
+        };
 
         panels.leave_trash();
 

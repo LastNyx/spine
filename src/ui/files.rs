@@ -39,7 +39,7 @@ const TICK: Duration = Duration::from_millis(100);
 /// How long a step runs before it is shown.
 const SHOWN_AFTER: Duration = Duration::from_secs(1);
 /// Miniatures the shelf shows.
-const FAN: usize = 5;
+pub(super) const FAN: usize = 5;
 const NOTHING: &str = "Nothing picked up yet. Ctrl C or Ctrl X picks files up";
 
 /// What a finished step brings back.

@@ -77,7 +77,7 @@ The insides of hidden folders, `node_modules`, `.git`, caches, build folders and
 
 Copy, move, rename, new folder, Trash and permission changes are steps you can undo and redo. Files copied or cut in Dolphin paste in Spine, and the other way round. Alt+Enter shows the properties of the selection and changes its permissions.
 
-In the Trash, **Put back** and **Delete for good…** act on the selected items, and **Empty Trash…** on all that is listed; the Delete key and the right-click menu do the same. Spine first asks, with the names and sizes and the focus on **Keep them**. What is deleted for good cannot be undone, and steps of the history that needed it are greyed.
+In the Trash, **Put back** and **Delete for good…** act on the selected items, and **Empty Trash…** on all that is listed; the Delete key and the right-click menu do the same. Spine first asks, with the names and sizes and the focus on **Keep them**. What is deleted for good cannot be undone, and steps of the history that needed it are greyed; undo and redo pass over them without touching a file.
 
 The right-click menu also opens a file with another installed program, copies paths as text, and opens your terminal in a folder.
 
@@ -206,7 +206,7 @@ A test kills the program at random moments during copies, moves, merges and undo
 
 ## Not there yet
 
-Sharing copied or cut files with other programs on X11 or on a desktop without `ext_data_control_v1`, changing the owner, permissions of everything inside a folder, ACLs, network folders, icon view, packages.
+Sharing copied or cut files with other programs on X11 or on a desktop without `ext_data_control_v1`, changing the owner, permissions of everything inside a folder, ACLs, network folders, packages.
 
 ## How it is made
 

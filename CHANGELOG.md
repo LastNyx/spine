@@ -13,7 +13,7 @@
 **Changed**
 
 - "Open with…" on an executable script starts on a text editor, or on nothing if there is none.
-- Steps in the history whose files were deleted for good are greyed and say so.
+- Steps in the history whose files were deleted for good are greyed and say so. Undo and redo pass over them without touching a file.
 - A new version is told of right after the start, and Spine looks for one at most once an hour instead of once a day.
 
 **Fixed**
@@ -54,4 +54,4 @@ The first public release of Spine, a file manager for Linux.
 
 ## 0.1.0
 
-First public version.
+Not published.

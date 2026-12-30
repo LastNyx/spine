@@ -1194,6 +1194,14 @@ impl History {
         all
     }
 
+    /// What is said of the next step to be done again if `redo` passes over it,
+    /// all it did being deleted for good; empty for every other step.
+    pub fn passed_over(&self) -> Vec<Left> {
+        let next = self.steps.get(self.position);
+        let gone = next.filter(|step| step.gone_for_good());
+        gone.map_or_else(Vec::new, |step| step.left_gone().collect())
+    }
+
     /// Looks at what running the next undone step again would meet. `None` if
     /// there is none.
     pub fn prepare_redo(&self, control: &Control) -> Option<Result<Redo, Error>> {
@@ -1204,6 +1212,10 @@ impl History {
             ask: Vec::new(),
             position: self.position,
         };
+        // `redo` passes over it, so there is nothing to look at.
+        if step.gone_for_good() {
+            return Some(Ok(redo));
+        }
         if let Action::Transfer {
             sources,
             folder,
@@ -1235,6 +1247,11 @@ impl History {
             return None;
         }
         let step = self.steps.get(self.position)?;
+        // Run again, it would act on whatever has the paths of the deleted now.
+        if step.gone_for_good() {
+            self.position += 1;
+            return Some(Report::default());
+        }
         let (report, choices) = match &redo.plan {
             Some(plan) => {
                 let report = match self.journal() {

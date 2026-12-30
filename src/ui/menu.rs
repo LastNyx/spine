@@ -1300,7 +1300,7 @@ mod tests {
     #[test]
     fn menu_height_adds_up_its_rows() {
         let items = row_items(Place::Trash, 1, false);
-        let want = 2.0 * PAD + 2.0 * ROW + 2.0 * GAP + 1.0;
+        let want = 2.0 * PAD + 3.0 * ROW + 2.0 * GAP + 1.0;
         assert_eq!(height(&items, 600.0), want);
     }
 

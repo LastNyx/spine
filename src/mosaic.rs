@@ -790,7 +790,6 @@ pub struct Rect {
 
 /// Squarified treemap: a rectangle for each of `bytes`, in their order, which
 /// together cover `width` by `height`.
-#[cfg(test)]
 pub fn squarify(bytes: &[u64], width: f32, height: f32) -> Vec<Rect> {
     let values: Vec<f32> = bytes.iter().map(|&bytes| eased(bytes)).collect();
     lay_out(&values, width, height)
