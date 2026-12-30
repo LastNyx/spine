@@ -2959,6 +2959,7 @@ impl Shell {
         area = area
             .children(self.properties_view(cx))
             .children(self.pack_view(cx))
+            .children(self.rename_many_view(cx))
             .children(self.settings_view(cx));
         area.child(
             div()
@@ -3283,6 +3284,14 @@ impl Shell {
             }
             return;
         }
+        // The "Rename" panel has the keyboard; plain typing reaches its field
+        // through the input handler.
+        if self.renaming() {
+            if self.rename_many_key(key, held, event.is_held, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         // Tab reaches the Extract button of an archive, and Space or Enter
         // presses it there.
         if self.stage_key_taken(key, held, event.is_held, window, cx) {
@@ -3409,6 +3418,7 @@ impl Shell {
             && !self.stage_hidden()
             && !self.settings_open()
             && !self.packing()
+            && !self.renaming()
             && !self.choosing()
             && self.files.rename.is_none()
             && !self.asking_to_close()
@@ -3954,6 +3964,7 @@ impl Render for Shell {
         self.sync_settings(window, cx);
         self.sync_properties(cx);
         self.sync_pack(cx);
+        self.sync_rename_many(cx);
         // A folder that was left gets no more small versions made.
         self.warm.open(self.tabs.active().visit());
         // The grid may have the stage's place.

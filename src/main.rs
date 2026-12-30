@@ -25,6 +25,7 @@ mod preview;
 mod preview_cache;
 mod props;
 mod reader;
+mod rename_many;
 mod sandbox;
 mod search;
 mod selection;

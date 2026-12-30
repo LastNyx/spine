@@ -85,6 +85,8 @@ The right-click menu also opens a file with another installed program, copies pa
 
 **Compress…** is in the menu of any picked items outside the Trash. It opens a panel with a name (that of the one item without its ending, else of the folder), **ZIP** (opens on every system, Windows too) or **TAR.ZST** (smaller and faster to make, keeps Linux permissions and links), the picked items with their sizes, and **Cancel** and **Compress**. Enter presses Compress, Escape closes, Tab switches the kind. The archive is made beside the items, which stay. A name that is taken or is no name switches the button off; nothing is ever replaced. Links are stored as links. If a file cannot be read or changes meanwhile, if there is a pipe, socket or device among them, or on Cancel, no archive is kept and the reason is said. Undo removes the archive if it is still the one that was made.
 
+**Rename many** opens with F2 when two or more items are picked, and as **Rename 13 items…** in their menu. One picked item renames in place, as before. **Change the names** replaces text (exact, capitals count, every place before the ending) and adds text in front and at the end; **New name and number** gives each item a name and a number that counts along the list, with as many digits as the last number (`beach-01.jpg`), starting from **First number**. The endings stay, a folder's dot is part of its name, and a dotfile has none. The table shows each name now and the name it would get, the changed parts tinted; a name that cannot be used says why: it is already here, it would be empty, it holds a slash, another of them would get it, or it is not UTF-8. Nothing is renamed until every name works, and one undo brings all the old names back. Enter presses Rename, Escape closes, Tab goes to the next field. Renamed items are still picked.
+
 **Pin to places** is in the menu of one folder, and of the folder on show. The folder joins the places column, in your order, between the standard folders and the drives; only the most exact place is in bold. Right-click a pin to **Unpin from places** or **Move up** and **Move down**, off at the ends; a click opens it, a middle click opens it in a new tab, and files can be dropped on it. A pin whose folder is gone, or on a drive that is not mounted, stays and is faint, and a click says so. Up to `50` folders can be pinned, each once; the column scrolls and Settings stays at the bottom.
 
 ## Measured
@@ -188,7 +190,7 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Ctrl+H, F5 | hidden files, read again |
 | Ctrl+comma | open and close Settings |
 | Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste; a copy pasted in its own folder is named "name (2).ext"; also to and from other file managers |
-| F2, Ctrl+Shift+N | rename, new folder |
+| F2, Ctrl+Shift+N | rename (many: the Rename panel), new folder |
 | Delete | move to the Trash |
 | Delete, in the Trash | delete the selected items for good, after asking |
 | Alt+Enter, then Alt+Enter or Escape | properties and permissions of the selection, and close them |

@@ -50,6 +50,8 @@ pub(super) enum Entry {
     Copy,
     Cut,
     Rename,
+    /// The same in the panel, for two or more picked.
+    RenameMany,
     Trash,
     Extract,
     Compress,
@@ -83,6 +85,7 @@ impl Entry {
             Entry::Copy => Command::Copy,
             Entry::Cut => Command::Cut,
             Entry::Rename => Command::Rename,
+            Entry::RenameMany => Command::Rename,
             Entry::Trash => Command::Trash,
             Entry::Properties => Command::Properties,
             Entry::NewFolder => Command::NewFolder,
@@ -109,6 +112,7 @@ impl Entry {
             Entry::Copy => "Ctrl C",
             Entry::Cut => "Ctrl X",
             Entry::Rename => "F2",
+            Entry::RenameMany => "F2",
             Entry::Trash => "Delete",
             Entry::Properties => "Alt Enter",
             Entry::NewFolder => "Ctrl Shift N",
@@ -136,6 +140,8 @@ impl Entry {
             Entry::Copy => "Copy",
             Entry::Cut => "Cut",
             Entry::Rename => "Rename",
+            // Named by the count.
+            Entry::RenameMany => "",
             Entry::Trash => "Move to Trash",
             Entry::Extract => "Extract here",
             Entry::Compress => "Compress…",
@@ -323,9 +329,15 @@ fn row_items(
         copy_path,
         Item::Line,
     ]);
-    if count == 1 {
-        items.push(entry(Entry::Rename));
-    }
+    items.push(if count > 1 {
+        Item::Entry {
+            entry: Entry::RenameMany,
+            label: format!("Rename {}…", item_count(count)),
+            off: false,
+        }
+    } else {
+        entry(Entry::Rename)
+    });
     items.extend([entry(Entry::Trash), Item::Line]);
     items.extend(unpack_entry(count, unpack));
     items.push(entry(Entry::Compress));
@@ -622,6 +634,7 @@ impl Shell {
             place,
             taken: self.choosing()
                 || self.files.rename.is_some()
+                || self.renaming()
                 || self.wide.on()
                 || self.asking_to_close(),
         }
@@ -1231,6 +1244,8 @@ impl Shell {
                     self.rename_once_listed(path.clone());
                 }
             }
+            // The panel asks for items of one folder, and says so when not.
+            Entry::RenameMany => self.open_rename_many(window, cx),
             // Not of a result, or done before this.
             Entry::PutBack
             | Entry::DeleteForGood
@@ -1444,6 +1459,18 @@ mod tests {
         })
     }
 
+    /// The "Rename N items…" entry, its label and whether it is off.
+    fn rename_of(items: &[Item]) -> Option<(String, bool)> {
+        items.iter().find_map(|item| match item {
+            Item::Entry {
+                entry: Entry::RenameMany,
+                label,
+                off,
+            } => Some((label.clone(), *off)),
+            _ => None,
+        })
+    }
+
     struct Dir(PathBuf);
 
     impl Drop for Dir {
@@ -1476,9 +1503,20 @@ mod tests {
         assert_eq!(several[0], Item::Head("3 selected".into()));
         assert_eq!(
             entries(&several),
-            [Copy, Cut, CopyPath, Trash, Compress, Properties]
+            [Copy, Cut, CopyPath, RenameMany, Trash, Compress, Properties]
         );
         assert_eq!(lines(&several), 4);
+        let label = |count| {
+            rename_of(&row_items(
+                Place::Folder,
+                count,
+                false,
+                NOT_ARCHIVES,
+                Pinning::None,
+            ))
+        };
+        assert_eq!(label(13), Some(("Rename 13 items…".into(), false)));
+        assert_eq!(label(1200), Some(("Rename 1,200 items…".into(), false)));
     }
 
     #[test]
@@ -1508,7 +1546,9 @@ mod tests {
             let items = row_items(place, 2, false, unpack, Pinning::None);
             assert_eq!(
                 entries(&items),
-                [Copy, Cut, CopyPath, Trash, Extract, Compress, Properties]
+                [
+                    Copy, Cut, CopyPath, RenameMany, Trash, Extract, Compress, Properties
+                ]
             );
             assert_eq!(lines(&items), 4);
             // One row of an archive offers it too.
@@ -1641,6 +1681,7 @@ mod tests {
             (Entry::Copy, "c", true, false, false),
             (Entry::Cut, "x", true, false, false),
             (Entry::Rename, "f2", false, false, false),
+            (Entry::RenameMany, "f2", false, false, false),
             (Entry::Trash, "delete", false, false, false),
             (Entry::Properties, "enter", false, true, false),
             (Entry::NewFolder, "n", true, false, true),

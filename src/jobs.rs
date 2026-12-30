@@ -847,7 +847,6 @@ pub fn rename(history: &Mutex<History>, from: &Path, name: &str, control: &Contr
 }
 
 /// Renames items of `folder` together. What has its new name is to be picked.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn rename_many(
     history: &Mutex<History>,
     folder: &Path,

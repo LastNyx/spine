@@ -199,6 +199,7 @@ impl Shell {
             && !self.settings_open()
             && !self.properties_open()
             && !self.packing()
+            && !self.renaming()
             && !dropped
     }
 

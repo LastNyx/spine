@@ -231,9 +231,10 @@ pub(super) fn line_field(line: &Line) -> gpui::Div {
 
 pub(super) fn button(
     id: impl Into<SharedString>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     on: bool,
 ) -> Stateful<gpui::Div> {
+    let label: SharedString = label.into();
     div()
         .id(gpui::ElementId::Name(id.into()))
         .flex_shrink_0()
@@ -726,11 +727,14 @@ impl Shell {
         }
     }
 
-    /// F2: the name of the row the keyboard is on, without its extension
-    /// selected.
+    /// F2: the panel for several picked items, or the name of the row the
+    /// keyboard is on, without its extension selected.
     pub(super) fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.may_edit() {
             return;
+        }
+        if self.tabs.active().several() {
+            return self.open_rename_many(window, cx);
         }
         let tab = self.tabs.active();
         let row: Option<&Row> = tab.cursor().and_then(|ix| {
@@ -742,6 +746,7 @@ impl Shell {
         };
         let (old, is_dir) = (row.file_name().to_os_string(), row.is_dir);
         self.close_pack(cx);
+        self.close_rename_many(cx);
         // The field is in the list.
         self.leave_wide(cx);
         let tab = self.tabs.active();
