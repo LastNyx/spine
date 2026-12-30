@@ -19,6 +19,41 @@ use crate::watch::Change;
 /// Height of one row of the list.
 pub const ROW_HEIGHT: f32 = 32.0;
 
+/// How the files lie in the list: so many beside each other, in rows so high.
+/// A scroll position is counted in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pitch {
+    pub columns: usize,
+    pub height: f32,
+}
+
+impl Default for Pitch {
+    fn default() -> Self {
+        Pitch {
+            columns: 1,
+            height: ROW_HEIGHT,
+        }
+    }
+}
+
+impl Pitch {
+    /// The first file of the row that is first on screen at `at`.
+    fn first(self, at: f32) -> usize {
+        (at / self.height) as usize * self.columns
+    }
+
+    /// How far down the row of file `ix` begins.
+    fn top(self, ix: usize) -> f32 {
+        (ix / self.columns) as f32 * self.height
+    }
+
+    /// The offset `at` of this pitch in that of `to`, the same file on top.
+    fn moved(self, at: f32, to: Pitch) -> f32 {
+        let below = at - self.top(self.first(at));
+        to.top(self.first(at)) + below.min(to.height - 1.0)
+    }
+}
+
 pub type Rows = Result<Listing, String>;
 
 /// The rows on show and the names selected among them.
@@ -262,6 +297,7 @@ impl Tab {
         gone: impl Fn(&Row) -> bool,
         changed: impl Fn(&Row) -> bool,
         change: impl FnOnce(&mut Listing),
+        pitch: Pitch,
     ) {
         let list = self.list();
         let name = |row: &Row| row.file_name().to_os_string();
@@ -283,12 +319,12 @@ impl Tab {
         self.place.selection.vanish(&lost, neighbour);
         let anchor = self.place.scroll.filter(|&at| at > 0.0 && !self.hold);
         let anchor = anchor.and_then(|at| {
-            let first = (at / ROW_HEIGHT) as usize;
+            let first = pitch.first(at);
             let mut rows = self.list().get(first..)?.iter();
             let past = rows.position(|row| !gone(row) && !changed(row))?;
             let row = &self.list()[first + past];
             // How far below the top of the list on screen it is.
-            let below = (first + past) as f32 * ROW_HEIGHT - at;
+            let below = pitch.top(first + past) - at;
             Some((row.file_name().to_os_string(), below))
         });
         if let Some(Ok(rows)) = &mut self.rows {
@@ -297,21 +333,26 @@ impl Tab {
         if let Some((name, below)) = anchor
             && let Some(ix) = self.list().iter().position(|row| row.file_name() == name)
         {
-            self.place.scroll = Some((ix as f32 * ROW_HEIGHT - below).max(0.0));
+            self.place.scroll = Some((pitch.top(ix) - below).max(0.0));
         }
         self.reselect();
     }
 
     /// Changes the list under a scrolled view so that the first row on screen
     /// stays where it is. A list at the top stays at the top.
-    fn keeping_place(&mut self, change: impl FnOnce(&mut Listing), shows_hidden: bool) {
+    fn keeping_place(
+        &mut self,
+        change: impl FnOnce(&mut Listing),
+        shows_hidden: bool,
+        pitch: Pitch,
+    ) {
         let anchor = self.place.scroll.filter(|&at| at > 0.0 && !self.hold);
         let anchor = anchor.and_then(|at| {
-            let first = (at / ROW_HEIGHT) as usize;
+            let first = pitch.first(at);
             let row = self.list().get(first..)?;
             // The first from there on that stays on show.
             let row = row.iter().find(|row| shows_hidden || !row.is_hidden())?;
-            Some((row.id, at - first as f32 * ROW_HEIGHT))
+            Some((row.id, at - pitch.top(first)))
         });
         if let Some(Ok(rows)) = &mut self.rows {
             change(rows);
@@ -319,14 +360,14 @@ impl Tab {
         if let Some((id, below)) = anchor
             && let Some(ix) = self.index_of(id)
         {
-            self.place.scroll = Some(ix as f32 * ROW_HEIGHT + below);
+            self.place.scroll = Some(pitch.top(ix) + below);
         }
         self.reselect();
     }
 
     /// Brings the list to the window's order and hidden setting. A new order
     /// leaves the scroll position alone.
-    fn view(&mut self, order: Order, show_hidden: bool) {
+    fn view(&mut self, order: Order, show_hidden: bool, pitch: Pitch) {
         let Some(Ok(rows)) = &mut self.rows else {
             return;
         };
@@ -334,7 +375,8 @@ impl Tab {
             rows.set_view(order, show_hidden);
             self.reselect();
         } else if rows.show_hidden() != show_hidden {
-            self.keeping_place(|rows| rows.set_view(order, show_hidden), show_hidden);
+            let change = |rows: &mut Listing| rows.set_view(order, show_hidden);
+            self.keeping_place(change, show_hidden, pitch);
         }
     }
 
@@ -354,6 +396,8 @@ pub struct Tabs {
     /// One sort and one hidden setting for the whole window.
     order: Order,
     show_hidden: bool,
+    /// The list's, or the grid's: one view for the window.
+    pitch: Pitch,
     /// Tabs closed this run, each with the index it had, the last closed last.
     closed: Vec<(usize, Tab)>,
 }
@@ -376,6 +420,7 @@ impl Tabs {
             reads: Vec::new(),
             order: Order::default(),
             show_hidden: false,
+            pitch: Pitch::default(),
             closed: Vec::new(),
         }
     }
@@ -441,7 +486,7 @@ impl Tabs {
     /// Puts a batch in the tab that still waits for it. Returns false,
     /// dropping it, if that tab has moved on or closed.
     pub fn apply(&mut self, visit: u64, update: Result<Update, String>) -> bool {
-        let (order, show_hidden) = (self.order, self.show_hidden);
+        let (order, show_hidden, pitch) = (self.order, self.show_hidden, self.pitch);
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.visit == visit) else {
             return false;
         };
@@ -456,14 +501,14 @@ impl Tabs {
         };
         tab.rows
             .get_or_insert_with(|| Ok(Listing::new(order, show_hidden)));
-        tab.view(order, show_hidden);
+        tab.view(order, show_hidden, pitch);
         let change = |rows: &mut Listing| {
             rows.add(update.rows);
             rows.apply(update.stats);
             rows.listed |= update.listed;
             rows.done |= update.done;
         };
-        tab.keeping_place(change, show_hidden);
+        tab.keeping_place(change, show_hidden, pitch);
         // Sizes still to come would move rows sorted by size or date.
         if let Some(Ok(rows)) = &tab.rows
             && rows.listed
@@ -477,11 +522,11 @@ impl Tabs {
     /// Applies what has changed on disk to the tab that watches for it.
     /// Returns false, dropping it, if that tab has moved on or closed.
     pub fn apply_change(&mut self, visit: u64, change: Change) -> bool {
-        let (order, show_hidden) = (self.order, self.show_hidden);
+        let (order, show_hidden, pitch) = (self.order, self.show_hidden, self.pitch);
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.visit == visit) else {
             return false;
         };
-        tab.view(order, show_hidden);
+        tab.view(order, show_hidden, pitch);
         match change {
             Change::Names { gone, put } => {
                 let new: HashSet<OsString> = put
@@ -492,6 +537,7 @@ impl Tabs {
                     |row| gone.contains(row.file_name()),
                     |row| new.contains(row.file_name()),
                     |rows| rows.change(&gone, put),
+                    pitch,
                 );
             }
             Change::Reread(Ok(mut rows)) => {
@@ -514,6 +560,7 @@ impl Tabs {
                         |row| !there.contains(row.file_name()),
                         |_| false,
                         |rows| *rows = listing,
+                        pitch,
                     );
                 } else {
                     tab.rows = Some(Ok(listing));
@@ -552,6 +599,20 @@ impl Tabs {
         self.order
     }
 
+    pub fn pitch(&self) -> Pitch {
+        self.pitch
+    }
+
+    /// The list is laid out anew: every tab, the closed ones too, keeps the
+    /// file it has on top, and its selection.
+    pub fn set_pitch(&mut self, pitch: Pitch) {
+        let old = std::mem::replace(&mut self.pitch, pitch);
+        let closed = self.closed.iter_mut().map(|(_, tab)| tab);
+        for tab in self.tabs.iter_mut().chain(closed) {
+            tab.place.scroll = tab.place.scroll.map(|at| old.moved(at, pitch));
+        }
+    }
+
     /// A click on the column header of `key`.
     pub fn sort_by(&mut self, key: Key) {
         self.order = self.order.click(key);
@@ -581,8 +642,8 @@ impl Tabs {
         if self.tabs[self.active].visit == 0 {
             self.arrive(self.active);
         }
-        let (order, show_hidden) = (self.order, self.show_hidden);
-        self.active_mut().view(order, show_hidden);
+        let (order, show_hidden, pitch) = (self.order, self.show_hidden, self.pitch);
+        self.active_mut().view(order, show_hidden, pitch);
     }
 
     fn arrive(&mut self, ix: usize) {
@@ -1255,6 +1316,42 @@ mod tests {
     fn listed(tabs: &Tabs) -> Vec<&str> {
         let rows = tabs.active().rows().unwrap().as_ref().unwrap();
         rows.iter().map(|row| row.name.as_str()).collect()
+    }
+
+    #[test]
+    fn grid_switching_and_resizing_keep_the_selection_and_the_top_file() {
+        let mut tabs = Tabs::new("/a".into());
+        let visit = tabs.active().visit();
+        tabs.apply(visit, batch(0, &["a", "b", "c", "d", "e", "f", "g"]));
+        tabs.select(5);
+        tabs.set_scroll(4.0 * ROW_HEIGHT);
+        let pitch = |columns, height| Pitch { columns, height };
+        tabs.set_pitch(pitch(3, 200.0));
+        assert_eq!(tabs.active().selected(), Some(5));
+        // "e" is in the second row of tiles.
+        assert_eq!(tabs.active().scroll(), Some(200.0));
+        tabs.set_pitch(pitch(2, 250.0));
+        assert_eq!(tabs.active().selected(), Some(5));
+        // "d", which was first in that row, is in the second.
+        assert_eq!(tabs.active().scroll(), Some(250.0));
+        tabs.set_pitch(Pitch::default());
+        assert_eq!(tabs.active().scroll(), Some(2.0 * ROW_HEIGHT));
+        assert_eq!(tabs.active().cursor(), Some(5));
+    }
+
+    #[test]
+    fn grid_first_tiles_on_screen_survive_an_insert_above() {
+        let mut tabs = Tabs::new("/a".into());
+        tabs.set_pitch(Pitch {
+            columns: 2,
+            height: 200.0,
+        });
+        let visit = tabs.active().visit();
+        tabs.apply(visit, batch(0, &["m", "n", "o", "p"]));
+        // "o" is first on screen, 5 px of its row scrolled off.
+        tabs.set_scroll(205.0);
+        tabs.apply(visit, batch(4, &["a", "b"]));
+        assert_eq!(tabs.active().scroll(), Some(405.0));
     }
 
     #[test]

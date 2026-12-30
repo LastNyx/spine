@@ -42,6 +42,12 @@ Most file managers give the right half of the window to a small thumbnail and a 
 
 It also shows SVG, the contents of archives without unpacking them, text and code, and the title and artist of sound files.
 
+## The grid
+
+**List** and **Grid**, at the right of the breadcrumbs, or Ctrl+1 and Ctrl+2, show the files as rows or as tiles; one choice for the whole window. A tile shows the picture, the video or the first page of a PDF, the first lines of a text, what is in a folder, or else the extension, and below it the name and what the files are sorted by. **Smaller** and **Larger**, or Ctrl and the wheel, go through three sizes: tiles at least 112, 164 or 236 px wide.
+
+The grid takes the preview's place. Space shows the selected file over the whole window and brings the grid back; while Settings or the properties are open, the preview is beside it again. Search results and the Trash stay lists.
+
 ## Search is the title
 
 <img src="docs/images/search.jpg" width="100%" alt="Search results for a word typed into the folder title">
@@ -156,7 +162,10 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Key | Does |
 |---|---|
 | Any letter, Ctrl+F | search |
-| Up, Down, Home, End, Page Up, Page Down | move through the list, with Shift to select |
+| Up, Down, Home, End, Page Up, Page Down | move through the list, or by rows of tiles, with Shift to select |
+| Left, Right | one tile back or on, in the grid |
+| Ctrl+1, Ctrl+2 | list, grid |
+| Ctrl and the wheel over the grid | smaller and larger tiles |
 | Enter | open |
 | Ctrl+click, Shift+click, Ctrl+A | select more, select all |
 | Space, Escape | the stage fills the window, and back |

@@ -626,7 +626,11 @@ impl Shell {
                 });
                 if let Some(ix) = picked {
                     self.shown = self.handle_of;
-                    let at = row_point(&self.scroll, ix, ROW_HEIGHT);
+                    let pitch = self.tabs.pitch();
+                    let mut at = row_point(&self.scroll, ix / pitch.columns, pitch.height);
+                    // In the grid, at the tile's column.
+                    let tile = self.grid.layout.tile + crate::grid::GAP_X;
+                    at.0 += (ix % pitch.columns) as f32 * tile;
                     self.selected_menu(at, cx);
                 }
             }

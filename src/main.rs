@@ -5,6 +5,7 @@ mod clipboard;
 mod default_app;
 mod dnd;
 mod frame;
+mod grid;
 mod history;
 mod index;
 mod jobs;

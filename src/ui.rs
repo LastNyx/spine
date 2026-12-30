@@ -1,6 +1,7 @@
 //! The window's views.
 
 mod files;
+mod grid;
 mod menu;
 mod panels;
 mod search_view;
@@ -28,6 +29,7 @@ use crate::bench::{
     Answered, Bench, OpenBench, Painted, SearchBench, SelectBench, StageBench, bench_frame,
     open_bench_frame, search_bench_frame, select_bench_frame, stage_bench_frame,
 };
+use crate::grid::Shape;
 use crate::index::library::Service;
 use crate::jobs::To;
 use crate::listing::{Date, Key, Row, Stat};
@@ -435,12 +437,17 @@ enum Motion {
     PageDown,
     Home,
     End,
+    /// In the grid alone.
+    Left,
+    Right,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Command {
     /// With `true`, the selection stretches along.
     Move(Motion, bool),
+    /// The list, or the grid.
+    Show(Shape),
     SelectAll,
     SelectNone,
     Open,
@@ -523,6 +530,8 @@ fn space(searching: bool, renaming: bool, column_taken: bool, repeated: bool) ->
 fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> {
     Some(match (control, alt, key) {
         (true, false, "f") if !shift => Command::Search,
+        (true, false, "1") if !shift => Command::Show(Shape::List),
+        (true, false, "2") if !shift => Command::Show(Shape::Grid),
         (true, false, "c") if !shift => Command::Copy,
         (true, false, "x") if !shift => Command::Cut,
         (true, false, "v") if !shift => Command::Paste,
@@ -574,6 +583,8 @@ pub struct Shell {
     /// Set until the first read starts the bench.
     bench_scroll: bool,
     title_cache: Rc<RefCell<title::Cache>>,
+    /// Tiles instead of rows.
+    grid: grid::Grid,
     /// The handle of the list on screen.
     scroll: UniformListScrollHandle,
     /// The visit `scroll` was made for.
@@ -732,6 +743,7 @@ impl Shell {
             generated: args.rows,
             bench_scroll: args.bench_scroll,
             title_cache: Rc::default(),
+            grid: grid::Grid::default(),
             scroll: UniformListScrollHandle::new(),
             handle_of: None,
             shown: None,
@@ -1280,7 +1292,8 @@ impl Shell {
         if self.shown == self.handle_of
             && let Some(ix) = tab.cursor().or(tab.selected())
         {
-            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+            self.scroll
+                .scroll_to_item(self.line_of(ix), ScrollStrategy::Nearest);
         }
         cx.notify();
         true
@@ -1522,6 +1535,7 @@ impl Shell {
         if touched.is_empty() {
             return;
         }
+        self.forget_faces(touched, window, cx);
         let rows = self.row_previews.forget(touched);
         for (image, _) in self.previews.forget(touched).into_iter().chain(rows) {
             cx.drop_image(image, Some(window));
@@ -1922,7 +1936,8 @@ impl Shell {
         self.change(window, cx, |tabs| row = tabs.reveal(folder, name));
         if let Some(ix) = row {
             self.shown = self.handle_of;
-            self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
+            self.scroll
+                .scroll_to_item(self.line_of(ix), ScrollStrategy::Center);
         }
     }
 
@@ -2464,6 +2479,23 @@ impl Shell {
         self.drawn = None;
     }
 
+    /// While the grid has the stage's place: nothing of it is loaded or kept.
+    fn unload_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_stage(window, cx);
+        self.choosing.clear();
+        (self.mosaic, self.mosaic_on) = (None, false);
+        (self.scan_wanted, self.scanned, self.to_look) = (None, None, false);
+        self.tiles.clear();
+        self.tile_numbers.clear();
+        self.archive_tiles.clear();
+        self.archive_numbers.clear();
+        // With no folder wanted, its watch stops.
+        self.watch_staged(window, cx);
+        for (image, _) in self.previews.want(Vec::new()).1 {
+            cx.drop_image(image, Some(window));
+        }
+    }
+
     /// In a run of keyboard steps, puts the sharp decode off until the keyboard
     /// has been still a moment.
     fn stepped(&mut self, cx: &mut Context<Self>) {
@@ -2677,7 +2709,9 @@ impl Shell {
                 let state = self.scroll.0.borrow();
                 state.base_handle.set_offset(point(px(0.), px(-offset)));
             }
-            (None, Some(ix)) => self.scroll.scroll_to_item(ix, ScrollStrategy::Center),
+            (None, Some(ix)) => self
+                .scroll
+                .scroll_to_item(self.line_of(ix), ScrollStrategy::Center),
             (None, None) => {}
         }
         self.shown = Some(tab.visit());
@@ -2767,6 +2801,9 @@ impl Shell {
 
     /// Moves the cursor with the keyboard and brings it into view.
     fn travel_to(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
+        if self.grid.shape == Shape::Grid {
+            return self.travel_in_grid(motion, extend, cx);
+        }
         let height = self.scroll.0.borrow().base_handle.bounds().size.height;
         let height = self.wide.list_height(f32::from(height));
         // One row stays in sight from page to page.
@@ -2776,7 +2813,7 @@ impl Shell {
             Motion::Down => 1,
             Motion::PageUp => -page,
             Motion::PageDown => page,
-            Motion::Home | Motion::End => 0,
+            Motion::Home | Motion::End | Motion::Left | Motion::Right => 0,
         };
         let ix = match motion {
             Motion::Home => self.tabs.go_end(false, extend),
@@ -2792,7 +2829,8 @@ impl Shell {
 
     fn show_row(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.shown = self.handle_of;
-        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        self.scroll
+            .scroll_to_item(self.line_of(ix), ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -2834,6 +2872,7 @@ impl Shell {
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
             Command::Move(motion, extend) => self.travel_to(motion, extend, cx),
+            Command::Show(shape) => self.set_shape(shape, cx),
             Command::SelectAll => {
                 self.close_settings(cx);
                 self.tabs.select_all();
@@ -2936,7 +2975,12 @@ impl Shell {
             }
             return;
         }
-        let command = command(key, held.control, held.alt, held.shift);
+        let tiles = self.grid.shape == Shape::Grid && !self.searching && !self.in_trash();
+        let command = command(key, held.control, held.alt, held.shift).or_else(|| {
+            tiles
+                .then(|| grid::sideways(key, held.control, held.alt, held.shift))
+                .flatten()
+        });
         // Before the search, which would take both.
         if command == Some(Command::Properties) {
             if !event.is_held {
@@ -3041,31 +3085,9 @@ impl Shell {
         });
         let path = self.tabs.active().path().join(row.file_name());
         let field = self.rename_field(row.file_name());
-        let (row_fade, mini_fade) = cut_fade(self.files.shelf.is_cut(&path), picked);
-        // Made-up rows have no files behind them, and a field is not dragged.
-        let drag = (self.generated.is_none() && field.is_none()).then(|| RowDrag {
-            path: path.clone(),
-            name: row.name.clone().into(),
-            is_dir: row.is_dir,
-            picked,
-            dragged: Rc::default(),
-        });
-        let shell = cx.entity();
+        let (_, mini_fade) = cut_fade(self.files.shelf.is_cut(&path), picked);
         let element = div()
             .id(id as usize)
-            .when_some(drag, |d, drag| {
-                d.on_drag(drag, move |drag, _, _, cx| {
-                    let dragged = drag.dragged.get_or_init(|| shell.read(cx).dragged(drag));
-                    let name = match dragged.files.len() {
-                        1 => drag.name.clone(),
-                        count => item_count(count).into(),
-                    };
-                    cx.new(|_| DragName(name))
-                })
-                .external_drag_payload(|drag: &RowDrag, _, _| {
-                    dnd::payload(&drag.dragged.get()?.files)
-                })
-            })
             .w_full()
             .h(px(ROW_HEIGHT))
             .pl(px(ROW_LEFT))
@@ -3079,6 +3101,60 @@ impl Shell {
             })
             .when(picked && !selected, |d| d.bg(rgb(theme::now().selected)))
             .when(!picked, |d| d.hover(|d| d.bg(rgb(theme::now().raised))))
+            .child(mini.opacity(mini_fade))
+            .child(field.unwrap_or_else(|| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .when(row.is_dir, |d| d.font_weight(FontWeight::BOLD))
+                    .child(shown)
+            }))
+            .children(size.map(|size| cell(SIZE_COLUMN, selected).child(size)))
+            .child(cell(DATE_COLUMN, selected).child(date));
+        self.act_as_file(element, row, visit, cx)
+    }
+
+    /// What a row and a tile do alike: the clicks, the menu, being dragged,
+    /// being dropped on and the faded look of a cut file.
+    fn act_as_file(
+        &self,
+        element: gpui::Stateful<gpui::Div>,
+        row: &Row,
+        visit: u64,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = row.id;
+        let picked = self.tabs.active().is_picked(row.file_name());
+        let path = self.tabs.active().path().join(row.file_name());
+        let (row_fade, _) = cut_fade(self.files.shelf.is_cut(&path), picked);
+        // Made-up rows have no files behind them, and a field is not dragged.
+        let drag =
+            (self.generated.is_none() && self.rename_field(row.file_name()).is_none()).then(|| {
+                RowDrag {
+                    path: path.clone(),
+                    name: row.name.clone().into(),
+                    is_dir: row.is_dir,
+                    picked,
+                    dragged: Rc::default(),
+                }
+            });
+        let shell = cx.entity();
+        let element = element
+            .when_some(drag, |d, drag| {
+                d.on_drag(drag, move |drag, _, _, cx| {
+                    let dragged = drag.dragged.get_or_init(|| shell.read(cx).dragged(drag));
+                    let name = match dragged.files.len() {
+                        1 => drag.name.clone(),
+                        count => item_count(count).into(),
+                    };
+                    cx.new(|_| DragName(name))
+                })
+                .external_drag_payload(|drag: &RowDrag, _, _| {
+                    dnd::payload(&drag.dragged.get()?.files)
+                })
+            })
             .opacity(row_fade)
             // One of several is picked alone only if it was not dragged.
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -3121,8 +3197,10 @@ impl Shell {
                             // It may be the start of a drag of them all.
                             return;
                         }
+                        // The tiles may have moved since the first click.
+                        let again = this.tabs.active().cursor() == Some(ix);
                         this.tabs.select(ix);
-                        if event.click_count == 2 {
+                        if event.click_count == 2 && again {
                             this.open_selected(window, cx);
                         }
                     }
@@ -3150,19 +3228,7 @@ impl Shell {
                         this.menu_on_row(ix, (f32::from(at.x), f32::from(at.y)), cx);
                     }
                 }),
-            )
-            .child(mini.opacity(mini_fade))
-            .child(field.unwrap_or_else(|| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .when(row.is_dir, |d| d.font_weight(FontWeight::BOLD))
-                    .child(shown)
-            }))
-            .children(size.map(|size| cell(SIZE_COLUMN, selected).child(size)))
-            .child(cell(DATE_COLUMN, selected).child(date));
+            );
         if row.is_dir && self.generated.is_none() {
             self.drop_target(element, path, false, cx)
         } else {
@@ -3192,6 +3258,21 @@ impl Shell {
                 )
                 .child(format!("{name}{mark}"))
         };
+        if self.gridded() {
+            return div()
+                .h(px(34.))
+                .flex_shrink_0()
+                .pl(px(ROW_LEFT))
+                .pr(px(ROW_RIGHT))
+                .flex()
+                .items_center()
+                .gap(px(18.))
+                .text_size(px(13.))
+                .text_color(rgb(theme::now().dim))
+                .child(column(Key::Name, "Name"))
+                .child(column(Key::Size, "Size"))
+                .child(column(Key::Modified, "Changed"));
+        }
         div()
             .h(px(30.))
             .flex_shrink_0()
@@ -3236,6 +3317,9 @@ impl Shell {
             Some(Ok(rows)) if rows.is_empty() => note("Empty".into()),
             Some(Ok(rows)) => {
                 let rows = rows.shown.clone();
+                if self.gridded() {
+                    return self.tile_list(rows, cx);
+                }
                 uniform_list(
                     "rows",
                     rows.len(),
@@ -3456,12 +3540,15 @@ impl Shell {
             .text_color(rgb(theme::now().dim))
             .child(line)
             .children(count.map(|count| div().flex_shrink_0().child(count)))
+            .children(self.view_switch(cx))
     }
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_grid(window, cx);
         self.restore_scroll();
+        self.bring_selection();
         self.sync_files(window, cx);
         self.sync_looks(window, cx);
         self.sync_menu();
@@ -3469,10 +3556,16 @@ impl Render for Shell {
         self.sync_properties(cx);
         // A folder that was left gets no more small versions made.
         self.warm.open(self.tabs.active().visit());
-        self.sync_stage(window, cx);
-        self.wait_on_video(cx);
-        self.sync_mosaic(window, cx);
-        self.sync_archive(window);
+        // The grid may have the stage's place.
+        let full = self.stage_hidden();
+        if full {
+            self.unload_stage(window, cx);
+        } else {
+            self.sync_stage(window, cx);
+            self.wait_on_video(cx);
+            self.sync_mosaic(window, cx);
+            self.sync_archive(window);
+        }
         let rows = self.tabs.active().rows();
         self.painted = rows.and_then(|rows| {
             let rows = rows.as_ref().ok()?;
@@ -3605,9 +3698,14 @@ impl Render for Shell {
                     body.child(self.places_column(cx))
                         .child(
                             div()
-                                .w(px(COLUMN))
+                                .map(|d| {
+                                    if full {
+                                        d.flex_1().min_w_0()
+                                    } else {
+                                        d.w(px(COLUMN)).flex_shrink_0()
+                                    }
+                                })
                                 .h_full()
-                                .flex_shrink_0()
                                 .flex()
                                 .flex_col()
                                 .map(|d| {
@@ -3635,6 +3733,8 @@ impl Render for Shell {
                                 d.child(duel)
                             } else if let Some(trash) = self.trash_stage(cx) {
                                 d.child(trash)
+                            } else if full {
+                                d
                             } else {
                                 d.child(self.stage_area(window, cx))
                             }
@@ -3776,6 +3876,19 @@ mod tests {
         for key in ["t", "w", "tab", "left"] {
             assert_eq!(plain(key), None, "{key}");
         }
+    }
+
+    #[test]
+    fn grid_ctrl_1_and_ctrl_2_switch_the_view() {
+        let ctrl = |key, shift| command(key, true, false, shift);
+        assert_eq!(ctrl("1", false), Some(Command::Show(Shape::List)));
+        assert_eq!(ctrl("2", false), Some(Command::Show(Shape::Grid)));
+        assert_eq!(ctrl("2", true), None);
+        assert_eq!(command("2", false, false, false), None);
+        assert!(!Command::Show(Shape::Grid).changes_files());
+        // Left and right are not the list's.
+        assert_eq!(command("left", false, false, false), None);
+        assert_eq!(command("right", false, false, false), None);
     }
 
     #[test]
