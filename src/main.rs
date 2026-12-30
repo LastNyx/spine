@@ -4,6 +4,7 @@ mod clash;
 mod clipboard;
 mod default_app;
 mod dnd;
+mod doomed;
 mod frame;
 mod grid;
 mod history;

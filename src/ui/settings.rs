@@ -277,6 +277,7 @@ impl Shell {
         self.end_rename(window, cx);
         self.leave_wide(cx);
         self.close_properties(cx);
+        self.drop_question(cx);
         self.settings.open = true;
         self.settings.scroll = ScrollHandle::new();
         self.ask_default_app(cx);

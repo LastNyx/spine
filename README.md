@@ -23,7 +23,8 @@
 
 > [!NOTE]
 > Spine is days old, so try it on files you have a copy of. This version can copy, move, merge, rename,
-> make folders, change permissions, move to the Trash and undo. It has no permanent delete.
+> make folders, change permissions, move to the Trash and undo. It deletes for good only what is
+> already in the Trash, and asks first.
 
 ## The stage
 
@@ -75,6 +76,8 @@ The insides of hidden folders, `node_modules`, `.git`, caches, build folders and
 </table>
 
 Copy, move, rename, new folder, Trash and permission changes are steps you can undo and redo. Files copied or cut in Dolphin paste in Spine, and the other way round. Alt+Enter shows the properties of the selection and changes its permissions.
+
+In the Trash, **Put back** and **Delete for good…** act on the selected items, and **Empty Trash…** on all that is listed; the Delete key and the right-click menu do the same. Spine first asks, with the names and sizes and the focus on **Keep them**. What is deleted for good cannot be undone, and steps of the history that needed it are greyed.
 
 The right-click menu also opens a file with another installed program, copies paths as text, and opens your terminal in a folder.
 
@@ -179,6 +182,7 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste; a copy pasted in its own folder is named "name (2).ext"; also to and from other file managers |
 | F2, Ctrl+Shift+N | rename, new folder |
 | Delete | move to the Trash |
+| Delete, in the Trash | delete the selected items for good, after asking |
 | Alt+Enter, then Alt+Enter or Escape | properties and permissions of the selection, and close them |
 | Menu key, Shift+F10 | the right-click menu of the selection, or of the folder |
 | Ctrl+Z, Ctrl+Shift+Z | undo, redo |

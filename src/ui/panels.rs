@@ -18,9 +18,11 @@ use super::files::button;
 use super::menu;
 use super::{ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, Shown, folder_name, item_count, picture_view};
 use crate::clash::{self, Ask, Duel, From, Newer, Weight};
+use crate::doomed::{Doomed, Focus, Press, Question};
 use crate::history::Strip;
 use crate::jobs::{self, How, To};
 use crate::listing::{self, Date};
+use crate::ops::Control;
 use crate::ops::journal::{self, Journal, Unfinished};
 use crate::ops::plan::{Choice, Kind, Mode};
 use crate::ops::trash::{Item, Listing, Trash};
@@ -59,6 +61,23 @@ pub(super) struct TrashView {
     listing: Option<Result<Arc<Listing>, String>>,
     picked: HashSet<usize>,
     cursor: usize,
+    /// The open question on deleting for good. It goes with the view.
+    asked: Option<Asked>,
+}
+
+/// A question on deleting for good, while its sizes are counted.
+struct Asked {
+    question: Question<Item>,
+    /// Stops the count.
+    control: Arc<Control>,
+    /// Tells its count apart from that of an earlier question.
+    id: u64,
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.control.cancel();
+    }
 }
 
 /// The first look for a new version, after the start.
@@ -174,6 +193,8 @@ pub(super) struct Panels {
     trash: Option<TrashView>,
     /// Reads of the Trash started, so that only the latest is shown.
     reads: u64,
+    /// Questions on deleting for good so far.
+    questions: u64,
     looks_asked: u64,
     strip_scroll: ScrollHandle,
     duel_scroll: UniformListScrollHandle,
@@ -255,6 +276,14 @@ fn look_at(path: &Path, kind: Kind, cache: &Path) -> Look {
 }
 
 impl Panels {
+    /// The view goes, and an open question with it: the same as keeping.
+    fn leave_trash(&mut self) {
+        // A panel over the Trash was about what lies in it.
+        if self.trash.take().is_some() {
+            self.properties = None;
+        }
+    }
+
     /// A step is over, which may have changed what the panel shows.
     pub(super) fn properties_stale(&mut self) {
         if let Some(open) = &mut self.properties {
@@ -272,6 +301,7 @@ impl Shell {
     pub(super) fn switch_properties(&mut self, cx: &mut Context<Self>) {
         if !self.close_properties(cx) && !self.choosing() {
             self.close_settings(cx);
+            self.drop_question(cx);
             self.panels.properties = Some(Properties {
                 panel: props::Panel::new(Vec::new(), me()),
                 asked: 0,
@@ -520,6 +550,7 @@ impl Shell {
             return;
         };
         self.end_rename(window, cx);
+        self.drop_question(cx);
         // The choosing takes the list's column.
         self.leave_wide(cx);
         self.panels.choosing = Some(Choosing {
@@ -1009,7 +1040,19 @@ impl Shell {
                             .opacity(theme::now().undone)
                     })
                     .hover(|d| d.bg(rgb(theme::now().selected)))
-                    .child(entry.label)
+                    .map(|d| {
+                        if !entry.gone {
+                            return d.child(entry.label);
+                        }
+                        // Beside the label, so that a long one does not cut
+                        // it off.
+                        d.flex()
+                            .gap(px(4.))
+                            .text_color(rgb(theme::now().dim))
+                            .opacity(theme::now().undone)
+                            .child(div().min_w_0().truncate().child(entry.label))
+                            .child(div().flex_shrink_0().child("· deleted for good"))
+                    })
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.travel(To::At(to), None, Default::default(), window, cx);
                     })),
@@ -1524,10 +1567,7 @@ impl Shell {
     }
 
     pub(super) fn leave_trash(&mut self) {
-        // A panel over the Trash was about what lies in it.
-        if self.panels.trash.take().is_some() {
-            self.panels.properties = None;
-        }
+        self.panels.leave_trash();
     }
 
     /// The selected items of the Trash.
@@ -1540,6 +1580,18 @@ impl Shell {
             .filter(|ix| view.picked.contains(ix))
             .map(|ix| all[ix].clone())
             .collect()
+    }
+
+    /// Whether nothing is listed, also while it is still read.
+    pub(super) fn trash_empty(&self) -> bool {
+        self.trash_items().is_empty()
+    }
+
+    /// A click on the empty space: nothing stays selected.
+    pub(super) fn unpick_trashed(&mut self) {
+        if let Some(view) = &mut self.panels.trash {
+            view.picked.clear();
+        }
     }
 
     /// Selects `items` again. False if one of them is not there any more.
@@ -1615,9 +1667,230 @@ impl Shell {
         }
     }
 
+    /// "Delete for good…": asks about the selected items.
+    pub(super) fn ask_delete_picked(&mut self, cx: &mut Context<Self>) {
+        let items = self.trash_picked();
+        if items.is_empty() {
+            return self.say("Select what to delete first", cx);
+        }
+        self.ask_delete(items, cx);
+    }
+
+    /// "Empty Trash…": asks about all that is listed.
+    pub(super) fn ask_empty_trash(&mut self, cx: &mut Context<Self>) {
+        let items = self.trash_items().to_vec();
+        self.ask_delete(items, cx);
+    }
+
+    /// Opens the question on a copy of `items`, and counts their sizes off
+    /// the UI thread.
+    fn ask_delete(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
+        let doomed = items
+            .iter()
+            .map(|item| Doomed {
+                item: item.clone(),
+                name: plain(&folder_name(&item.original)),
+                drive: item.drive().map(|top| plain(&folder_name(top))),
+            })
+            .collect();
+        let Some(question) = Question::new(doomed, self.trash_items().len()) else {
+            return;
+        };
+        // The question has the stage to itself.
+        self.close_properties(cx);
+        self.close_settings(cx);
+        self.close_menu(cx);
+        let control = Arc::new(Control::default());
+        self.panels.questions += 1;
+        let id = self.panels.questions;
+        let Some(view) = &mut self.panels.trash else {
+            return;
+        };
+        view.asked = Some(Asked {
+            question,
+            control: control.clone(),
+            id,
+        });
+        let count = cx.background_spawn(async move {
+            Trash::from_env()
+                .ok()
+                .map(|trash| trash.sizes(&items, &control))
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(sizes) = count.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let view = this.panels.trash.as_mut();
+                let asked = view.and_then(|view| view.asked.as_mut());
+                // The question may be answered, and another one open.
+                if let Some(asked) = asked.filter(|asked| asked.id == id) {
+                    asked.question.counted(sizes);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Keeping: closes the question, if one is open.
+    pub(super) fn drop_question(&mut self, cx: &mut Context<Self>) {
+        let view = self.panels.trash.as_mut();
+        if view.and_then(|view| view.asked.take()).is_some() {
+            cx.notify();
+        }
+    }
+
+    /// A key while the question is open. False for keys that do what they
+    /// always do, and without a question.
+    pub(super) fn question_key(
+        &mut self,
+        key: &str,
+        held: Modifiers,
+        repeated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let view = self.panels.trash.as_mut();
+        let Some(asked) = view.and_then(|view| view.asked.as_mut()) else {
+            return false;
+        };
+        let combined = held.control || held.alt || held.platform;
+        match asked.question.key(key, combined, repeated) {
+            Press::Pass => return false,
+            Press::Nothing => cx.notify(),
+            Press::Keep => self.drop_question(cx),
+            Press::Delete => self.delete_for_good(window, cx),
+        }
+        true
+    }
+
+    /// "Delete for good" in the question: exactly the items it holds.
+    fn delete_for_good(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &mut self.panels.trash else {
+            return;
+        };
+        let Some(asked) = view.asked.take() else {
+            return;
+        };
+        view.picked.clear();
+        let items = asked.question.items();
+        let Some(first) = items.first() else {
+            return;
+        };
+        let lane = jobs::drive_of(&first.file, self.files.mounts());
+        let title = format!("Deleting {} for good", item_count(items.len()));
+        self.queue(
+            lane,
+            title,
+            None,
+            false,
+            window,
+            cx,
+            move |history, control| match Trash::from_env() {
+                Ok(trash) => jobs::purge(history, &items, &trash, control),
+                Err(error) => jobs::Done::told(format!("The Trash is not there: {error}")),
+            },
+        );
+        cx.notify();
+    }
+
+    /// The question, over the stage.
+    fn question_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let question = &self.panels.trash.as_ref()?.asked.as_ref()?.question;
+        let dim = rgb(theme::now().dim);
+        let row = || {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .gap(px(16.))
+                .py(px(7.))
+                .border_b_1()
+                .border_color(rgb(theme::now().frame))
+        };
+        let rows = question.rows().into_iter().map(|(name, size)| {
+            row()
+                .child(div().flex_1().min_w_0().truncate().child(name.to_string()))
+                .children(size.map(|size| div().flex_shrink_0().text_color(dim).child(size)))
+        });
+        // The ring shows where the focus is.
+        let ringed = |button: gpui::Stateful<gpui::Div>, focused: bool| {
+            button.border_2().border_color(rgb(if focused {
+                theme::now().text
+            } else {
+                theme::now().background
+            }))
+        };
+        let keep = ringed(
+            button("keep", question.keep_label(), false),
+            question.focus() == Focus::Keep,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.drop_question(cx)));
+        let delete = ringed(
+            button("delete-for-good", "Delete for good", true),
+            question.focus() == Focus::Delete,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.delete_for_good(window, cx)));
+        Some(
+            div()
+                .id("question")
+                .absolute()
+                .inset_0()
+                // Nothing below is clicked or scrolled through it.
+                .occlude()
+                .overflow_y_scroll()
+                .p(px(24.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .bg(rgb(theme::now().background))
+                .text_color(rgb(theme::now().text))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(32.))
+                        .font_weight(FontWeight::BOLD)
+                        .child(question.title()),
+                )
+                .child(div().flex_shrink_0().child(question.warning()))
+                .children(
+                    question
+                        .drives()
+                        .map(|line| div().flex_shrink_0().child(line)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .mt(px(10.))
+                        .border_t_1()
+                        .border_color(rgb(theme::now().frame))
+                        .children(rows)
+                        .children(question.more().map(|more| row().child(more))),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .gap(px(10.))
+                        .mt(px(10.))
+                        .child(keep)
+                        .child(delete),
+                ),
+        )
+    }
+
     /// A key while the Trash is shown. False for keys that do what they
     /// always do.
-    pub(super) fn trash_key(&mut self, key: &str, held: Modifiers, cx: &mut Context<Self>) -> bool {
+    pub(super) fn trash_key(
+        &mut self,
+        key: &str,
+        held: Modifiers,
+        repeated: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if held.control && key == "a" {
             let count = self.trash_items().len();
             if let Some(view) = &mut self.panels.trash {
@@ -1648,6 +1921,8 @@ impl Shell {
                 }
             }
             "f5" => self.read_trash(cx),
+            // Only here, and it asks first. Not with Shift.
+            "delete" if !held.shift && !repeated => self.ask_delete_picked(cx),
             // Nothing else: no key here may act on the folder behind.
             _ => {}
         }
@@ -1671,6 +1946,7 @@ impl Shell {
         // Not to be put back twice while this runs.
         if let Some(view) = &mut self.panels.trash {
             view.picked.clear();
+            view.asked = None;
         }
         self.queue(
             lane,
@@ -1723,6 +1999,31 @@ impl Shell {
         };
         let column =
             |width: f32, name: &'static str| div().w(px(width)).flex_shrink_0().child(name);
+        // A button that is off is faint and takes no click.
+        let act = |id: &'static str,
+                   label: &'static str,
+                   on: bool,
+                   press: fn(&mut Shell, &mut Context<Shell>)| {
+            button(id, label, false).map(|d| {
+                if on {
+                    d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| press(this, cx)))
+                } else {
+                    d.opacity(0.4)
+                }
+            })
+        };
+        let delete = act(
+            "purge",
+            "Delete for good…",
+            !view.picked.is_empty(),
+            Shell::ask_delete_picked,
+        );
+        let empty = act(
+            "empty-trash",
+            "Empty Trash…",
+            !self.trash_items().is_empty(),
+            Shell::ask_empty_trash,
+        );
         Some(
             div()
                 .size_full()
@@ -1752,12 +2053,27 @@ impl Shell {
                         .child(column(140., "Was in"))
                         .child(column(82., "Deleted")),
                 )
-                .child(div().flex_1().min_h_0().child(list))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        // The empty space below the rows.
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                let at = event.position;
+                                this.menu_on_space((f32::from(at.x), f32::from(at.y)), cx);
+                            }),
+                        )
+                        .child(list),
+                )
                 .children(unreadable.map(note))
                 .child(
                     div()
                         .flex_shrink_0()
                         .flex()
+                        .flex_wrap()
+                        .gap(px(ROW_GAP))
                         .px(px(ROW_LEFT))
                         .py(px(10.))
                         .child(
@@ -1766,7 +2082,10 @@ impl Shell {
                                     this.put_back_picked(window, cx);
                                 }),
                             ),
-                        ),
+                        )
+                        .child(delete)
+                        .child(div().flex_1())
+                        .child(empty),
                 ),
         )
     }
@@ -1807,6 +2126,8 @@ impl Shell {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        // Not on to the empty space behind.
+                        cx.stop_propagation();
                         if let Some(view) = &mut this.panels.trash {
                             menu::take_trashed(&mut view.picked, &mut view.cursor, ix);
                             let at = event.position;
@@ -1867,7 +2188,51 @@ impl Shell {
                 .relative()
                 .children(facts)
                 .children(self.properties_view(cx))
-                .children(self.settings_view(cx)),
+                .children(self.settings_view(cx))
+                .children(self.question_view(cx)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    #[test]
+    fn empty_trash_leaving_the_trash_keeps_and_stops_the_count() {
+        let dir = std::env::temp_dir().join(format!("spine-panels-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        fs::write(root.join("a"), "a").unwrap();
+        let uid = fs::metadata("/proc/self").unwrap().uid();
+        let trash = Trash::new(root.join("data"), vec![root.clone()], uid);
+        trash.trash(&root.join("a"), &Control::default());
+        let items = trash.list().items;
+        let doomed = vec![Doomed {
+            item: items[0].clone(),
+            name: "a".into(),
+            drive: None,
+        }];
+        let control = Arc::new(Control::default());
+        let mut panels = Panels::default();
+        panels.trash = Some(TrashView {
+            asked: Some(Asked {
+                question: Question::new(doomed, 1).unwrap(),
+                control: control.clone(),
+                id: 1,
+            }),
+            ..TrashView::default()
+        });
+
+        panels.leave_trash();
+
+        assert!(panels.trash.is_none());
+        assert!(control.is_cancelled());
+        // Nothing was deleted: the item is still listed.
+        assert_eq!(trash.list().items.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

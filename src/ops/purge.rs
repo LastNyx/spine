@@ -25,7 +25,6 @@ use super::{Control, Identity};
 
 /// What became of the items asked for. Each is in one of the first three.
 #[derive(Debug, Default)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub struct Purged {
     /// Deleted for good.
     pub gone: Vec<Item>,
@@ -359,9 +358,21 @@ impl Trash {
         (done, walk.bytes, walk.why)
     }
 
+    /// The size of each item, counted without changing anything. 0 for one
+    /// that cannot be counted and, once cancelled, for the rest. Blocks.
+    pub fn sizes(&self, items: &[Item], control: &Control) -> Vec<u64> {
+        let size = |item: &Item| {
+            if control.is_cancelled() {
+                return 0;
+            }
+            self.place(item)
+                .map_or(0, |place| self.walk(item, &place, false, control).1)
+        };
+        items.iter().map(size).collect()
+    }
+
     /// Deletes `items` for good. There is no way back. One that fails does not
     /// stop the others. Blocks: not for the UI thread.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn purge_items(&self, items: &[Item], control: &Control) -> Purged {
         let mut purged = Purged::default();
         // The totals first, so that progress has an end.

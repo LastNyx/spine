@@ -226,7 +226,6 @@ pub struct Done {
     /// What was changed on disk, also by a step that was cancelled.
     pub touched: Touched,
     /// What a deleting for good did.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub purged: Option<Box<Purged>>,
 }
 
@@ -647,6 +646,7 @@ fn left_behind(undone: &Undone) -> Vec<String> {
             Why::Missing => format!("{name} is not there any more"),
             Why::Taken => format!("{name} stays: where it was is in use"),
             Why::NotEmpty => format!("{name} stays: it holds something now"),
+            Why::Purged => format!("{name} was deleted for good"),
             Why::Failed(why) => format!("{name} stays: {why}"),
         }
     }));
@@ -880,10 +880,13 @@ pub fn trash(
 
 /// Deletes items of the Trash for good. The history is held, so that no undo
 /// runs meanwhile, but this is not a step of it and cannot be undone.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn purge(history: &Mutex<History>, items: &[Item], trash: &Trash, control: &Control) -> Done {
     let mut step = Logged::start("delete for good", items.len(), None, None);
-    let purged = step.held(history, |_| trash.purge_items(items, control));
+    let purged = step.held(history, |history| {
+        let purged = trash.purge_items(items, control);
+        history.purged(&purged.gone);
+        purged
+    });
     step.changes = purged.gone.len();
     let mut said = Vec::new();
     if !purged.cancelled.is_empty() {

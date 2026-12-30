@@ -2947,6 +2947,11 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        // Before every other key: nothing behind the question may take one.
+        if self.question_key(key, held, event.is_held, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         // Ctrl+comma, and the keys of the Settings panel while it is open.
         if self.settings_key(key, held, event.is_held, window, cx) {
             cx.stop_propagation();
@@ -2969,7 +2974,7 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
-        if self.in_trash() && self.trash_key(key, held, cx) {
+        if self.in_trash() && self.trash_key(key, held, event.is_held, cx) {
             cx.stop_propagation();
             return;
         }
@@ -3757,6 +3762,14 @@ impl Render for Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_trash_shift_delete_asks_for_nothing_outside_the_trash() {
+        assert_eq!(command("delete", false, false, true), None);
+        assert_eq!(command("delete", true, false, true), None);
+        // The plain key moves to the Trash, which deletes nothing.
+        assert_eq!(command("delete", false, false, false), Some(Command::Trash));
+    }
 
     #[test]
     fn folder_names() {

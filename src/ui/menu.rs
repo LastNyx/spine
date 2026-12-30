@@ -52,6 +52,9 @@ pub(super) enum Entry {
     Trash,
     Properties,
     PutBack,
+    /// In the Trash only, and it asks first.
+    DeleteForGood,
+    EmptyTrash,
     NewFolder,
     Paste,
     /// Turns the menu into the list of programs.
@@ -78,6 +81,8 @@ impl Entry {
             Entry::NewFolder => Command::NewFolder,
             Entry::Paste => Command::Paste,
             Entry::PutBack
+            | Entry::DeleteForGood
+            | Entry::EmptyTrash
             | Entry::OpenWith
             | Entry::With { .. }
             | Entry::CopyPath
@@ -96,7 +101,9 @@ impl Entry {
             Entry::NewFolder => "Ctrl Shift N",
             Entry::Paste => "Ctrl V",
             Entry::With { default: true, .. } => "Default",
+            Entry::DeleteForGood => "Delete",
             Entry::PutBack
+            | Entry::EmptyTrash
             | Entry::OpenWith
             | Entry::With { .. }
             | Entry::CopyPath
@@ -113,6 +120,8 @@ impl Entry {
             Entry::Trash => "Move to Trash",
             Entry::Properties => "Properties",
             Entry::PutBack => "Put back",
+            Entry::DeleteForGood => "Delete for good…",
+            Entry::EmptyTrash => "Empty Trash…",
             Entry::NewFolder => "New folder",
             Entry::Paste => "Paste",
             Entry::OpenWith => "Open with...",
@@ -185,7 +194,12 @@ fn paste_entry(pasted: Pasted) -> Item {
 /// The menu of `count` selected rows; `folder` if it is one folder.
 fn row_items(place: Place, count: usize, folder: bool) -> Vec<Item> {
     if place == Place::Trash {
-        return vec![entry(Entry::PutBack), Item::Line, entry(Entry::Properties)];
+        return vec![
+            entry(Entry::PutBack),
+            entry(Entry::DeleteForGood),
+            Item::Line,
+            entry(Entry::Properties),
+        ];
     }
     let mut items = if count == 1 {
         let second = if folder {
@@ -220,7 +234,16 @@ fn row_items(place: Place, count: usize, folder: bool) -> Vec<Item> {
     items
 }
 
-/// The menu of the list's empty space; none in the Trash or over results.
+/// The menu of the Trash's empty space; `empty` if nothing is listed.
+fn trash_space_items(empty: bool) -> Vec<Item> {
+    vec![Item::Entry {
+        entry: Entry::EmptyTrash,
+        label: Entry::EmptyTrash.label().into(),
+        off: empty,
+    }]
+}
+
+/// The menu of the folder's empty space; none in the Trash or over results.
 fn space_items(place: Place, pasted: Pasted) -> Option<Vec<Item>> {
     (place == Place::Folder).then(|| {
         vec![
@@ -507,6 +530,8 @@ impl Shell {
         if view.taken {
             return;
         }
+        // Another panel: the question on deleting is kept.
+        self.drop_question(cx);
         let cursor = step(&items, None, "home");
         self.menu = Some(Menu {
             at,
@@ -561,8 +586,14 @@ impl Shell {
     /// A right click on the empty space of the list.
     pub(super) fn menu_on_space(&mut self, at: (f32, f32), cx: &mut Context<Self>) {
         let view = self.menu_view_now();
-        if view.taken || view.place != Place::Folder {
+        if view.taken || view.place == Place::Results {
             return;
+        }
+        if view.place == Place::Trash {
+            let items = trash_space_items(self.trash_empty());
+            self.unpick_trashed();
+            self.open_menu(at, items, Target::Folder, cx);
+            return cx.notify();
         }
         self.tabs.select_none();
         let pasted = self.paste_known(cx);
@@ -606,6 +637,8 @@ impl Shell {
                 if let Some((ix, handle)) = self.trash_at() {
                     let at = row_point(&handle, ix, TRASH_ROW);
                     self.menu_on_trash(at, cx);
+                } else {
+                    self.menu_on_space(folder_point(), cx);
                 }
             }
             Place::Results => {
@@ -816,7 +849,9 @@ impl Shell {
         }
         match menu.target {
             Target::Folder => {
-                if entry == Entry::Properties {
+                if entry == Entry::EmptyTrash {
+                    self.ask_empty_trash(cx);
+                } else if entry == Entry::Properties {
                     self.tabs.select_none();
                     self.show_properties(cx);
                 } else if entry == Entry::Terminal {
@@ -833,6 +868,8 @@ impl Shell {
                     self.say(gone(items.len()), cx);
                 } else if entry == Entry::PutBack {
                     self.put_back_picked(window, cx);
+                } else if entry == Entry::DeleteForGood {
+                    self.ask_delete_picked(cx);
                 } else {
                     self.show_properties(cx);
                 }
@@ -942,6 +979,8 @@ impl Shell {
             }
             // Not of a result, or done before this.
             Entry::PutBack
+            | Entry::DeleteForGood
+            | Entry::EmptyTrash
             | Entry::NewFolder
             | Entry::Paste
             | Entry::OpenWith
@@ -1166,7 +1205,16 @@ mod tests {
     #[test]
     fn menu_in_the_trash_puts_back() {
         let items = row_items(Place::Trash, 2, false);
-        assert_eq!(entries(&items), [Entry::PutBack, Entry::Properties]);
+        let all = [Entry::PutBack, Entry::DeleteForGood, Entry::Properties];
+        assert_eq!(entries(&items), all);
+    }
+
+    #[test]
+    fn empty_trash_is_in_the_menu_of_the_empty_space() {
+        let items = trash_space_items(false);
+        assert_eq!(entries(&items), [Entry::EmptyTrash]);
+        assert!(enabled(&items[0]));
+        assert!(!enabled(&trash_space_items(true)[0]));
     }
 
     #[test]

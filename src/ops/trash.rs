@@ -57,6 +57,14 @@ pub struct Item {
     top: Option<PathBuf>,
 }
 
+impl Item {
+    /// The top folder of the drive whose Trash holds it; `None` for the home
+    /// Trash.
+    pub fn drive(&self) -> Option<&Path> {
+        self.top.as_deref()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Listing {
     /// The latest first.
