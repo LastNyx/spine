@@ -265,6 +265,8 @@ struct RebuiltView {
     /// The folder it was opened at; it goes when that one is left.
     folder: PathBuf,
     panel: sizes::Panel,
+    /// Of the rows, to bring the one Tab has gone to into view.
+    scroll: ScrollHandle,
 }
 
 /// The day and the time, for telling two versions apart.
@@ -302,6 +304,16 @@ const NUMBER_NOTE: &str =
 /// under a name that cannot be used.
 const RENAME_ROW: f32 = 44.;
 
+/// A panel's button, with the ring that shows where the keyboard is.
+fn ringed(button: gpui::Stateful<gpui::Div>, focused: bool) -> gpui::Stateful<gpui::Div> {
+    let theme = theme::now();
+    button.border_2().border_color(rgb(if focused {
+        theme.text
+    } else {
+        theme.background
+    }))
+}
+
 fn plain(text: &str) -> String {
     text.replace(char::is_control, " ")
 }
@@ -328,7 +340,7 @@ fn rename_field(
     let dim = rgb(theme::now().dim);
     let accent = rgb(theme::now().accent);
     let line = form.line(field);
-    let focused = form.focus() == field;
+    let focused = form.spot() == rename_many::Spot::Field(field);
     let shown = if line.text().is_empty() {
         let hint = field.hint().unwrap_or("");
         div()
@@ -485,7 +497,8 @@ impl Shell {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Line),
     ) {
-        if let Some(open) = &mut self.panels.pack {
+        let open = self.panels.pack.as_mut();
+        if let Some(open) = open.filter(|open| open.form.spot == pack::Spot::Name) {
             change(&mut open.form.line);
             window.notify_text_input_changed(&self.focus);
             cx.notify();
@@ -626,13 +639,20 @@ impl Shell {
             return false;
         }
         let (word, extend) = (held.control, held.shift);
+        let press = self.panels.pack.as_ref();
+        let press = press.and_then(|open| open.form.press(key));
         match (held.control, key) {
             (false, "escape") => self.close_pack(cx),
-            (false, "enter") if !repeated => self.press_pack(window, cx),
-            (false, "enter") => {}
+            (false, "enter" | "space") if press.is_some() => match press.filter(|_| !repeated) {
+                Some(pack::Press::Kind(kind)) => self.pick_kind(kind, cx),
+                Some(pack::Press::Cancel) => self.close_pack(cx),
+                Some(pack::Press::Compress) => self.press_pack(window, cx),
+                None => {}
+            },
             (false, "tab") => {
-                if let Some(open) = &self.panels.pack {
-                    self.pick_kind(open.form.kind.other(), cx);
+                if let Some(open) = &mut self.panels.pack {
+                    open.form.tab(if extend { -1 } else { 1 });
+                    cx.notify();
                 }
             }
             (_, "left") => self.edit_pack(window, cx, |line| line.left(word, extend)),
@@ -685,12 +705,18 @@ impl Shell {
                         .child(name),
                 )
         };
+        let named = form.spot == pack::Spot::Name;
         let kinds = [
-            ("pack-zip", "ZIP", pack::Kind::Zip),
-            ("pack-zst", "TAR.ZST", pack::Kind::TarZst),
+            ("pack-zip", "ZIP", pack::Kind::Zip, pack::Spot::Zip),
+            (
+                "pack-zst",
+                "TAR.ZST",
+                pack::Kind::TarZst,
+                pack::Spot::TarZst,
+            ),
         ]
-        .map(|(id, label, kind)| {
-            button(id, label, form.kind == kind)
+        .map(|(id, label, kind, spot)| {
+            ringed(button(id, label, form.kind == kind), form.spot == spot)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_kind(kind, cx)))
         });
         let items = form
@@ -719,9 +745,11 @@ impl Shell {
                     }))
             });
         let more = form.paths.len().saturating_sub(PACK_SHOWN);
-        let cancel = button("pack-cancel", "Cancel", false)
+        let cancel = button("pack-cancel", "Cancel", false);
+        let cancel = ringed(cancel, form.spot == pack::Spot::Cancel)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_pack(cx)));
-        let compress = button("pack-compress", "Compress", ready)
+        let compress = button("pack-compress", "Compress", ready);
+        let compress = ringed(compress, form.spot == pack::Spot::Go)
             .when(!ready, |d| d.text_color(dim))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press_pack(window, cx)));
         Some(
@@ -745,10 +773,30 @@ impl Shell {
                 )
                 .child(
                     row("Name").child(
-                        line_field(&form.line)
+                        div()
+                            .id("pack-name")
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
                             .h(px(36.))
                             .border_b_2()
-                            .border_color(rgb(theme::now().accent)),
+                            .border_color(if named { rgb(theme::now().accent) } else { dim })
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if let Some(open) = &mut this.panels.pack {
+                                    open.form.spot = pack::Spot::Name;
+                                    cx.notify();
+                                }
+                            }))
+                            // The caret shows only where typing goes.
+                            .child(if named {
+                                line_field(&form.line).into_any_element()
+                            } else {
+                                div()
+                                    .truncate()
+                                    .child(form.line.text().to_string())
+                                    .into_any_element()
+                            }),
                     ),
                 )
                 .child(row("Kind").children(kinds))
@@ -807,6 +855,7 @@ impl Shell {
         self.panels.rebuilt = Some(RebuiltView {
             folder: self.tabs.active().path().to_path_buf(),
             panel: sizes::Panel::open(&items, seconds() as i64),
+            scroll: ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -843,7 +892,16 @@ impl Shell {
         let Some(open) = &mut self.panels.rebuilt else {
             return false;
         };
-        match open.panel.key(key, combined, repeated) {
+        let press = if key == "tab" && held.shift && !combined && !repeated {
+            open.panel.tab(-1);
+            sizes::Press::Nothing
+        } else {
+            open.panel.key(key, combined, repeated)
+        };
+        if let sizes::Spot::Row(ix) = open.panel.spot() {
+            open.scroll.scroll_to_item(ix);
+        }
+        match press {
             sizes::Press::Pass => return false,
             sizes::Press::Nothing => cx.notify(),
             sizes::Press::Close => self.close_rebuilt(cx),
@@ -935,6 +993,9 @@ impl Shell {
                 .py(px(8.))
                 .border_b_1()
                 .border_color(rgb(theme.line))
+                .when(panel.spot() == sizes::Spot::Row(ix), |d| {
+                    d.bg(rgb(theme.selected))
+                })
                 .hover(|d| d.bg(rgb(theme.raised)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.flip_rebuilt(ix, cx)))
                 .child(box_of(row.picked))
@@ -965,14 +1026,6 @@ impl Shell {
                         .child(listing::format_size(row.folder.bytes)),
                 )
         });
-        // The ring shows where the keyboard is.
-        let ringed = |button: gpui::Stateful<gpui::Div>, focused: bool| {
-            button.border_2().border_color(rgb(if focused {
-                theme.text
-            } else {
-                theme.background
-            }))
-        };
         let any = !panel.picked().is_empty();
         let cancel = ringed(
             button("rebuilt-cancel", "Cancel", false),
@@ -1016,6 +1069,7 @@ impl Shell {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .track_scroll(&open.scroll)
                         .flex()
                         .flex_col()
                         .border_t_1()
@@ -1262,10 +1316,16 @@ impl Shell {
             return false;
         }
         let (word, extend) = (held.control, held.shift);
+        let press = self.panels.rename.as_ref();
+        let press = press.and_then(|open| open.form.press(key));
         match (held.control, key) {
             (false, "escape") => self.close_rename_many(cx),
-            (false, "enter") if !repeated => self.press_rename_many(window, cx),
-            (false, "enter") => {}
+            (false, "enter" | "space") if press.is_some() => match press.filter(|_| !repeated) {
+                Some(rename_many::Press::How(how)) => self.pick_how(how, cx),
+                Some(rename_many::Press::Cancel) => self.close_rename_many(cx),
+                Some(rename_many::Press::Rename) => self.press_rename_many(window, cx),
+                None => {}
+            },
             (false, "tab") => {
                 if let Some(open) = &mut self.panels.rename {
                     open.form.tab(if extend { -1 } else { 1 });
@@ -1342,7 +1402,8 @@ impl Shell {
             ),
         ]
         .map(|(id, label, how)| {
-            button(id, label, form.how() == how)
+            let focused = form.spot() == rename_many::Spot::How(how);
+            ringed(button(id, label, form.how() == how), focused)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_how(how, cx)))
         });
         let fields: Vec<gpui::Div> = form
@@ -1427,9 +1488,11 @@ impl Shell {
         .min_h_0()
         .w_full();
         let foot = form.foot();
-        let cancel = button("rename-cancel", "Cancel", false)
+        let cancel = button("rename-cancel", "Cancel", false);
+        let cancel = ringed(cancel, form.spot() == rename_many::Spot::Cancel)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_rename_many(cx)));
-        let rename = button("rename-go", foot.button.clone(), foot.ready)
+        let rename = button("rename-go", foot.button.clone(), foot.ready);
+        let rename = ringed(rename, form.spot() == rename_many::Spot::Go)
             .when(!foot.ready, |d| d.text_color(dim))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.press_rename_many(window, cx);

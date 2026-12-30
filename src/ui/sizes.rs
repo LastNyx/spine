@@ -268,6 +268,8 @@ impl Shell {
             .map_or(0, |rows| self.lay_map(&rows).hidden);
         let folder = self.tabs.active().path();
         let sum = self.sizes.count.as_ref().and_then(|c| c.sum(folder));
+        let count = self.sizes.count.as_ref();
+        let away = count.map_or_else(Vec::new, |c| c.away(folder));
         let rebuilt: u64 = self.rebuilt_here().iter().map(|item| item.bytes).sum();
         let again = button(
             "rebuilt",
@@ -286,7 +288,7 @@ impl Shell {
             .gap(px(18.))
             .text_size(px(TAB_TEXT))
             .text_color(rgb(theme::now().dim))
-            .child(sizes::line(sum, hidden))
+            .child(sizes::line(sum, hidden, &away))
             .when(rebuilt > 0, |d| d.child(again))
     }
 

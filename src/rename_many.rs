@@ -89,6 +89,23 @@ impl How {
     }
 }
 
+/// Where the keyboard is in the panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spot {
+    How(How),
+    Field(Field),
+    Cancel,
+    Go,
+}
+
+/// What Space or Enter presses there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Press {
+    How(How),
+    Cancel,
+    Rename,
+}
+
 /// An item to rename: its name as the list shows it, and whether it is a folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picked {
@@ -197,6 +214,7 @@ pub struct Form {
     how: How,
     lines: [Line; 6],
     focus: Field,
+    spot: Spot,
     seen: Option<Seen>,
     rows: Vec<Row>,
 }
@@ -211,6 +229,7 @@ impl Form {
             how: How::Change,
             lines,
             focus: Field::Replace,
+            spot: Spot::Field(Field::Replace),
             seen: None,
             rows: Vec::new(),
         };
@@ -220,11 +239,6 @@ impl Form {
 
     pub fn how(&self) -> How {
         self.how
-    }
-
-    /// The field the typing goes to.
-    pub fn focus(&self) -> Field {
-        self.focus
     }
 
     /// The fields on show, in the order Tab goes.
@@ -268,6 +282,9 @@ impl Form {
         if !how.fields().contains(&self.focus) {
             self.focus = how.fields()[0];
         }
+        if matches!(self.spot, Spot::Field(_)) {
+            self.spot = Spot::Field(self.focus);
+        }
         self.refresh();
     }
 
@@ -275,22 +292,46 @@ impl Form {
     pub fn set_focus(&mut self, field: Field) {
         if self.how.fields().contains(&field) {
             self.focus = field;
+            self.spot = Spot::Field(field);
         }
     }
 
-    /// Tab: the next field of the form, round the end.
-    pub fn tab(&mut self, by: isize) {
-        let fields = self.how.fields();
-        let at = fields
-            .iter()
-            .position(|&field| field == self.focus)
-            .unwrap_or(0) as isize;
-        let next = (at + by).rem_euclid(fields.len() as isize) as usize;
-        self.focus = fields[next];
+    pub fn spot(&self) -> Spot {
+        self.spot
     }
 
-    /// Types into the field in focus, and works the names out again.
+    /// Tab, or Shift+Tab with `by` -1: the two ways, the fields, "Cancel" and
+    /// "Rename", round the end.
+    pub fn tab(&mut self, by: isize) {
+        let mut spots = vec![Spot::How(How::Change), Spot::How(How::Number)];
+        spots.extend(self.how.fields().iter().map(|&field| Spot::Field(field)));
+        spots.extend([Spot::Cancel, Spot::Go]);
+        let at = spots.iter().position(|&spot| spot == self.spot);
+        let next = (at.unwrap_or(0) as isize + by).rem_euclid(spots.len() as isize);
+        self.spot = spots[next as usize];
+        if let Spot::Field(field) = self.spot {
+            self.focus = field;
+        }
+    }
+
+    /// What `key` presses; `None` leaves it to be typed or ignored.
+    pub fn press(&self, key: &str) -> Option<Press> {
+        let what = match self.spot {
+            // Enter in a field presses "Rename"; Space is typed.
+            Spot::Field(_) => return (key == "enter").then_some(Press::Rename),
+            Spot::How(how) => Press::How(how),
+            Spot::Cancel => Press::Cancel,
+            Spot::Go => Press::Rename,
+        };
+        matches!(key, "enter" | "space").then_some(what)
+    }
+
+    /// Types into the field in focus, and works the names out again. Nothing
+    /// is typed while the keyboard is on a button.
     pub fn edit(&mut self, change: impl FnOnce(&mut Line)) {
+        if !matches!(self.spot, Spot::Field(_)) {
+            return;
+        }
         change(&mut self.lines[self.focus.index()]);
         self.refresh();
     }
@@ -935,5 +976,51 @@ mod tests {
         println!("10,000 names replaced took {took:?}");
         assert_eq!(form.changed(), 10_000);
         assert!(took < Duration::from_secs(3), "took {took:?}");
+    }
+
+    #[test]
+    fn rename_names_tab_reaches_every_control() {
+        let mut form = Form::new(Vec::new());
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            seen.push(form.spot());
+            form.tab(1);
+        }
+        assert_eq!(
+            seen,
+            [
+                Spot::Field(Field::Replace),
+                Spot::Field(Field::With),
+                Spot::Field(Field::Front),
+                Spot::Field(Field::End),
+                Spot::Cancel,
+                Spot::Go,
+                Spot::How(How::Change),
+                Spot::How(How::Number),
+            ]
+        );
+        form.tab(-1);
+        assert_eq!(form.spot(), Spot::How(How::Number));
+    }
+
+    #[test]
+    fn rename_names_space_and_enter_press_what_tab_reached() {
+        let mut form = Form::new(Vec::new());
+        assert_eq!(form.press("space"), None);
+        assert_eq!(form.press("enter"), Some(Press::Rename));
+        // Back from the first field to "New name and number".
+        form.tab(-1);
+        assert_eq!(form.press("space"), Some(Press::How(How::Number)));
+        // Nothing is typed into a field while the keyboard is on a button.
+        form.edit(|line| line.insert("x"));
+        assert_eq!(form.line(Field::Replace).text(), "");
+        form.set_how(How::Number);
+        assert_eq!(form.spot(), Spot::How(How::Number));
+        form.tab(1);
+        assert_eq!(form.spot(), Spot::Field(Field::Name));
+        form.tab(2);
+        assert_eq!(form.press("enter"), Some(Press::Cancel));
+        form.tab(1);
+        assert_eq!(form.press("space"), Some(Press::Rename));
     }
 }

@@ -720,3 +720,41 @@ fn rename_many_says_what_was_not_renamed_and_what_to_pick() {
     assert_eq!(done.gone, [a]);
     assert_eq!(done.copies, [x]);
 }
+
+#[test]
+fn rename_many_writes_and_syncs_a_chain_once() {
+    let mut w = World::with(CHAIN);
+    let pairs = w.pairs(CHAIN);
+    let folder = w.folder();
+    let (folders, journals) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    {
+        let (folders, journals) = (folders.clone(), journals.clone());
+        let _hook = inject::set(move |op, path| {
+            if op == Op::Sync && path == folder {
+                folders.set(folders.get() + 1);
+            } else if op == Op::Sync && path.extension().is_some() {
+                journals.set(journals.get() + 1);
+            }
+            None
+        });
+        fine(&w.rename(pairs));
+    }
+    assert_eq!((folders.get(), journals.get()), (1, 1));
+}
+
+#[test]
+fn rename_many_counts_the_items_of_a_chain_cut_off() {
+    let mut w = World::with(CHAIN);
+    let pairs = w.pairs(CHAIN);
+    {
+        let mut renames = 0;
+        let _hook = inject::set(move |op, _| {
+            renames += usize::from(op == Op::Rename);
+            assert!(renames != 3, "cut here");
+            None
+        });
+        assert!(catch_unwind(AssertUnwindSafe(|| w.rename(pairs))).is_err());
+    }
+    let told = w.told();
+    assert!(told.contains("2 items were done."), "{told}");
+}

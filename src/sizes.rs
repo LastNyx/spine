@@ -9,13 +9,13 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use rustix::fs::OFlags;
+use rustix::fs::{Mode, OFlags};
 
 use crate::listing::format_size;
 use crate::mosaic::{self, Rect, Touched};
@@ -94,6 +94,8 @@ struct Tree {
     links: HashSet<(u64, u64)>,
     /// The folders a build or an install makes again, as they were noted.
     rebuilds: Vec<Noted>,
+    /// Folders that are on another filesystem: where they are, by name.
+    away: Vec<(u32, OsString)>,
     /// Free and whole, of the drive.
     space: Option<(u64, u64)>,
     done: bool,
@@ -191,7 +193,11 @@ struct Shared {
     stop: AtomicBool,
     /// Where a dot folder is no cache to list.
     home: Option<PathBuf>,
+    /// The number of the filesystem a folder is on.
+    device_of: DeviceOf,
 }
+
+type DeviceOf = fn(&Path, &fs::Metadata) -> u64;
 
 /// The count of one folder. Dropping it stops it.
 pub struct Count {
@@ -222,12 +228,18 @@ impl Count {
     /// thread. `home` is the home folder, where a dot folder like `~/.cache`
     /// is not listed as something a build makes again.
     pub fn start(root: PathBuf, home: Option<PathBuf>) -> Count {
+        Count::start_on(root, home, |_, meta| meta.dev())
+    }
+
+    /// `start`, with the filesystem of each folder told by `device_of`.
+    fn start_on(root: PathBuf, home: Option<PathBuf>, device_of: DeviceOf) -> Count {
         let shared = Arc::new(Shared {
             tree: Mutex::default(),
             queue: Mutex::default(),
             more: Condvar::new(),
             stop: AtomicBool::new(false),
             home,
+            device_of,
         });
         let (at, theirs) = (root.clone(), shared.clone());
         thread::spawn(move || run(&at, &theirs));
@@ -266,6 +278,20 @@ impl Count {
             space: tree.space,
             done: tree.done,
         })
+    }
+
+    /// The folders in `folder` that are on another drive, by name. They are
+    /// not counted.
+    pub fn away(&self, folder: &Path) -> Vec<OsString> {
+        let Ok(below) = folder.strip_prefix(&self.root) else {
+            return Vec::new();
+        };
+        let tree = lock(&self.shared.tree);
+        let Some(at) = tree.find(below) else {
+            return Vec::new();
+        };
+        let here = tree.away.iter().filter(|(parent, _)| *parent == at);
+        here.map(|(_, name)| name.clone()).collect()
     }
 
     /// The bytes of those of `paths` that were counted.
@@ -329,9 +355,17 @@ impl Count {
             .inside(at)
             .map(|(name, bytes, sub)| (name, (bytes, sub)))
             .collect();
+        // One on another drive is not small: it has no size here at all.
+        let away: HashSet<&OsStr> = tree
+            .away
+            .iter()
+            .filter(|(parent, _)| *parent == at)
+            .map(|(_, name)| &**name)
+            .collect();
         let items = rows
             .iter()
             .enumerate()
+            .filter(|(_, name)| !away.contains(*name))
             .map(|(row, &name)| {
                 let (bytes, sub) = known.get(name).copied().unwrap_or_default();
                 Item {
@@ -362,9 +396,9 @@ fn run(root: &Path, shared: &Arc<Shared>) {
         )
     });
     let meta = fs::metadata(root);
-    let (device, own) = meta
-        .as_ref()
-        .map_or((0, 0), |meta| (meta.dev(), meta.blocks() * 512));
+    let (device, own) = meta.as_ref().map_or((0, 0), |meta| {
+        ((shared.device_of)(root, meta), meta.blocks() * 512)
+    });
     {
         let mut tree = lock(&shared.tree);
         tree.space = space;
@@ -425,6 +459,7 @@ fn read(shared: &Shared, at: u32, path: &Path, device: u64) -> Vec<(u32, PathBuf
     let mut files = Vec::new();
     let mut linked = Vec::new();
     let mut subs = Vec::new();
+    let mut away = Vec::new();
     // A folder a build or an install makes again is a `node_modules` with a
     // `package.json` beside it, or one with a `CACHEDIR.TAG` of its own.
     let (mut beside, mut tagged) = (false, false);
@@ -449,8 +484,10 @@ fn read(shared: &Shared, at: u32, path: &Path, device: u64) -> Vec<(u32, PathBuf
                 let bytes = meta.blocks() * 512;
                 if meta.is_dir() {
                     // Never onto another filesystem.
-                    if meta.dev() == device {
+                    if (shared.device_of)(&path.join(&name), &meta) == device {
                         subs.push((name, bytes, Identity::of(&meta)));
+                    } else {
+                        away.push(name);
                     }
                     continue;
                 }
@@ -497,6 +534,7 @@ fn read(shared: &Shared, at: u32, path: &Path, device: u64) -> Vec<(u32, PathBuf
             changed_at,
         });
     }
+    tree.away.extend(away.into_iter().map(|name| (at, name)));
     let mut found = Vec::with_capacity(subs.len());
     let mut ids = Vec::with_capacity(subs.len());
     for ((name, bytes, id), changed) in subs.into_iter().zip(again) {
@@ -529,13 +567,12 @@ fn read(shared: &Shared, at: u32, path: &Path, device: u64) -> Vec<(u32, PathBuf
 
 /// Whether `path` is a folder holding a CACHEDIR.TAG with the signature line.
 fn is_tagged(path: &Path) -> bool {
-    let Ok(file) = fs::File::options()
-        .read(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(path.join("CACHEDIR.TAG"))
-    else {
+    // For reading only: nothing outside `ops` may change a file.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(file) = rustix::fs::open(path.join("CACHEDIR.TAG"), flags, Mode::empty()) else {
         return false;
     };
+    let file = fs::File::from(file);
     if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return false;
     }
@@ -812,7 +849,7 @@ fn folders(count: u32) -> String {
 }
 
 /// The line above the map.
-pub fn line(sum: Option<Sum>, hidden: usize) -> String {
+pub fn line(sum: Option<Sum>, hidden: usize, away: &[OsString]) -> String {
     let Some(sum) = sum.filter(|sum| sum.done) else {
         let so_far = format_size(sum.map_or(0, |sum| sum.bytes));
         return format!("Counting… {so_far} so far");
@@ -825,6 +862,19 @@ pub fn line(sum: Option<Sum>, hidden: usize) -> String {
         0 => {}
         1 => line += " 1 item too small to draw.",
         _ => line += &format!(" {hidden} items too small to draw."),
+    }
+    match away {
+        [] => {}
+        [name] => {
+            let name = name.to_string_lossy().replace(char::is_control, " ");
+            line += &format!(" {name} is on another drive and not counted.");
+        }
+        _ => {
+            line += &format!(
+                " {} folders are on other drives and not counted.",
+                away.len()
+            );
+        }
     }
     if sum.unread > 0 {
         line += " ";
@@ -917,6 +967,8 @@ pub fn place_text(path: &Path, home: Option<&Path>) -> String {
 /// Where the keyboard is in the "Can be rebuilt" panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Spot {
+    /// The box of this row.
+    Row(usize),
     Cancel,
     Trash,
 }
@@ -1011,6 +1063,23 @@ impl Panel {
         )
     }
 
+    /// Tab, or Shift+Tab with `by` -1: the rows, "Cancel" and "Move to
+    /// Trash", round the end.
+    pub fn tab(&mut self, by: isize) {
+        let rows = self.rows.len();
+        let at = match self.spot {
+            Spot::Row(ix) => ix,
+            Spot::Cancel => rows,
+            Spot::Trash => rows + 1,
+        };
+        let next = (at as isize + by).rem_euclid(rows as isize + 2) as usize;
+        self.spot = match next {
+            ix if ix < rows => Spot::Row(ix),
+            ix if ix == rows => Spot::Cancel,
+            _ => Spot::Trash,
+        };
+    }
+
     /// A key while the panel is open. A held key that repeats presses nothing,
     /// as in the question on emptying the Trash.
     pub fn key(&mut self, key: &str, combined: bool, repeated: bool) -> Press {
@@ -1023,13 +1092,14 @@ impl Panel {
         match key {
             "escape" => Press::Close,
             "tab" => {
-                self.spot = match self.spot {
-                    Spot::Cancel => Spot::Trash,
-                    Spot::Trash => Spot::Cancel,
-                };
+                self.tab(1);
                 Press::Nothing
             }
             "space" | "enter" => match self.spot {
+                Spot::Row(ix) => {
+                    self.flip(ix);
+                    Press::Nothing
+                }
                 Spot::Cancel => Press::Close,
                 Spot::Trash if self.rows.iter().any(|row| row.picked) => Press::Trash,
                 Spot::Trash => Press::Nothing,
@@ -1183,7 +1253,7 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
         if !readable {
             assert_eq!(count.sum(&temp.0).unwrap().unread, 1);
-            assert!(line(count.sum(&temp.0), 0).ends_with("1 folder could not be read."));
+            assert!(line(count.sum(&temp.0), 0, &[]).ends_with("1 folder could not be read."));
         }
     }
 
@@ -1322,11 +1392,48 @@ mod tests {
             done: true,
         };
         assert_eq!(
-            line(Some(sum), 1),
+            line(Some(sum), 1, &[]),
             "92 GB here. 47 GB free of 512 GB. 1 item too small to draw."
         );
         sum.done = false;
-        assert_eq!(line(Some(sum), 0), "Counting… 92 GB so far");
+        assert_eq!(line(Some(sum), 0, &[]), "Counting… 92 GB so far");
+    }
+
+    /// Stands in for mounts: a folder whose name starts with "drive" is on
+    /// another filesystem.
+    fn stand_in(path: &Path, meta: &fs::Metadata) -> u64 {
+        let name = path.file_name().unwrap_or_default();
+        match name.as_bytes().starts_with(b"drive") {
+            true => meta.dev() + 1,
+            false => meta.dev(),
+        }
+    }
+
+    #[test]
+    fn sizes_a_folder_on_another_drive_is_said_not_called_small() {
+        let temp = Temp::new("away");
+        temp.file("here", 500_000);
+        temp.file("drive/big", 900_000);
+        let count = waited(Count::start_on(temp.0.clone(), None, stand_in));
+        let rows = [OsStr::new("here"), OsStr::new("drive")];
+        let map = count.map(&temp.0, &rows, 600.0, 400.0);
+        assert_eq!((map.tiles.len(), map.hidden), (1, 0));
+        let away = count.away(&temp.0);
+        assert_eq!(away, ["drive"]);
+        let sum = count.sum(&temp.0).unwrap();
+        assert!(sum.bytes < 900_000);
+        let said = line(Some(sum), map.hidden, &away);
+        assert!(
+            said.ends_with(" drive is on another drive and not counted."),
+            "{said}"
+        );
+        assert!(!said.contains("too small"), "{said}");
+        let three = ["a", "b", "c"].map(OsString::from);
+        let said = line(Some(sum), 0, &three);
+        assert!(
+            said.ends_with(" 3 folders are on other drives and not counted."),
+            "{said}"
+        );
     }
 
     /// A CACHEDIR.TAG that says its folder is a cache.
@@ -1568,14 +1675,23 @@ mod tests {
         assert_eq!(panel.spot(), Spot::Cancel);
         assert_eq!(panel.key("space", false, true), Press::Nothing);
         assert_eq!(panel.spot(), Spot::Cancel);
-        // Tab goes to Move to Trash and back, and Space presses it.
+        // Tab goes to Move to Trash, the row and back, and Space presses.
         assert_eq!(panel.key("tab", false, false), Press::Nothing);
         assert_eq!(panel.spot(), Spot::Trash);
+        assert_eq!(panel.key("tab", false, false), Press::Nothing);
+        assert_eq!(panel.spot(), Spot::Row(0));
+        assert_eq!(panel.key("space", false, false), Press::Nothing);
+        assert!(panel.picked().is_empty());
+        assert_eq!(panel.key("enter", false, false), Press::Nothing);
+        assert_eq!(panel.picked().len(), 1);
         assert_eq!(panel.key("tab", false, false), Press::Nothing);
         assert_eq!(panel.spot(), Spot::Cancel);
         assert_eq!(panel.key("space", false, false), Press::Close);
         assert_eq!(panel.key("escape", false, false), Press::Close);
-        panel.key("tab", false, false);
+        // Shift+Tab goes back.
+        panel.tab(-1);
+        assert_eq!(panel.spot(), Spot::Row(0));
+        panel.tab(2);
         assert_eq!(panel.key("enter", false, false), Press::Trash);
         // With nothing picked there is nothing to press.
         panel.flip(0);

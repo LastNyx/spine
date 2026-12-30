@@ -235,20 +235,10 @@ impl Run<'_> {
         let waiter = &waiting.waiter;
         let mut seen = vec![false; self.pairs.len()];
         for &free in &waiting.free {
-            let mut next = Some(free);
-            while let Some(at) = next {
-                self.control.checkpoint()?;
-                seen[at] = true;
-                next = waiter[at];
-                if let Err(why) = self.forward(at) {
-                    self.left.push((at, why));
-                    while let Some(at) = next {
-                        seen[at] = true;
-                        self.left.push((at, Why::Taken));
-                        next = waiter[at];
-                    }
-                }
-            }
+            let chain: Vec<usize> = std::iter::successors(Some(free), |&at| waiter[at]).collect();
+            chain.iter().for_each(|&at| seen[at] = true);
+            self.control.checkpoint()?;
+            self.chain(&chain)?;
         }
         // What no free name leads to goes round.
         for &first in &waiting.movers {
@@ -268,6 +258,68 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Renames a chain from its free end. All the names it is going to use
+    /// are written to the journal in one go, and the folder is synced once,
+    /// after it. A rename that fails leaves those that wait for it.
+    fn chain(&mut self, chain: &[usize]) -> Result<(), Error> {
+        let intended: Vec<Change> = chain
+            .iter()
+            .map(|&at| self.moved(&self.from(at), &self.to(at)))
+            .collect();
+        if let Err(error) = self.out.intend_all(&intended) {
+            self.stop(chain, Why::Failed(error.to_string()));
+            return Ok(());
+        }
+        let mut renamed = false;
+        let mut result = Ok(());
+        for (done, &at) in chain.iter().enumerate() {
+            if let Err(cancelled) = self.control.checkpoint() {
+                result = Err(cancelled);
+                break;
+            }
+            let (from, to) = (self.from(at), self.to(at));
+            let change = self.moved(&from, &to);
+            let made = same(&from, self.pairs[at].id).and_then(|_| self.put(&from, &to));
+            if let Err(why) = made {
+                self.stop(&chain[done..], why);
+                break;
+            }
+            renamed = true;
+            // On the disk with the next sync of the journal.
+            if let Err(error) = self.out.done_later(change) {
+                self.trouble.get_or_insert(error);
+            }
+            self.control.add_item();
+        }
+        if renamed && let Err(error) = sync_dir(self.folder) {
+            self.trouble.get_or_insert(error);
+        }
+        result
+    }
+
+    /// The first of `chain` is told why it stays, the others that its name is
+    /// taken.
+    fn stop(&mut self, chain: &[usize], why: Why) {
+        self.left.push((chain[0], why));
+        self.left
+            .extend(chain[1..].iter().map(|&at| (at, Why::Taken)));
+    }
+
+    fn moved(&self, from: &Path, to: &Path) -> Change {
+        Change::Moved {
+            from: from.into(),
+            path: to.into(),
+            id: Identity::at(from),
+        }
+    }
+
+    fn put(&mut self, from: &Path, to: &Path) -> Result<(), Why> {
+        put_in_place(from, to, &mut self.out.problems).map_err(|error| match error {
+            Error::Exists(_) => Why::Taken,
+            error => Why::Failed(error.to_string()),
+        })
+    }
+
     /// Renames the item of a pair to its new name, if it is still the item.
     fn forward(&mut self, at: usize) -> Result<(), Why> {
         let (from, to) = (self.from(at), self.to(at));
@@ -281,21 +333,14 @@ impl Run<'_> {
     /// that gets an item out of a temporary name, or back, is made anyway: the
     /// journal knows all its names by then.
     fn shift(&mut self, from: &Path, to: &Path, new: bool) -> Result<(), Why> {
-        let change = Change::Moved {
-            from: from.into(),
-            path: to.into(),
-            id: Identity::at(from),
-        };
+        let change = self.moved(from, to);
         if let Err(error) = self.out.intend(&change) {
             if new {
                 return Err(Why::Failed(error.to_string()));
             }
             log::warn!("{error}");
         }
-        put_in_place(from, to, &mut self.out.problems).map_err(|error| match error {
-            Error::Exists(_) => Why::Taken,
-            error => Why::Failed(error.to_string()),
-        })?;
+        self.put(from, to)?;
         let recorded = self.out.done(change);
         if let Err(error) = recorded.and_then(|()| sync_dir(self.folder)) {
             self.trouble.get_or_insert(error);

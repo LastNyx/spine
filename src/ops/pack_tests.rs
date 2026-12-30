@@ -320,3 +320,45 @@ fn pack_look_weighs_folders_and_reads_the_names() {
     assert_eq!(seen.sizes, [5, 2]);
     assert!(seen.taken.contains(&OsString::from("d")));
 }
+
+#[test]
+fn pack_tab_reaches_the_name_both_kinds_cancel_and_compress() {
+    use super::pack::{Form, Spot};
+    let mut form = Form::new(vec![PathBuf::from("/a/b.txt")], false).unwrap();
+    let mut seen = vec![form.spot];
+    for _ in 0..5 {
+        form.tab(1);
+        seen.push(form.spot);
+    }
+    let order = [
+        Spot::Name,
+        Spot::Zip,
+        Spot::TarZst,
+        Spot::Cancel,
+        Spot::Go,
+        Spot::Name,
+    ];
+    assert_eq!(seen, order);
+    form.tab(-1);
+    assert_eq!(form.spot, Spot::Go);
+}
+
+#[test]
+fn pack_space_and_enter_press_what_tab_reached() {
+    use super::pack::{Form, Kind, Press};
+    let mut form = Form::new(vec![PathBuf::from("/a/b.txt")], false).unwrap();
+    // In the name Space is typed and Enter compresses.
+    assert_eq!(form.press("space"), None);
+    assert_eq!(form.press("enter"), Some(Press::Compress));
+    for what in [
+        Press::Kind(Kind::Zip),
+        Press::Kind(Kind::TarZst),
+        Press::Cancel,
+        Press::Compress,
+    ] {
+        form.tab(1);
+        assert_eq!(form.press("space"), Some(what));
+        assert_eq!(form.press("enter"), Some(what));
+        assert_eq!(form.press("a"), None);
+    }
+}

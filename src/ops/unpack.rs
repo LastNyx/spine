@@ -35,6 +35,8 @@ const LISTED: usize = 16 << 20;
 const PROGRESS: Duration = Duration::from_millis(100);
 /// Reasons told of the entries left out.
 const REASONS: usize = 3;
+/// How `bsdtar` ends the line on an entry that points out of the folder.
+const OUTSIDE: &str = ": Path contains '..'";
 /// What is kept of a line the program complains.
 const LINE: usize = 4 << 10;
 
@@ -117,7 +119,11 @@ fn claimed(archive: &Path, control: &Control) -> Result<u64, Error> {
 struct Complaints {
     line: Vec<u8>,
     entries: usize,
-    reasons: Vec<String>,
+    /// What is told of the first entries, and whether it is a name that
+    /// points outside the folder.
+    reasons: Vec<(String, bool)>,
+    /// Entries left out for such a name.
+    outside: usize,
     own: Option<String>,
     full: bool,
     locked: bool,
@@ -154,7 +160,10 @@ impl Complaints {
             || line.contains("Passphrase required")
             || line.contains("is encrypted, but currently not supported");
         self.boxed |= line.starts_with("bwrap: ");
-        let short = || line.chars().take(200).collect::<String>();
+        // Its number for an error it has no number for says nothing.
+        let line = line.strip_suffix(": Unknown error -1").unwrap_or(line);
+        let cut = |text: &str| text.chars().take(200).collect::<String>();
+        let short = || cut(line);
         if let Some(own) = line.strip_prefix("bsdtar: ") {
             // Neither says that something was left out.
             let note = own.starts_with("Removing leading") || own.starts_with("Error exit delayed");
@@ -164,19 +173,41 @@ impl Complaints {
             return;
         }
         self.entries += 1;
+        let outside = line.strip_suffix(OUTSIDE);
+        self.outside += usize::from(outside.is_some());
         if self.reasons.len() < REASONS {
-            self.reasons.push(short());
+            self.reasons.push(match outside {
+                Some(name) => (cut(name), true),
+                None => (short(), false),
+            });
         }
     }
 
     /// What is told when part of the archive was unpacked.
     fn left_out(&self) -> Option<String> {
-        let reasons = self.reasons.join("; ");
+        // When that is why for all of them, it is said once for all.
+        let all_outside = self.outside == self.entries;
+        let reasons: Vec<String> = self
+            .reasons
+            .iter()
+            .map(|(said, outside)| match outside {
+                true if !all_outside => format!("{said}: its name points outside the folder"),
+                _ => said.clone(),
+            })
+            .collect();
+        let reasons = reasons.join("; ");
         match self.entries {
             0 => self
                 .own
                 .as_ref()
                 .map(|why| format!("may not be whole: {why}")),
+            1 if all_outside => Some(format!(
+                "was extracted without 1 entry whose name points outside the folder: {reasons}"
+            )),
+            count if all_outside => Some(format!(
+                "was extracted without {count} entries whose names point outside the folder: \
+                 {reasons}"
+            )),
             1 => Some(format!("was extracted without 1 entry: {reasons}")),
             count => Some(format!("was extracted without {count} entries: {reasons}")),
         }
@@ -248,7 +279,10 @@ fn extract(archive: &Path, staging: &Path, control: &Control) -> Result<Option<S
     }
     match code {
         Some(0) => Ok(None),
-        Some(1) if heard.boxed => refuse(&heard.reasons.join("; ")),
+        Some(1) if heard.boxed => {
+            let said: Vec<&str> = heard.reasons.iter().map(|(said, _)| &said[..]).collect();
+            refuse(&said.join("; "))
+        }
         Some(1) => Ok(heard.left_out()),
         _ => refuse("the unpacker stopped unexpectedly"),
     }
@@ -547,4 +581,47 @@ pub fn unpack(archive: &Path, journal: Arc<Journal>, control: &Control) -> Outco
     out.error = unpack_into(archive, control, &mut out).err();
     out.close();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn told(said: &[u8]) -> String {
+        let mut heard = Complaints::default();
+        heard.hear(said).unwrap();
+        heard.left_out().unwrap()
+    }
+
+    #[test]
+    fn unpack_says_plainly_that_a_name_points_outside() {
+        assert_eq!(
+            told(b"../../keep/marker: Path contains '..': Unknown error -1\n"),
+            "was extracted without 1 entry whose name points outside the folder: \
+             ../../keep/marker"
+        );
+        assert_eq!(
+            told(
+                b"../a: Path contains '..': Unknown error -1\n\
+                  ../b: Path contains '..': Unknown error -1\n"
+            ),
+            "was extracted without 2 entries whose names point outside the folder: ../a; ../b"
+        );
+    }
+
+    #[test]
+    fn unpack_keeps_bsdtars_words_for_other_reasons() {
+        assert_eq!(
+            told(b"out/mark: Cannot extract through symlink: Unknown error -1\n"),
+            "was extracted without 1 entry: out/mark: Cannot extract through symlink"
+        );
+        assert_eq!(
+            told(
+                b"../x: Path contains '..': Unknown error -1\n\
+                  hard: Can't create: No such file or directory\n"
+            ),
+            "was extracted without 2 entries: ../x: its name points outside the folder; \
+             hard: Can't create: No such file or directory"
+        );
+    }
 }

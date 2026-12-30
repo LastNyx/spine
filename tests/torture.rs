@@ -112,6 +112,24 @@ fn journals(root: &Path) -> Vec<String> {
 }
 
 /// What is wrong with the tree left in `root`, if anything.
+/// `text` with each `%XX` of a journal's paths as the byte it stands for.
+fn decoded(text: &str) -> String {
+    let mut parts = text.split('%');
+    let mut bytes = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        let byte = part
+            .get(..2)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match byte {
+            Some(byte) => bytes.push(byte),
+            None => bytes.push(b'%'),
+        }
+        let rest = if byte.is_some() { 2 } else { 0 };
+        bytes.extend_from_slice(&part.as_bytes()[rest..]);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn check(root: &Path, mut required: HashSet<Vec<u8>>) -> Vec<String> {
     let intruders = fs::read(root.join("state/intruders")).unwrap_or_default();
     required.extend(
@@ -123,7 +141,7 @@ fn check(root: &Path, mut required: HashSet<Vec<u8>>) -> Vec<String> {
     walk(root, &mut found);
     let mut lost = required.clone();
     let mut wrong = Vec::new();
-    let journals: String = journals(root).concat();
+    let journals: String = decoded(&journals(root).concat());
     for path in found {
         // A temporary name of a batch is one a journal knows.
         for part in path.iter().filter_map(|part| part.to_str()) {

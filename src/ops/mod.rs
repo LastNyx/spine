@@ -396,6 +396,24 @@ impl Outcome {
         written
     }
 
+    /// `done` without the sync: the line outlives the program at once, and a
+    /// disk that stops once the journal is synced again. For a change that
+    /// was intended.
+    fn done_later(&mut self, change: Change) -> Result<(), Error> {
+        let written = match &self.journal {
+            Some(journal) => journal
+                .append_unsynced(true, &change)
+                .map_err(|error| Error::Io {
+                    doing: "record the step in",
+                    path: journal.path().into(),
+                    error,
+                }),
+            None => Ok(()),
+        };
+        self.changes.push(change);
+        written
+    }
+
     /// `intend` for changes that one call makes together: synced once.
     fn intend_all(&self, changes: &[Change]) -> Result<(), Error> {
         self.write_all_down(false, changes)

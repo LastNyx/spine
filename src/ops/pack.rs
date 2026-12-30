@@ -50,13 +50,6 @@ impl Kind {
         }
     }
 
-    pub fn other(self) -> Kind {
-        match self {
-            Kind::Zip => Kind::TarZst,
-            Kind::TarZst => Kind::Zip,
-        }
-    }
-
     fn args(self) -> &'static [&'static str] {
         match self {
             Kind::Zip => &["--format", "zip"],
@@ -120,11 +113,34 @@ pub fn look(paths: &[PathBuf], stop: &AtomicBool) -> Seen {
     }
 }
 
+/// Where the keyboard is in the "Compress" panel, in the order Tab goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Spot {
+    #[default]
+    Name,
+    Zip,
+    TarZst,
+    Cancel,
+    Go,
+}
+
+const SPOTS: [Spot; 5] = [Spot::Name, Spot::Zip, Spot::TarZst, Spot::Cancel, Spot::Go];
+
+/// What Space or Enter presses there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Press {
+    Kind(Kind),
+    Cancel,
+    Compress,
+}
+
 /// The panel's form. The items are settled when it opens.
 pub struct Form {
     pub paths: Vec<PathBuf>,
     pub line: Line,
     pub kind: Kind,
+    /// Where the keyboard is.
+    pub spot: Spot,
     /// `None` until read.
     pub seen: Option<Seen>,
 }
@@ -151,8 +167,29 @@ impl Form {
             paths,
             line,
             kind: Kind::Zip,
+            spot: Spot::Name,
             seen: None,
         })
+    }
+
+    /// Tab, or Shift+Tab with `by` -1: round the end.
+    pub fn tab(&mut self, by: isize) {
+        let at = SPOTS.iter().position(|&spot| spot == self.spot);
+        let next = (at.unwrap_or(0) as isize + by).rem_euclid(SPOTS.len() as isize);
+        self.spot = SPOTS[next as usize];
+    }
+
+    /// What `key` presses; `None` leaves it to be typed or ignored.
+    pub fn press(&self, key: &str) -> Option<Press> {
+        let what = match self.spot {
+            // Enter in the field presses "Compress"; Space is typed.
+            Spot::Name => return (key == "enter").then_some(Press::Compress),
+            Spot::Zip => Press::Kind(Kind::Zip),
+            Spot::TarZst => Press::Kind(Kind::TarZst),
+            Spot::Cancel => Press::Cancel,
+            Spot::Go => Press::Compress,
+        };
+        matches!(key, "enter" | "space").then_some(what)
     }
 
     pub fn title(&self) -> String {

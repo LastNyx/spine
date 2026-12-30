@@ -123,6 +123,12 @@ impl Journal {
         self.file.sync_data()
     }
 
+    /// `append` of one change without the sync.
+    pub(super) fn append_unsynced(&self, done: bool, change: &Change) -> io::Result<()> {
+        gate(Op::Write, &self.path)?;
+        self.write(&line(done, change))
+    }
+
     fn write(&self, line: &str) -> io::Result<()> {
         let start = if self.torn.load(SeqCst) { "\n" } else { "" };
         let written = (&*self.file).write_all(format!("{start}{line}").as_bytes());
