@@ -1,6 +1,7 @@
 //! The one way an outside program is run on a user's file: in `bwrap`, with a
 //! read-only system, that one file and nothing else of the user's, no network,
-//! and limits on memory, processor time, run time and output. No shell. It
+//! and limits on memory, processor time, run time and output. `run_long` may
+//! add one folder to write in, and limits only the memory then. No shell. It
 //! blocks, so call it off the UI thread. No GPUI types.
 
 use std::collections::BTreeSet;
@@ -15,7 +16,9 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal, kill_process_group};
 
-const BWRAP: &str = "/usr/bin/bwrap";
+pub const BWRAP: &str = "/usr/bin/bwrap";
+/// Where the program finds the one folder it may write in.
+const OUTPUT: &str = "/out";
 /// Where the program finds the input file.
 pub const INPUT: &str = "/in/file";
 /// Programs running at once.
@@ -193,6 +196,145 @@ impl Drop for Running {
     }
 }
 
+/// The command for `program` in the box. With `writable`, it works in that
+/// folder, the only one it can change, and has no limit on processor time.
+fn boxed<A: AsRef<OsStr>>(
+    program: &str,
+    args: &[A],
+    input: &Path,
+    writable: Option<&Path>,
+) -> Command {
+    // A session of its own: no terminal to reach, and one group to kill.
+    let mut command = Command::new("/usr/bin/setsid");
+    command
+        .arg(BWRAP)
+        .args(["--unshare-all", "--die-with-parent"])
+        .args(["--clearenv", "--setenv", "PATH", "/usr/bin"])
+        .args(["--setenv", "HOME", "/tmp"])
+        .args(["--ro-bind", "/usr", "/usr"])
+        .args(["--ro-bind-try", "/etc/fonts", "/etc/fonts"])
+        // Where Debian and Ubuntu point some libraries through.
+        .args(["--ro-bind-try", "/etc/alternatives", "/etc/alternatives"])
+        .args(["--symlink", "usr/lib", "/lib"])
+        .args(["--symlink", "usr/lib64", "/lib64"])
+        .args(["--symlink", "usr/bin", "/bin"])
+        .args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
+        .arg("--ro-bind")
+        .arg(input)
+        .arg(INPUT);
+    match writable {
+        Some(folder) => command
+            .arg("--bind")
+            .arg(folder)
+            .args([OUTPUT, "--chdir", OUTPUT]),
+        None => command.args(["--chdir", "/tmp"]),
+    };
+    command
+        .args(["--", "/usr/bin/prlimit"])
+        .arg(format!("--as={MEMORY}"));
+    if writable.is_none() {
+        command.arg(format!("--cpu={CPU_SECONDS}"));
+    }
+    command
+        .args(["--core=0", "--"])
+        .arg(Path::new("/usr/bin").join(program))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Why `run_long` ended before the program did.
+#[derive(Debug)]
+pub enum Stop<E> {
+    /// It could not be run or followed.
+    Box(Error),
+    /// The caller ended it.
+    Asked(E),
+}
+
+/// Takes a piece of what a program printed, with whether it was a complaint.
+pub type Heard<'a, E> = dyn FnMut(bool, &[u8]) -> Result<(), E> + 'a;
+
+/// Runs a program for as long as it takes: it takes none of the places of the
+/// short runs and has no deadline. `heard` gets each piece it prints, with
+/// whether that was a complaint. `watch` is called at its start and then at
+/// least every `LOOK` or so; an error of either kills the program. With
+/// `writable` it can change that folder and nothing else. Answers the exit
+/// code, `None` if a signal ended it.
+pub fn run_long<A: AsRef<OsStr>, E>(
+    program: &str,
+    args: &[A],
+    input: &Path,
+    writable: Option<&Path>,
+    heard: &mut Heard<E>,
+    watch: &mut dyn FnMut() -> Result<(), E>,
+) -> Result<Option<i32>, Stop<E>> {
+    let failed = |why: io::Error| Stop::Box(Error::Failed(why.to_string()));
+    let input = std::path::absolute(input).map_err(failed)?;
+    if !Path::new(BWRAP).exists() {
+        return Err(Stop::Box(Error::Missing));
+    }
+    let mut child = Running {
+        child: boxed(program, args, &input, writable)
+            .spawn()
+            .map_err(failed)?,
+        reaped: false,
+    };
+    let mut out = child.child.stdout.take();
+    let mut err = child.child.stderr.take();
+    let mut chunk = [0; 16 << 10];
+    let wait = Timespec {
+        tv_sec: 0,
+        tv_nsec: LOOK.subsec_nanos().into(),
+    };
+    let mut looked: Option<Instant> = None;
+    loop {
+        if looked.is_none_or(|at| at.elapsed() >= LOOK) {
+            watch().map_err(Stop::Asked)?;
+            looked = Some(Instant::now());
+        }
+        if out.is_none() && err.is_none() {
+            // Both pipes are closed; it may still take its time to leave.
+            if let Some(status) = child.child.try_wait().map_err(failed)? {
+                child.reaped = true;
+                return Ok(status.code());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let (out_ready, err_ready) = {
+            let mut fds = Vec::new();
+            if let Some(out) = &out {
+                fds.push(PollFd::new(out, PollFlags::IN));
+            }
+            if let Some(err) = &err {
+                fds.push(PollFd::new(err, PollFlags::IN));
+            }
+            match poll(&mut fds, Some(&wait)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(failed(e.into())),
+            }
+            let mut ready = fds.iter().map(|fd| !fd.revents().is_empty());
+            let first = out.is_some() && ready.next() == Some(true);
+            (first, ready.next() == Some(true))
+        };
+        if out_ready && let Some(pipe) = &mut out {
+            match pipe.read(&mut chunk).map_err(failed)? {
+                0 => out = None,
+                read => heard(false, &chunk[..read]).map_err(Stop::Asked)?,
+            }
+        }
+        if err_ready && let Some(pipe) = &mut err {
+            match pipe.read(&mut chunk).map_err(failed)? {
+                0 => err = None,
+                read => heard(true, &chunk[..read]).map_err(Stop::Asked)?,
+            }
+        }
+    }
+}
+
 /// Runs `/usr/bin/<program>` with `args`, the file `input` at `INPUT`, and
 /// returns what it printed.
 pub fn run<A: AsRef<OsStr>>(
@@ -241,35 +383,8 @@ fn collect<A: AsRef<OsStr>>(
     if !Path::new(BWRAP).exists() {
         return Err(Error::Missing);
     }
-    // A session of its own: no terminal to reach, and one group to kill.
-    let mut command = Command::new("/usr/bin/setsid");
-    command
-        .arg(BWRAP)
-        .args(["--unshare-all", "--die-with-parent"])
-        .args(["--clearenv", "--setenv", "PATH", "/usr/bin"])
-        .args(["--setenv", "HOME", "/tmp"])
-        .args(["--ro-bind", "/usr", "/usr"])
-        .args(["--ro-bind-try", "/etc/fonts", "/etc/fonts"])
-        // Where Debian and Ubuntu point some libraries through.
-        .args(["--ro-bind-try", "/etc/alternatives", "/etc/alternatives"])
-        .args(["--symlink", "usr/lib", "/lib"])
-        .args(["--symlink", "usr/lib64", "/lib64"])
-        .args(["--symlink", "usr/bin", "/bin"])
-        .args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
-        .arg("--ro-bind")
-        .arg(&input)
-        .arg(INPUT)
-        .args(["--chdir", "/tmp", "--", "/usr/bin/prlimit"])
-        .arg(format!("--as={MEMORY}"))
-        .arg(format!("--cpu={CPU_SECONDS}"))
-        .args(["--core=0", "--"])
-        .arg(Path::new("/usr/bin").join(program))
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
     let mut child = Running {
-        child: command.spawn().map_err(failed)?,
+        child: boxed(program, args, &input, None).spawn().map_err(failed)?,
         reaped: false,
     };
     let mut out = child.child.stdout.take();

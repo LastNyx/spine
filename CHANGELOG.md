@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.4
+
+**New**
+
+- "Extract here" unpacks an archive beside itself, from the menu or the preview. Several things inside go into a folder with the archive's name, and so does a single hidden one.
+- Nothing is replaced, nothing is written outside that folder, and names that point outside it are left out and listed. Archives with a password are not opened.
+- "Compress…" makes a ZIP or TAR.ZST of the picked items. The items stay and no archive is replaced.
+- "Pin to places" puts a folder in the places column. Right-click a pin to move it up or down or to unpin it.
+- F2 with several items picked renames them together, by changing the names or numbering them. The old and new names are shown side by side, and nothing runs until every name works.
+- "Sizes", or Ctrl+3, draws a folder as a map in which the area of a tile is the room it takes on disk.
+- "Can be rebuilt" lists build folders and node_modules with their sizes and moves the chosen ones to the Trash. The space is free once you empty the Trash.
+- One undo takes back an extract, a compress, a rename of many items or a move from "Can be rebuilt".
+
 ## 0.1.3
 
 **New**

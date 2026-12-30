@@ -38,6 +38,14 @@ pub fn label(action: &Action) -> String {
         Action::Rename { from, to } => {
             format!("Renamed {} to {}", name_of(from), name_of(to))
         }
+        Action::RenameMany { folder, pairs } => match &pairs[..] {
+            [pair] => format!(
+                "Renamed {} to {}",
+                name_of(&folder.join(&pair.from)),
+                name_of(&folder.join(&pair.to))
+            ),
+            _ => format!("Renamed {} items", pairs.len()),
+        },
         Action::NewFolder { path } => format!("Made {}", name_of(path)),
         Action::Trash { paths } => format!("Trashed {}", several(paths)),
         Action::Restore { items } => {
@@ -47,6 +55,16 @@ pub fn label(action: &Action) -> String {
         Action::Permissions { items, .. } => {
             let paths: Vec<PathBuf> = items.iter().map(|item| item.0.clone()).collect();
             format!("Changed permissions of {}", several(&paths))
+        }
+        Action::Unpack { archive } => {
+            let name = archive.file_name().unwrap_or(archive.as_os_str());
+            let name = name.to_string_lossy().replace(char::is_control, " ");
+            format!("Extracted {name}")
+        }
+        Action::Pack { archive, .. } => {
+            let name = archive.file_name().unwrap_or(archive.as_os_str());
+            let name = name.to_string_lossy().replace(char::is_control, " ");
+            format!("Made {name}")
         }
     }
 }

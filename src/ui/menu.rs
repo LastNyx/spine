@@ -16,11 +16,12 @@ use gpui::{
 use super::search_view::How;
 use super::{Command, PLACES, Shell, item_count};
 use crate::open::{self, Program, Programs, System};
+use crate::ops::pack;
 use crate::ops::plan::Mode;
 use crate::ops::trash::Item as Trashed;
 use crate::shelf::Item as Held;
 use crate::tabs::{ROW_HEIGHT, Tabs};
-use crate::{frame, theme};
+use crate::{archive, frame, listing, pins, theme};
 
 const WIDTH: f32 = 250.0;
 const ROW: f32 = 32.0;
@@ -49,7 +50,11 @@ pub(super) enum Entry {
     Copy,
     Cut,
     Rename,
+    /// The same in the panel, for two or more picked.
+    RenameMany,
     Trash,
+    Extract,
+    Compress,
     Properties,
     PutBack,
     /// In the Trash only, and it asks first.
@@ -66,6 +71,10 @@ pub(super) enum Entry {
     },
     CopyPath,
     Terminal,
+    Pin,
+    Unpin,
+    MoveUp,
+    MoveDown,
 }
 
 impl Entry {
@@ -76,6 +85,7 @@ impl Entry {
             Entry::Copy => Command::Copy,
             Entry::Cut => Command::Cut,
             Entry::Rename => Command::Rename,
+            Entry::RenameMany => Command::Rename,
             Entry::Trash => Command::Trash,
             Entry::Properties => Command::Properties,
             Entry::NewFolder => Command::NewFolder,
@@ -86,7 +96,13 @@ impl Entry {
             | Entry::OpenWith
             | Entry::With { .. }
             | Entry::CopyPath
-            | Entry::Terminal => return None,
+            | Entry::Terminal
+            | Entry::Extract
+            | Entry::Compress
+            | Entry::Pin
+            | Entry::Unpin
+            | Entry::MoveUp
+            | Entry::MoveDown => return None,
         })
     }
 
@@ -96,18 +112,25 @@ impl Entry {
             Entry::Copy => "Ctrl C",
             Entry::Cut => "Ctrl X",
             Entry::Rename => "F2",
+            Entry::RenameMany => "F2",
             Entry::Trash => "Delete",
             Entry::Properties => "Alt Enter",
             Entry::NewFolder => "Ctrl Shift N",
             Entry::Paste => "Ctrl V",
             Entry::With { default: true, .. } => "Default",
             Entry::DeleteForGood => "Delete",
-            Entry::PutBack
+            Entry::Extract
+            | Entry::Compress
+            | Entry::PutBack
             | Entry::EmptyTrash
             | Entry::OpenWith
             | Entry::With { .. }
             | Entry::CopyPath
-            | Entry::Terminal => "",
+            | Entry::Terminal
+            | Entry::Pin
+            | Entry::Unpin
+            | Entry::MoveUp
+            | Entry::MoveDown => "",
         }
     }
 
@@ -117,7 +140,11 @@ impl Entry {
             Entry::Copy => "Copy",
             Entry::Cut => "Cut",
             Entry::Rename => "Rename",
+            // Named by the count.
+            Entry::RenameMany => "",
             Entry::Trash => "Move to Trash",
+            Entry::Extract => "Extract here",
+            Entry::Compress => "Compress…",
             Entry::Properties => "Properties",
             Entry::PutBack => "Put back",
             Entry::DeleteForGood => "Delete for good…",
@@ -129,6 +156,10 @@ impl Entry {
             Entry::With { .. } => "",
             Entry::CopyPath => "Copy path",
             Entry::Terminal => "Open terminal here",
+            Entry::Pin => "Pin to places",
+            Entry::Unpin => "Unpin from places",
+            Entry::MoveUp => "Move up",
+            Entry::MoveDown => "Move down",
         }
     }
 }
@@ -191,8 +222,79 @@ fn paste_entry(pasted: Pasted) -> Item {
     }
 }
 
+/// What the menu knows of the picks for "Extract here".
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Unpack {
+    /// Every picked item is an archive.
+    pub archives: bool,
+    /// The folder they are in can be written to.
+    pub writable: bool,
+}
+
+/// The "Extract here" entry: only when every pick is an archive, and off
+/// when the folder cannot be written to.
+fn unpack_entry(count: usize, unpack: Unpack) -> Option<Item> {
+    if !unpack.archives {
+        return None;
+    }
+    let label = match count {
+        1 => "Extract here".into(),
+        _ => format!("Extract {} archives here", listing::group(count)),
+    };
+    Some(Item::Entry {
+        entry: Entry::Extract,
+        label,
+        off: !unpack.writable,
+    })
+}
+
+/// What the menu knows of the folder for "Pin to places".
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Pinning {
+    /// Not one folder, or in the Trash: no entry.
+    None,
+    /// One folder that is not pinned; `off` when there are `MOST` pins.
+    Pin { off: bool },
+    /// One folder that is pinned.
+    Unpin,
+}
+
+/// The folder's "Pin to places" or "Unpin from places" entry.
+fn pin_entry(pinning: Pinning) -> Option<Item> {
+    Some(match pinning {
+        Pinning::None => return None,
+        Pinning::Pin { off } => Item::Entry {
+            entry: Entry::Pin,
+            label: Entry::Pin.label().into(),
+            off,
+        },
+        Pinning::Unpin => entry(Entry::Unpin),
+    })
+}
+
+/// The menu of the pin at `ix` of `count`: unpin it, or move it.
+fn pin_items(ix: usize, count: usize) -> Vec<Item> {
+    let move_item = |entry: Entry, off: bool| Item::Entry {
+        entry,
+        label: entry.label().into(),
+        off,
+    };
+    vec![
+        entry(Entry::Unpin),
+        Item::Line,
+        move_item(Entry::MoveUp, ix == 0),
+        move_item(Entry::MoveDown, ix + 1 >= count),
+    ]
+}
+
 /// The menu of `count` selected rows; `folder` if it is one folder.
-fn row_items(place: Place, count: usize, folder: bool) -> Vec<Item> {
+fn row_items(
+    place: Place,
+    count: usize,
+    folder: bool,
+    unpack: Unpack,
+    pinning: Pinning,
+) -> Vec<Item> {
     if place == Place::Trash {
         return vec![
             entry(Entry::PutBack),
@@ -227,10 +329,20 @@ fn row_items(place: Place, count: usize, folder: bool) -> Vec<Item> {
         copy_path,
         Item::Line,
     ]);
-    if count == 1 {
-        items.push(entry(Entry::Rename));
-    }
-    items.extend([entry(Entry::Trash), Item::Line, entry(Entry::Properties)]);
+    items.push(if count > 1 {
+        Item::Entry {
+            entry: Entry::RenameMany,
+            label: format!("Rename {}…", item_count(count)),
+            off: false,
+        }
+    } else {
+        entry(Entry::Rename)
+    });
+    items.extend([entry(Entry::Trash), Item::Line]);
+    items.extend(unpack_entry(count, unpack));
+    items.push(entry(Entry::Compress));
+    items.extend(pin_entry(pinning));
+    items.extend([Item::Line, entry(Entry::Properties)]);
     items
 }
 
@@ -244,17 +356,18 @@ fn trash_space_items(empty: bool) -> Vec<Item> {
 }
 
 /// The menu of the folder's empty space; none in the Trash or over results.
-fn space_items(place: Place, pasted: Pasted) -> Option<Vec<Item>> {
+fn space_items(place: Place, pasted: Pasted, pinning: Pinning) -> Option<Vec<Item>> {
     (place == Place::Folder).then(|| {
-        vec![
+        let mut items = vec![
             entry(Entry::NewFolder),
             paste_entry(pasted),
             Item::Line,
             entry(Entry::Terminal),
             entry(Entry::CopyPath),
-            Item::Line,
-            entry(Entry::Properties),
-        ]
+        ];
+        items.extend(pin_entry(pinning));
+        items.extend([Item::Line, entry(Entry::Properties)]);
+        items
     })
 }
 
@@ -374,6 +487,20 @@ impl View {
 /// is being written changes while staying itself.
 type Mark = Option<(u64, u64, Option<SystemTime>)>;
 
+/// Whether every pick is an archive: a file whose name says so, never a folder.
+fn archive_picks(picks: &[Held]) -> bool {
+    !picks.is_empty()
+        && picks
+            .iter()
+            .all(|item| !item.is_dir && archive::is_archive(&item.path))
+}
+
+/// Whether the folder `path` is in can be written to. Not for the UI thread.
+fn parent_writable(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|folder| rustix::fs::access(folder, rustix::fs::Access::WRITE_OK).is_ok())
+}
+
 /// Not for the UI thread.
 fn marks(paths: &[PathBuf]) -> Vec<Mark> {
     let mark = |path: &PathBuf| {
@@ -455,6 +582,8 @@ enum Target {
         seen: Task<Vec<Mark>>,
     },
     Trashed(Vec<Trashed>),
+    /// The pin of that folder.
+    Pin(PathBuf),
 }
 
 /// The open menu.
@@ -505,6 +634,7 @@ impl Shell {
             place,
             taken: self.choosing()
                 || self.files.rename.is_some()
+                || self.renaming()
                 || self.wide.on()
                 || self.asking_to_close(),
         }
@@ -552,28 +682,73 @@ impl Shell {
         cx.notify();
     }
 
-    /// The menu of the files `paths`; `folder` if it is one folder.
-    fn open_files_menu(
-        &mut self,
-        at: (f32, f32),
-        paths: Vec<PathBuf>,
-        folder: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if paths.is_empty() {
+    /// The menu of the picked `files`; the folder is written to while the
+    /// answer is on its way.
+    fn open_files_menu(&mut self, at: (f32, f32), files: Vec<Held>, cx: &mut Context<Self>) {
+        if files.is_empty() {
             return;
         }
-        let items = row_items(self.menu_view_now().place, paths.len(), folder);
+        let count = files.len();
+        let folder = count == 1 && files[0].is_dir;
+        let archives = archive_picks(&files);
+        let paths: Vec<PathBuf> = files.into_iter().map(|item| item.path).collect();
+        let unpack = Unpack {
+            archives,
+            writable: true,
+        };
+        let pinning = if folder && !self.in_trash() {
+            if self.pins.has(&paths[0]) {
+                Pinning::Unpin
+            } else {
+                Pinning::Pin {
+                    off: self.pins.paths().len() >= pins::MOST,
+                }
+            }
+        } else {
+            Pinning::None
+        };
+        let mut items = row_items(self.menu_view_now().place, count, folder, unpack, pinning);
+        // One archive is made in one folder, of items that are all in it.
+        if pack::folder_of(&paths).is_none() {
+            for item in &mut items {
+                if let Item::Entry {
+                    entry: Entry::Compress,
+                    off,
+                    ..
+                } = item
+                {
+                    *off = true;
+                }
+            }
+        }
         let asked = paths.clone();
         let seen = cx.background_spawn(async move { marks(&asked) });
-        self.open_menu(at, items, Target::Files { paths, seen }, cx);
+        let check = archives.then(|| {
+            let checked = paths.clone();
+            cx.background_spawn(async move { checked.iter().all(|path| parent_writable(path)) })
+        });
+        self.open_menu(
+            at,
+            items,
+            Target::Files {
+                paths: paths.clone(),
+                seen,
+            },
+            cx,
+        );
+        if let Some(check) = check {
+            cx.spawn(async move |this, cx| {
+                let writable = check.await;
+                this.update(cx, |this, cx| this.menu_unpackable(&paths, writable, cx))
+                    .ok();
+            })
+            .detach();
+        }
     }
 
     fn selected_menu(&mut self, at: (f32, f32), cx: &mut Context<Self>) {
         let files = self.selected_files();
-        let folder = files.len() == 1 && files[0].is_dir;
-        let paths = files.into_iter().map(|item| item.path).collect();
-        self.open_files_menu(at, paths, folder, cx);
+        self.open_files_menu(at, files, cx);
     }
 
     /// A right click on row `ix` of the folder.
@@ -602,9 +777,27 @@ impl Shell {
         }
         self.tabs.select_none();
         let pasted = self.paste_known(cx);
-        if let Some(items) = space_items(view.place, pasted) {
+        let open = self.tabs.active().path().to_path_buf();
+        let pinning = if self.pins.has(&open) {
+            Pinning::Unpin
+        } else {
+            Pinning::Pin {
+                off: self.pins.paths().len() >= pins::MOST,
+            }
+        };
+        if let Some(items) = space_items(view.place, pasted, pinning) {
             self.open_menu(at, items, Target::Folder, cx);
         }
+        cx.notify();
+    }
+
+    /// A right click on the pin `path`.
+    pub(super) fn menu_on_pin(&mut self, path: &Path, at: (f32, f32), cx: &mut Context<Self>) {
+        let Some(ix) = self.pins.index_of(path) else {
+            return;
+        };
+        let items = pin_items(ix, self.pins.paths().len());
+        self.open_menu(at, items, Target::Pin(path.to_path_buf()), cx);
         cx.notify();
     }
 
@@ -614,10 +807,14 @@ impl Shell {
         let Some(ix) = hits.iter().position(|hit| hit.path == path) else {
             return;
         };
-        let folder = hits[ix].row.is_dir;
+        let is_dir = hits[ix].row.is_dir;
         self.search.cursor = ix;
         self.moved = true;
-        self.open_files_menu(at, vec![path.to_path_buf()], folder, cx);
+        let held = Held {
+            path: path.to_path_buf(),
+            is_dir,
+        };
+        self.open_files_menu(at, vec![held], cx);
         cx.notify();
     }
 
@@ -627,7 +824,16 @@ impl Shell {
         if items.is_empty() {
             return;
         }
-        let entries = row_items(Place::Trash, items.len(), false);
+        let entries = row_items(
+            Place::Trash,
+            items.len(),
+            false,
+            Unpack {
+                archives: false,
+                writable: true,
+            },
+            Pinning::None,
+        );
         self.open_menu(at, entries, Target::Trashed(items), cx);
     }
 
@@ -669,6 +875,9 @@ impl Shell {
                     // In the grid, at the tile's column.
                     let tile = self.grid.layout.tile + crate::grid::GAP_X;
                     at.0 += (ix % pitch.columns) as f32 * tile;
+                    if self.mapped() {
+                        at = self.map_point(ix);
+                    }
                     self.selected_menu(at, cx);
                 }
             }
@@ -690,6 +899,43 @@ impl Shell {
             ) {
                 *item = paste_entry(pasted);
             }
+        }
+        if !menu.cursor.is_some_and(|ix| enabled(&menu.items[ix])) {
+            menu.cursor = step(&menu.items, None, "home");
+        }
+        cx.notify();
+    }
+
+    /// Whether the folder of `paths` can be written to, for the Extract entry
+    /// of their menu.
+    pub(super) fn menu_unpackable(
+        &mut self,
+        paths: &[PathBuf],
+        writable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = &mut self.menu else {
+            return;
+        };
+        match &menu.target {
+            Target::Files { paths: shown, .. } if shown.as_slice() == paths => {}
+            _ => return,
+        }
+        let mut changed = false;
+        for item in &mut menu.items {
+            if let Item::Entry {
+                entry: Entry::Extract,
+                off,
+                ..
+            } = item
+                && *off != !writable
+            {
+                *off = !writable;
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
         }
         if !menu.cursor.is_some_and(|ix| enabled(&menu.items[ix])) {
             menu.cursor = step(&menu.items, None, "home");
@@ -867,6 +1113,12 @@ impl Shell {
                 } else if entry == Entry::CopyPath {
                     let folder = self.tabs.active().path().to_path_buf();
                     self.copy_paths(&[folder], cx);
+                } else if entry == Entry::Pin {
+                    let folder = self.tabs.active().path().to_path_buf();
+                    self.set_pin(folder, true, cx);
+                } else if entry == Entry::Unpin {
+                    let folder = self.tabs.active().path().to_path_buf();
+                    self.set_pin(folder, false, cx);
                 } else if let Some(command) = entry.command() {
                     self.run(command, window, cx);
                 }
@@ -882,6 +1134,12 @@ impl Shell {
                     self.show_properties(cx);
                 }
             }
+            Target::Pin(path) => match entry {
+                Entry::Unpin => self.set_pin(path, false, cx),
+                Entry::MoveUp => self.move_pin(&path, true, cx),
+                Entry::MoveDown => self.move_pin(&path, false, cx),
+                _ => {}
+            },
             Target::Files { paths, seen } => {
                 cx.spawn_in(window, async move |this, cx| {
                     let seen = seen.await;
@@ -910,6 +1168,10 @@ impl Shell {
                             }
                             (Entry::Terminal, Some(path)) => this.open_terminal(path, cx),
                             (Entry::CopyPath, _) => this.copy_paths(&paths, cx),
+                            (Entry::Extract, _) => this.unpack_paths(&paths, window, cx),
+                            (Entry::Compress, _) => this.open_pack(window, cx),
+                            (Entry::Pin, Some(path)) => this.set_pin(path, true, cx),
+                            (Entry::Unpin, Some(path)) => this.set_pin(path, false, cx),
                             _ if view.place == Place::Results => {
                                 this.run_on_result(entry, &paths, window, cx)
                             }
@@ -985,6 +1247,8 @@ impl Shell {
                     self.rename_once_listed(path.clone());
                 }
             }
+            // The panel asks for items of one folder, and says so when not.
+            Entry::RenameMany => self.open_rename_many(window, cx),
             // Not of a result, or done before this.
             Entry::PutBack
             | Entry::DeleteForGood
@@ -994,7 +1258,13 @@ impl Shell {
             | Entry::OpenWith
             | Entry::With { .. }
             | Entry::CopyPath
-            | Entry::Terminal => {}
+            | Entry::Terminal
+            | Entry::Extract
+            | Entry::Compress
+            | Entry::Pin
+            | Entry::Unpin
+            | Entry::MoveUp
+            | Entry::MoveDown => {}
         }
         cx.notify();
     }
@@ -1176,6 +1446,34 @@ mod tests {
         all.iter().map(OsString::from).collect()
     }
 
+    const NOT_ARCHIVES: Unpack = Unpack {
+        archives: false,
+        writable: true,
+    };
+
+    fn extract_of(items: &[Item]) -> Option<(String, bool)> {
+        items.iter().find_map(|item| match item {
+            Item::Entry {
+                entry: Entry::Extract,
+                label,
+                off,
+            } => Some((label.clone(), *off)),
+            _ => None,
+        })
+    }
+
+    /// The "Rename N items…" entry, its label and whether it is off.
+    fn rename_of(items: &[Item]) -> Option<(String, bool)> {
+        items.iter().find_map(|item| match item {
+            Item::Entry {
+                entry: Entry::RenameMany,
+                label,
+                off,
+            } => Some((label.clone(), *off)),
+            _ => None,
+        })
+    }
+
     struct Dir(PathBuf);
 
     impl Drop for Dir {
@@ -1194,36 +1492,168 @@ mod tests {
     fn menu_of_one_row_and_of_several() {
         use Entry::*;
         for place in [Place::Folder, Place::Results] {
-            let one = row_items(place, 1, false);
+            let one = row_items(place, 1, false, NOT_ARCHIVES, Pinning::None);
             let file = [
-                Open, OpenWith, Copy, Cut, CopyPath, Rename, Trash, Properties,
+                Open, OpenWith, Copy, Cut, CopyPath, Rename, Trash, Compress, Properties,
             ];
             assert_eq!(entries(&one), file);
-            assert_eq!(lines(&one), 3);
+            assert_eq!(lines(&one), 4);
         }
-        let folder = row_items(Place::Folder, 1, true);
+        let folder = row_items(Place::Folder, 1, true, NOT_ARCHIVES, Pinning::None);
         assert_eq!(entries(&folder)[..2], [Open, Terminal]);
         assert!(!entries(&folder).contains(&OpenWith));
-        let several = row_items(Place::Folder, 3, false);
+        let several = row_items(Place::Folder, 3, false, NOT_ARCHIVES, Pinning::None);
         assert_eq!(several[0], Item::Head("3 selected".into()));
-        assert_eq!(entries(&several), [Copy, Cut, CopyPath, Trash, Properties]);
-        assert_eq!(lines(&several), 3);
+        assert_eq!(
+            entries(&several),
+            [Copy, Cut, CopyPath, RenameMany, Trash, Compress, Properties]
+        );
+        assert_eq!(lines(&several), 4);
+        let label = |count| {
+            rename_of(&row_items(
+                Place::Folder,
+                count,
+                false,
+                NOT_ARCHIVES,
+                Pinning::None,
+            ))
+        };
+        assert_eq!(label(13), Some(("Rename 13 items…".into(), false)));
+        assert_eq!(label(1200), Some(("Rename 1,200 items…".into(), false)));
+    }
+
+    #[test]
+    fn unpack_menu_only_when_every_pick_is_an_archive() {
+        use Entry::*;
+        let pick = |name: &str, is_dir: bool| Held {
+            path: PathBuf::from("/a").join(name),
+            is_dir,
+        };
+        assert!(archive_picks(&[pick("fonts.zip", false)]));
+        assert!(archive_picks(&[
+            pick("a.tar.gz", false),
+            pick("b.iso", false)
+        ]));
+        assert!(!archive_picks(&[pick("notes.txt", false)]));
+        assert!(!archive_picks(&[
+            pick("a.zip", false),
+            pick("notes.txt", false)
+        ]));
+        assert!(!archive_picks(&[pick("a.zip", true)]));
+        assert!(!archive_picks(&[]));
+        let unpack = Unpack {
+            archives: true,
+            writable: true,
+        };
+        for place in [Place::Folder, Place::Results] {
+            let items = row_items(place, 2, false, unpack, Pinning::None);
+            assert_eq!(
+                entries(&items),
+                [
+                    Copy, Cut, CopyPath, RenameMany, Trash, Extract, Compress, Properties
+                ]
+            );
+            assert_eq!(lines(&items), 4);
+            // One row of an archive offers it too.
+            let one = row_items(place, 1, false, unpack, Pinning::None);
+            assert_eq!(
+                entries(&one),
+                [
+                    Open, OpenWith, Copy, Cut, CopyPath, Rename, Trash, Extract, Compress,
+                    Properties
+                ]
+            );
+            assert_eq!(lines(&one), 4);
+        }
+        // A folder named like one is still a folder, and a mixed pick has none.
+        let folder = row_items(Place::Folder, 1, true, NOT_ARCHIVES, Pinning::None);
+        assert_eq!(extract_of(&folder), None);
+        let mixed = row_items(Place::Folder, 2, false, NOT_ARCHIVES, Pinning::None);
+        assert_eq!(extract_of(&mixed), None);
+    }
+
+    #[test]
+    fn unpack_menu_says_how_many_archives() {
+        let label = |count| {
+            let unpack = Unpack {
+                archives: true,
+                writable: true,
+            };
+            extract_of(&row_items(
+                Place::Folder,
+                count,
+                false,
+                unpack,
+                Pinning::None,
+            ))
+        };
+        assert_eq!(label(1), Some(("Extract here".into(), false)));
+        assert_eq!(label(3), Some(("Extract 3 archives here".into(), false)));
+        assert_eq!(
+            label(1200),
+            Some(("Extract 1,200 archives here".into(), false))
+        );
+    }
+
+    #[test]
+    fn unpack_menu_not_in_the_trash() {
+        let unpack = Unpack {
+            archives: true,
+            writable: true,
+        };
+        let items = row_items(Place::Trash, 2, false, unpack, Pinning::None);
+        assert_eq!(extract_of(&items), None);
+        assert_eq!(
+            entries(&items),
+            [Entry::PutBack, Entry::DeleteForGood, Entry::Properties]
+        );
+    }
+
+    #[test]
+    fn unpack_menu_off_in_a_read_only_folder() {
+        let unpack = |writable| Unpack {
+            archives: true,
+            writable,
+        };
+        let open = row_items(Place::Folder, 1, false, unpack(true), Pinning::None);
+        assert_eq!(extract_of(&open), Some(("Extract here".into(), false)));
+        let shut = row_items(Place::Folder, 2, false, unpack(false), Pinning::None);
+        assert_eq!(
+            extract_of(&shut),
+            Some(("Extract 2 archives here".into(), true))
+        );
+        // A folder without write permission reads as read-only.
+        let dir = dir("read-only");
+        let file = dir.0.join("a.zip");
+        std::fs::write(&file, b"").unwrap();
+        assert!(parent_writable(&file));
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |bits| std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(bits));
+        mode(0o500).unwrap();
+        assert!(!parent_writable(&file));
+        mode(0o700).unwrap();
     }
 
     #[test]
     fn menu_of_the_empty_space_is_only_the_folders() {
         use Entry::*;
-        let items = space_items(Place::Folder, Pasted::Files(3)).unwrap();
+        let items = space_items(Place::Folder, Pasted::Files(3), Pinning::None).unwrap();
         let all = [NewFolder, Paste, Terminal, CopyPath, Properties];
         assert_eq!(entries(&items), all);
         assert_eq!(lines(&items), 2);
-        assert_eq!(space_items(Place::Trash, Pasted::Files(3)), None);
-        assert_eq!(space_items(Place::Results, Pasted::Files(3)), None);
+        assert_eq!(
+            space_items(Place::Trash, Pasted::Files(3), Pinning::None),
+            None
+        );
+        assert_eq!(
+            space_items(Place::Results, Pasted::Files(3), Pinning::None),
+            None
+        );
     }
 
     #[test]
     fn menu_in_the_trash_puts_back() {
-        let items = row_items(Place::Trash, 2, false);
+        let items = row_items(Place::Trash, 2, false, NOT_ARCHIVES, Pinning::None);
         let all = [Entry::PutBack, Entry::DeleteForGood, Entry::Properties];
         assert_eq!(entries(&items), all);
     }
@@ -1254,6 +1684,7 @@ mod tests {
             (Entry::Copy, "c", true, false, false),
             (Entry::Cut, "x", true, false, false),
             (Entry::Rename, "f2", false, false, false),
+            (Entry::RenameMany, "f2", false, false, false),
             (Entry::Trash, "delete", false, false, false),
             (Entry::Properties, "enter", false, true, false),
             (Entry::NewFolder, "n", true, false, true),
@@ -1274,7 +1705,7 @@ mod tests {
 
     #[test]
     fn menu_keys_step_over_what_cannot_be_chosen() {
-        let items = space_items(Place::Folder, Pasted::Nothing).unwrap();
+        let items = space_items(Place::Folder, Pasted::Nothing, Pinning::None).unwrap();
         // New folder, the greyed Paste, a line, terminal, path, a line,
         // Properties.
         assert_eq!(step(&items, None, "home"), Some(0));
@@ -1299,7 +1730,7 @@ mod tests {
 
     #[test]
     fn menu_height_adds_up_its_rows() {
-        let items = row_items(Place::Trash, 1, false);
+        let items = row_items(Place::Trash, 1, false, NOT_ARCHIVES, Pinning::None);
         let want = 2.0 * PAD + 3.0 * ROW + 2.0 * GAP + 1.0;
         assert_eq!(height(&items, 600.0), want);
     }
@@ -1364,7 +1795,7 @@ mod tests {
         let odd = PathBuf::from(OsString::from_vec(b"/a/\xff".to_vec()));
         assert_eq!(path_text(&[one, odd]), None);
         let label = |count| {
-            let items = row_items(Place::Folder, count, false);
+            let items = row_items(Place::Folder, count, false, NOT_ARCHIVES, Pinning::None);
             items.into_iter().find_map(|item| match item {
                 Item::Entry {
                     entry: Entry::CopyPath,
@@ -1454,5 +1885,104 @@ mod tests {
             taken: true,
             ..view
         }));
+    }
+
+    fn pin_of(items: &[Item]) -> Option<(String, bool)> {
+        items.iter().find_map(|item| match item {
+            Item::Entry {
+                entry: Entry::Pin | Entry::Unpin,
+                label,
+                off,
+            } => Some((label.clone(), *off)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn pins_menu_pins_one_folder_and_unpins_it_again() {
+        use Entry::*;
+        let pin = Pinning::Pin { off: false };
+        for place in [Place::Folder, Place::Results] {
+            let items = row_items(place, 1, true, NOT_ARCHIVES, pin);
+            assert_eq!(pin_of(&items), Some(("Pin to places".into(), false)));
+            assert_eq!(
+                entries(&items),
+                [
+                    Open, Terminal, Copy, Cut, CopyPath, Rename, Trash, Compress, Pin, Properties
+                ]
+            );
+            assert_eq!(lines(&items), 4);
+            let unpin = row_items(place, 1, true, NOT_ARCHIVES, Pinning::Unpin);
+            assert_eq!(pin_of(&unpin), Some(("Unpin from places".into(), false)));
+        }
+        // Not for a file, several picks or the Trash.
+        let file = row_items(Place::Folder, 1, false, NOT_ARCHIVES, Pinning::None);
+        assert_eq!(pin_of(&file), None);
+        let several = row_items(Place::Folder, 2, true, NOT_ARCHIVES, Pinning::None);
+        assert_eq!(pin_of(&several), None);
+        let trash = row_items(Place::Trash, 1, true, NOT_ARCHIVES, pin);
+        assert_eq!(pin_of(&trash), None);
+        // Off when there are already as many pins as may be.
+        let full = row_items(
+            Place::Folder,
+            1,
+            true,
+            NOT_ARCHIVES,
+            Pinning::Pin { off: true },
+        );
+        assert_eq!(pin_of(&full), Some(("Pin to places".into(), true)));
+        assert_eq!(Pin.command(), None);
+        assert_eq!(Pin.shortcut(), "");
+        assert_eq!(Unpin.label(), "Unpin from places");
+    }
+
+    #[test]
+    fn pins_menu_of_the_empty_space_pins_the_folder_on_show() {
+        use Entry::*;
+        let items =
+            space_items(Place::Folder, Pasted::Nothing, Pinning::Pin { off: false }).unwrap();
+        assert_eq!(
+            entries(&items),
+            [NewFolder, Paste, Terminal, CopyPath, Pin, Properties]
+        );
+        assert_eq!(lines(&items), 2);
+        let unpin = space_items(Place::Folder, Pasted::Nothing, Pinning::Unpin).unwrap();
+        assert_eq!(pin_of(&unpin), Some(("Unpin from places".into(), false)));
+        // Not in the Trash or over results.
+        assert_eq!(
+            space_items(Place::Trash, Pasted::Nothing, Pinning::Unpin),
+            None
+        );
+        assert_eq!(
+            space_items(Place::Results, Pasted::Nothing, Pinning::Unpin),
+            None
+        );
+    }
+
+    #[test]
+    fn pins_menu_of_a_pin_unpins_and_moves_it() {
+        use Entry::*;
+        let off = |items: &[Item], entry: Entry| {
+            items
+                .iter()
+                .any(|item| matches!(item, Item::Entry { entry: e, off: true, .. } if *e == entry))
+        };
+        let first = pin_items(0, 3);
+        assert_eq!(entries(&first), [Unpin, MoveUp, MoveDown]);
+        assert_eq!(lines(&first), 1);
+        assert!(off(&first, MoveUp));
+        assert!(!off(&first, MoveDown));
+        let middle = pin_items(1, 3);
+        assert!(!off(&middle, MoveUp));
+        assert!(!off(&middle, MoveDown));
+        let last = pin_items(2, 3);
+        assert!(!off(&last, MoveUp));
+        assert!(off(&last, MoveDown));
+        // A single pin moves neither way.
+        let alone = pin_items(0, 1);
+        assert!(off(&alone, MoveUp));
+        assert!(off(&alone, MoveDown));
+        assert_eq!(MoveUp.label(), "Move up");
+        assert_eq!(MoveDown.label(), "Move down");
     }
 }

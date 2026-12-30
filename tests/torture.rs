@@ -12,11 +12,15 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Set for the run of this test inside its own mount namespace.
 const INSIDE: &str = "SPINE_TORTURE_INSIDE";
+
+/// Rounds that ended inside a batch with circles.
+static CUT_IN_A_CIRCLE: AtomicU64 = AtomicU64::new(0);
 
 struct Random(u64);
 
@@ -99,6 +103,32 @@ fn walk(folder: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+fn journals(root: &Path) -> Vec<String> {
+    fs::read_dir(root.join("state/journal"))
+        .into_iter()
+        .flatten()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap_or_default())
+        .collect()
+}
+
+/// `text` with each `%XX` of a journal's paths as the byte it stands for.
+fn decoded(text: &str) -> String {
+    let mut parts = text.split('%');
+    let mut bytes = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        let byte = part
+            .get(..2)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match byte {
+            Some(byte) => bytes.push(byte),
+            None => bytes.push(b'%'),
+        }
+        let rest = if byte.is_some() { 2 } else { 0 };
+        bytes.extend_from_slice(&part.as_bytes()[rest..]);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// What is wrong with the tree left in `root`, if anything.
 fn check(root: &Path, mut required: HashSet<Vec<u8>>) -> Vec<String> {
     let intruders = fs::read(root.join("state/intruders")).unwrap_or_default();
@@ -111,7 +141,14 @@ fn check(root: &Path, mut required: HashSet<Vec<u8>>) -> Vec<String> {
     walk(root, &mut found);
     let mut lost = required.clone();
     let mut wrong = Vec::new();
+    let journals: String = decoded(&journals(root).concat());
     for path in found {
+        // A temporary name of a batch is one a journal knows.
+        for part in path.iter().filter_map(|part| part.to_str()) {
+            if part.starts_with(".spine-hop-") && !journals.contains(part) {
+                wrong.push(format!("in no journal: {}", path.display()));
+            }
+        }
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         if path.starts_with(root.join("state"))
             || name.ends_with(".trashinfo")
@@ -140,12 +177,14 @@ fn check(root: &Path, mut required: HashSet<Vec<u8>>) -> Vec<String> {
     wrong
 }
 
-/// One tree, one child, one kill. True if the child was killed.
-fn round(seed: u64, full: bool, mounted: Option<&Path>) -> bool {
+/// One tree, one child, one kill. True if the child was killed. `marker` says
+/// which steps the child is to run.
+fn round(seed: u64, full: bool, mounted: Option<&Path>, marker: &str) -> bool {
     let mut random = Random(seed.wrapping_mul(0xd129_0a53_96dd_2fa5) | 1);
     let root = match mounted {
         Some(root) => root.to_path_buf(),
-        None => temporary("tree", seed),
+        // Apart by the marker: the tests run side by side with the same seeds.
+        None => temporary(if marker.is_empty() { "tree" } else { marker }, seed),
     };
     let mut made = HashSet::new();
     for side in ["a", "b"] {
@@ -157,7 +196,7 @@ fn round(seed: u64, full: bool, mounted: Option<&Path>) -> bool {
         grow(&root.join("t"), 1, 100_000, &mut random, &mut made);
     }
     fs::create_dir(root.join("state")).unwrap();
-    fs::write(root.join(".spine-torture"), "").unwrap();
+    fs::write(root.join(".spine-torture"), marker).unwrap();
 
     // Half the rounds stop at a chosen call, half are killed at any moment.
     let at_call = seed % 2 == 0;
@@ -200,6 +239,10 @@ fn round(seed: u64, full: bool, mounted: Option<&Path>) -> bool {
     reader.join().unwrap();
     let killed = status.signal() == Some(9);
     let mut wrong = check(&root, made);
+    let in_a_circle = journals(&root)
+        .iter()
+        .any(|text| text.contains("\nhop\t") && !text.contains("\nend\t"));
+    CUT_IN_A_CIRCLE.fetch_add(u64::from(in_a_circle), SeqCst);
     if stuck {
         wrong.push("the child neither ended nor came to its call".into());
     }
@@ -244,9 +287,24 @@ fn nothing_is_lost_when_killed() {
     let (first, count) = rounds();
     let start = Instant::now();
     let killed = (first..first + count)
-        .filter(|&seed| round(seed, false, None))
+        .filter(|&seed| round(seed, false, None, ""))
         .count();
     report("plain", first, count, killed as u64, start);
+}
+
+#[test]
+fn rename_many_nothing_is_lost_when_killed_in_a_batch() {
+    let first = number("SPINE_SEED").unwrap_or(1);
+    let count = number("SPINE_TORTURE").unwrap_or(30);
+    let start = Instant::now();
+    let killed = (first..first + count)
+        .filter(|&seed| round(seed, false, None, "batch"))
+        .count();
+    report("batches", first, count, killed as u64, start);
+    let in_a_circle = CUT_IN_A_CIRCLE.load(SeqCst);
+    println!("torture batches: {in_a_circle} rounds ended inside a circle");
+    // Or the rounds do not try what they are for.
+    assert!(count < 30 || in_a_circle > 0);
 }
 
 /// Mounts a 2 MB tmpfs on `$1` and runs what follows. Exit 77 is "cannot".
@@ -263,7 +321,7 @@ fn nothing_is_lost_onto_a_full_filesystem() {
     let (first, count) = rounds();
     // Inside the namespace: one round, on the filesystem mounted for it.
     if let Some(root) = std::env::var_os(INSIDE) {
-        let killed = round(first, true, Some(Path::new(&root)));
+        let killed = round(first, true, Some(Path::new(&root)), "");
         println!("killed={killed}");
         return;
     }

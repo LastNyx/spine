@@ -19,15 +19,18 @@ mod naming;
 mod open;
 mod ops;
 mod pdf;
+mod pins;
 mod places;
 mod preview;
 mod preview_cache;
 mod props;
 mod reader;
+mod rename_many;
 mod sandbox;
 mod search;
 mod selection;
 mod shelf;
+mod sizes;
 mod stage;
 mod tabs;
 mod theme;
@@ -358,6 +361,7 @@ fn main() {
     // Only a plain start opens and keeps the tabs of the last time.
     let kept = kept_tabs::take(kept_tabs::file(), args.plain_start());
     let views = views::take(views::file(), args.measuring());
+    let pins = pins::take(pins::file(), args.measuring());
     if let Ok(folder) = ops::journal::Journal::folder() {
         jobs::journals_in(folder);
     }
@@ -403,7 +407,7 @@ fn main() {
                 ),
                 None => log::info!("GPU not told"),
             }
-            cx.new(|cx| Shell::new(args, kept, views, window, cx))
+            cx.new(|cx| Shell::new(args, kept, views, pins, window, cx))
         })
         .detach_and_log_err(cx);
         cx.activate(true);

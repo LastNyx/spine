@@ -127,6 +127,9 @@ pub struct Tab {
     ticket: Arc<Ticket>,
     /// A remembered scroll position waits until the whole list is back.
     hold: bool,
+    /// Shown as Sizes, in every folder it goes to. Hidden files are listed
+    /// then: they take room too.
+    sizes: bool,
 }
 
 impl Drop for Tab {
@@ -150,7 +153,12 @@ impl Tab {
             revision: 0,
             ticket: Arc::default(),
             hold: false,
+            sizes: false,
         }
+    }
+
+    pub fn sizes(&self) -> bool {
+        self.sizes
     }
 
     pub fn path(&self) -> &Path {
@@ -489,6 +497,7 @@ impl Tabs {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.visit == visit) else {
             return false;
         };
+        let show_hidden = show_hidden || tab.sizes;
         let update = match update {
             Ok(update) => update,
             Err(error) => {
@@ -525,6 +534,7 @@ impl Tabs {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.visit == visit) else {
             return false;
         };
+        let show_hidden = show_hidden || tab.sizes;
         tab.view(order, show_hidden);
         match change {
             Change::Names { gone, put } => {
@@ -647,7 +657,16 @@ impl Tabs {
             self.arrive(self.active);
         }
         let (order, show_hidden) = (self.order, self.show_hidden);
-        self.active_mut().view(order, show_hidden);
+        let tab = self.active_mut();
+        tab.view(order, show_hidden || tab.sizes);
+    }
+
+    /// Sizes on or off, for the active tab alone.
+    pub fn set_sizes(&mut self, sizes: bool) {
+        if self.active().sizes != sizes {
+            self.active_mut().sizes = sizes;
+            self.view_active();
+        }
     }
 
     fn arrive(&mut self, ix: usize) {

@@ -183,6 +183,7 @@ impl Shell {
     /// stay as they are.
     pub(super) fn gridded(&self) -> bool {
         self.grid.shape == Shape::Grid
+            && !self.tabs.active().sizes()
             && !self.showing_results()
             && !self.in_trash()
             && !self.choosing()
@@ -194,10 +195,13 @@ impl Shell {
         let dropped = self.dropped.as_ref().is_some_and(|(visit, selected, _)| {
             *visit == tab.visit() && selected.as_deref() == tab.selected_name()
         });
-        self.gridded()
+        (self.gridded() || self.mapped())
             && !self.wide.on()
             && !self.settings_open()
             && !self.properties_open()
+            && !self.packing()
+            && !self.rebuilding()
+            && !self.renaming()
             && !dropped
     }
 
@@ -216,7 +220,7 @@ impl Shell {
                 drop_art(art, window, cx);
             }
         }
-        if self.gridded() {
+        if self.gridded() || self.mapped() {
             self.shelf_pictures(window, cx);
         }
         // While the list is not on screen, it stays as it was.
@@ -339,6 +343,7 @@ impl Shell {
         if self.showing_results() || self.in_trash() || self.choosing() {
             return;
         }
+        self.leave_sizes();
         let folder = self.tabs.active().path().to_path_buf();
         self.grid.shape = shape;
         self.pick(views::Change::Shape(folder, shape), cx);
@@ -385,12 +390,14 @@ impl Shell {
         self.show_row(ix, cx);
     }
 
-    /// "Smaller", "Larger", "List" and "Grid" at the right of the breadcrumbs.
+    /// "Smaller", "Larger", "List", "Grid" and "Sizes" at the right of the breadcrumbs.
     pub(super) fn view_switch(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         if self.showing_results() || self.in_trash() || self.choosing() {
             return None;
         }
-        let shape = self.grid.shape;
+        let sizes = self.tabs.active().sizes();
+        // Neither is on while the folder is a map.
+        let shape = (!sizes).then_some(self.grid.shape);
         let word = |name: &'static str, on: bool| {
             div()
                 .id(name)
@@ -402,7 +409,7 @@ impl Shell {
                 .child(name)
         };
         let choose = |name, to: Shape, cx: &mut Context<Self>| {
-            word(name, shape == to).on_mouse_down(
+            word(name, shape == Some(to)).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| this.set_shape(to, cx)),
             )
@@ -414,7 +421,7 @@ impl Shell {
             )
         };
         let mut words = div().flex().flex_shrink_0().gap(px(14.));
-        if shape == Shape::Grid {
+        if shape == Some(Shape::Grid) {
             let size = self.grid.views.size();
             words = words
                 .child(resize("Smaller", -1, cx).when(size == 0, |d| d.opacity(0.4)))
@@ -427,7 +434,11 @@ impl Shell {
         Some(
             words
                 .child(choose("List", Shape::List, cx))
-                .child(choose("Grid", Shape::Grid, cx)),
+                .child(choose("Grid", Shape::Grid, cx))
+                .child(word("Sizes", sizes).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.show_sizes(window, cx)),
+                )),
         )
     }
 

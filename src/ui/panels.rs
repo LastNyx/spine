@@ -5,28 +5,33 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, FontWeight, Modifiers, MouseButton, MouseDownEvent, RenderImage,
-    ScrollHandle, ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, div,
-    prelude::*, px, rgb, uniform_list,
+    ClickEvent, ClipboardItem, Context, FontWeight, Modifiers, MouseButton, MouseDownEvent,
+    RenderImage, ScrollHandle, ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window,
+    div, prelude::*, px, rgb, uniform_list,
 };
 use image::Frame;
 
-use super::files::button;
+use super::files::{button, line_field};
 use super::menu;
 use super::{ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, Shown, folder_name, item_count, picture_view};
 use crate::clash::{self, Ask, Duel, From, Newer, Weight};
 use crate::doomed::{Doomed, Focus, Press, Question};
 use crate::history::Strip;
-use crate::jobs::{self, How, To};
+use crate::jobs::{self, Done, How, To};
 use crate::listing::{self, Date};
 use crate::ops::Control;
 use crate::ops::journal::{self, Journal, Unfinished};
+use crate::ops::pack;
 use crate::ops::plan::{Choice, Kind, Mode};
 use crate::ops::trash::{Item, Listing, Trash};
-use crate::shelf::Held;
+use crate::rename_many;
+use crate::search::Line;
+use crate::shelf::{Held, Item as Picked};
+use crate::sizes;
 use crate::update::{self, Kept, Offer, Program, Source, Staged};
 use crate::{preview, props, stage, theme};
 
@@ -35,6 +40,11 @@ const PREVIEW: (u32, u32) = (480, 320);
 const TEXT_LINES: usize = 10;
 /// How often the panel shows how far a folder is counted.
 const COUNT_TICK: Duration = Duration::from_millis(100);
+/// What the "Can be rebuilt" panel says above the list.
+const REBUILT_LEAD: &str = concat!(
+    "Build output and downloaded packages. The next build brings them back, ",
+    "and takes longer that once."
+);
 
 /// What one version of a clash looks like.
 pub(super) enum Look {
@@ -141,6 +151,47 @@ struct Properties {
     reading: bool,
 }
 
+/// The "Compress" panel, while it is open.
+struct Packing {
+    form: pack::Form,
+    /// Tells its look apart from that of an earlier panel.
+    asked: u64,
+    /// The visit it was opened in.
+    visit: u64,
+    /// `Shell::changes` at the last look.
+    changes: u64,
+    stale: bool,
+    reading: bool,
+    /// Stops the weighing.
+    stop: Arc<AtomicBool>,
+}
+
+/// The "Rename" panel, while it is open.
+struct Renaming {
+    form: rename_many::Form,
+    /// The folder every picked item is in.
+    folder: PathBuf,
+    /// Tells its look apart from that of an earlier panel.
+    asked: u64,
+    /// The visit it was opened in.
+    visit: u64,
+    /// `Shell::changes` and the tab's revision at the last look.
+    changes: u64,
+    revision: u64,
+    stale: bool,
+    reading: bool,
+    scroll: UniformListScrollHandle,
+}
+
+impl Drop for Packing {
+    fn drop(&mut self) {
+        self.stop.store(true, SeqCst);
+    }
+}
+
+/// Items the "Compress" panel names before it only counts them.
+const PACK_SHOWN: usize = 8;
+
 /// A bit with its label, also the one where it differs.
 type Bit = (u32, &'static str, &'static str);
 
@@ -178,6 +229,9 @@ const FACT_NAME: f32 = 100.0;
 #[derive(Default)]
 pub(super) struct Panels {
     properties: Option<Properties>,
+    pack: Option<Packing>,
+    rename: Option<Renaming>,
+    rebuilt: Option<RebuiltView>,
     /// Selections the panel was opened on.
     selections: u64,
     pub(super) updates: Updates,
@@ -204,6 +258,15 @@ pub(super) struct Panels {
 fn now() -> Option<Date> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     Date::local(now.as_secs() as i64)
+}
+
+/// The "Can be rebuilt" panel, while it is open.
+struct RebuiltView {
+    /// The folder it was opened at; it goes when that one is left.
+    folder: PathBuf,
+    panel: sizes::Panel,
+    /// Of the rows, to bring the one Tab has gone to into view.
+    scroll: ScrollHandle,
 }
 
 /// The day and the time, for telling two versions apart.
@@ -233,8 +296,95 @@ fn deleted_when(written: &str, now: Option<Date>) -> String {
     }
 }
 
+/// What "New name and number" says under its fields.
+const NUMBER_NOTE: &str =
+    "Numbers follow the order of the list. Sort by date first to number photos by time.";
+
+/// The height of one line of "Rename"'s table: the name, and the reason
+/// under a name that cannot be used.
+const RENAME_ROW: f32 = 44.;
+
+/// A panel's button, with the ring that shows where the keyboard is.
+fn ringed(button: gpui::Stateful<gpui::Div>, focused: bool) -> gpui::Stateful<gpui::Div> {
+    let theme = theme::now();
+    button.border_2().border_color(rgb(if focused {
+        theme.text
+    } else {
+        theme.background
+    }))
+}
+
 fn plain(text: &str) -> String {
     text.replace(char::is_control, " ")
+}
+
+/// The items of a panel, as names of the folder they are in.
+fn rename_picked(items: &[Picked]) -> Vec<rename_many::Picked> {
+    items
+        .iter()
+        .filter_map(|item| {
+            Some(rename_many::Picked {
+                name: item.path.file_name()?.to_os_string(),
+                is_dir: item.is_dir,
+            })
+        })
+        .collect()
+}
+
+/// One field of the "Rename" panel: its name, what it holds, and the bar under it.
+fn rename_field(
+    cx: &mut Context<Shell>,
+    form: &rename_many::Form,
+    field: rename_many::Field,
+) -> gpui::Div {
+    let dim = rgb(theme::now().dim);
+    let accent = rgb(theme::now().accent);
+    let line = form.line(field);
+    let focused = form.spot() == rename_many::Spot::Field(field);
+    let shown = if line.text().is_empty() {
+        let hint = field.hint().unwrap_or("");
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .when(focused, |d| d.child(div().w(px(1.)).h(px(18.)).bg(accent)))
+            .child(div().text_color(dim).child(hint))
+            .into_any_element()
+    } else if focused {
+        line_field(line).into_any_element()
+    } else {
+        div()
+            .truncate()
+            .child(line.text().to_string())
+            .into_any_element()
+    };
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(ROW_GAP))
+        .child(
+            div()
+                .w(px(FACT_NAME))
+                .flex_shrink_0()
+                .text_color(dim)
+                .child(field.label()),
+        )
+        .child(
+            div()
+                .id(field.label())
+                .when(field.short(), |d| d.w(px(90.)).flex_shrink_0())
+                .when(!field.short(), |d| d.flex_1().min_w_0())
+                .flex()
+                .items_center()
+                .h(px(32.))
+                .border_b_2()
+                .border_color(if focused { accent } else { dim })
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.focus_field(field, window, cx);
+                }))
+                .child(shown),
+        )
 }
 
 fn held_by(kind: Kind, weight: Weight) -> String {
@@ -313,13 +463,1100 @@ impl Shell {
         }
     }
 
-    /// Whether there was a panel to close. Its count stops with it.
+    /// Whether there was a panel to close. Its count stops with it. Whatever
+    /// closes it closes the "Compress" and "Rename" panels too.
     pub(super) fn close_properties(&mut self, cx: &mut Context<Self>) -> bool {
+        self.close_pack(cx);
+        self.close_rename_many(cx);
+        self.close_rebuilt(cx);
         let open = self.panels.properties.take().is_some();
         if open {
             cx.notify();
         }
         open
+    }
+
+    pub(super) fn close_pack(&mut self, cx: &mut Context<Self>) {
+        if self.panels.pack.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn packing(&self) -> bool {
+        self.panels.pack.is_some()
+    }
+
+    /// The line of the name in the "Compress" panel.
+    pub(super) fn pack_line(&self) -> Option<&Line> {
+        self.panels.pack.as_ref().map(|open| &open.form.line)
+    }
+
+    pub(super) fn edit_pack(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Line),
+    ) {
+        let open = self.panels.pack.as_mut();
+        if let Some(open) = open.filter(|open| open.form.spot == pack::Spot::Name) {
+            change(&mut open.form.line);
+            window.notify_text_input_changed(&self.focus);
+            cx.notify();
+        }
+    }
+
+    /// The picked items a panel is about; none in the Trash.
+    fn panel_picks(&self) -> Vec<Picked> {
+        if self.in_trash() {
+            Vec::new()
+        } else if self.showing_results() {
+            let hit = self.search.selected();
+            hit.map(|hit| Picked {
+                path: hit.path.clone(),
+                is_dir: hit.row.is_dir,
+            })
+            .into_iter()
+            .collect()
+        } else {
+            self.selected_files()
+        }
+    }
+
+    pub(super) fn open_pack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.choosing() {
+            return;
+        }
+        let picked = self.panel_picks();
+        let is_dir = picked.first().is_some_and(|item| item.is_dir);
+        let paths = picked.into_iter().map(|item| item.path).collect();
+        let Some(form) = pack::Form::new(paths, is_dir) else {
+            return;
+        };
+        self.close_properties(cx);
+        self.close_settings(cx);
+        self.drop_question(cx);
+        self.end_rename(window, cx);
+        self.panels.selections += 1;
+        self.panels.pack = Some(Packing {
+            form,
+            asked: self.panels.selections,
+            visit: self.tabs.active().visit(),
+            changes: self.changes,
+            stale: true,
+            reading: false,
+            stop: Arc::default(),
+        });
+        window.focus(&self.focus, cx);
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    /// Closes the panel once the view or the selection has moved on, and
+    /// reads the sizes and names it tells of, off the UI thread.
+    pub(super) fn sync_pack(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &self.panels.pack else {
+            return;
+        };
+        let mut picked: Vec<PathBuf> = self.panel_picks().into_iter().map(|i| i.path).collect();
+        picked.sort();
+        let mut shown = open.form.paths.clone();
+        shown.sort();
+        // A list being read again has nothing picked for a moment.
+        if self.choosing()
+            || self.in_trash()
+            || open.visit != self.tabs.active().visit()
+            || (!picked.is_empty() && picked != shown)
+        {
+            return self.close_pack(cx);
+        }
+        let changes = self.changes;
+        let Some(open) = &mut self.panels.pack else {
+            return;
+        };
+        if open.reading || !(open.stale || open.changes != changes) {
+            return;
+        }
+        (open.stale, open.reading, open.changes) = (false, true, changes);
+        let (asked, paths, stop) = (open.asked, open.form.paths.clone(), open.stop.clone());
+        let read = cx.background_spawn(async move { pack::look(&paths, &stop) });
+        cx.spawn(async move |this, cx| {
+            let seen = read.await;
+            this.update(cx, |this, cx| {
+                let open = this.panels.pack.as_mut();
+                // The view has moved on.
+                let Some(open) = open.filter(|open| open.asked == asked) else {
+                    return;
+                };
+                open.form.seen = Some(seen);
+                open.reading = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn pick_kind(&mut self, kind: pack::Kind, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.panels.pack {
+            open.form.kind = kind;
+            cx.notify();
+        }
+    }
+
+    /// "Compress": nothing while the message says why not.
+    fn press_pack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.panels.pack else {
+            return;
+        };
+        let (true, Some(archive)) = (open.form.message().1, open.form.archive()) else {
+            return;
+        };
+        let (sources, kind) = (open.form.paths.clone(), open.form.kind);
+        self.close_pack(cx);
+        let lane = jobs::drive_of(&archive, self.files.mounts());
+        let title = format!("Compressing {}", folder_name(&archive));
+        self.queue(
+            lane,
+            title,
+            None,
+            false,
+            window,
+            cx,
+            move |history, control| jobs::pack(history, &sources, &archive, kind, control),
+        );
+    }
+
+    /// A key while the panel is open. Returns false for plain typing.
+    pub(super) fn pack_key(
+        &mut self,
+        key: &str,
+        held: Modifiers,
+        repeated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if held.alt || held.platform {
+            return false;
+        }
+        let (word, extend) = (held.control, held.shift);
+        let press = self.panels.pack.as_ref();
+        let press = press.and_then(|open| open.form.press(key));
+        match (held.control, key) {
+            (false, "escape") => self.close_pack(cx),
+            (false, "enter" | "space") if press.is_some() => match press.filter(|_| !repeated) {
+                Some(pack::Press::Kind(kind)) => self.pick_kind(kind, cx),
+                Some(pack::Press::Cancel) => self.close_pack(cx),
+                Some(pack::Press::Compress) => self.press_pack(window, cx),
+                None => {}
+            },
+            (false, "tab") => {
+                if let Some(open) = &mut self.panels.pack {
+                    open.form.tab(if extend { -1 } else { 1 });
+                    cx.notify();
+                }
+            }
+            (_, "left") => self.edit_pack(window, cx, |line| line.left(word, extend)),
+            (_, "right") => self.edit_pack(window, cx, |line| line.right(word, extend)),
+            (false, "home") => self.edit_pack(window, cx, |line| line.home(extend)),
+            (false, "end") => self.edit_pack(window, cx, |line| line.end(extend)),
+            (_, "backspace") => self.edit_pack(window, cx, |line| line.backspace(word)),
+            (_, "delete") => self.edit_pack(window, cx, |line| line.delete(word)),
+            (true, "a") => self.edit_pack(window, cx, Line::select_all),
+            (true, "v") => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.edit_pack(window, cx, |line| line.insert(&text));
+                }
+            }
+            (true, "c" | "x") => {
+                let Some(line) = self.pack_line() else {
+                    return true;
+                };
+                let selected = line.selection();
+                if !selected.is_empty() {
+                    let text = line.text()[selected].to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if key == "x" {
+                        self.edit_pack(window, cx, |line| line.insert(""));
+                    }
+                }
+            }
+            // Any other command waits until the panel is closed.
+            _ => return super::command(key, held.control, held.alt, held.shift).is_some(),
+        }
+        true
+    }
+
+    /// The "Compress" panel over the stage.
+    pub(super) fn pack_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let form = &self.panels.pack.as_ref()?.form;
+        let dim = rgb(theme::now().dim);
+        let (message, ready) = form.message();
+        let row = |name: &'static str| {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(ROW_GAP))
+                .child(
+                    div()
+                        .w(px(FACT_NAME))
+                        .flex_shrink_0()
+                        .text_color(dim)
+                        .child(name),
+                )
+        };
+        let named = form.spot == pack::Spot::Name;
+        let kinds = [
+            ("pack-zip", "ZIP", pack::Kind::Zip, pack::Spot::Zip),
+            (
+                "pack-zst",
+                "TAR.ZST",
+                pack::Kind::TarZst,
+                pack::Spot::TarZst,
+            ),
+        ]
+        .map(|(id, label, kind, spot)| {
+            ringed(button(id, label, form.kind == kind), form.spot == spot)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_kind(kind, cx)))
+        });
+        let items = form
+            .paths
+            .iter()
+            .take(PACK_SHOWN)
+            .enumerate()
+            .map(|(ix, path)| {
+                let size = form.seen.as_ref().and_then(|seen| seen.sizes.get(ix));
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .gap(px(ROW_GAP))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(plain(&folder_name(path))),
+                    )
+                    .children(size.map(|&bytes| {
+                        div()
+                            .flex_shrink_0()
+                            .text_color(dim)
+                            .child(listing::format_size(bytes))
+                    }))
+            });
+        let more = form.paths.len().saturating_sub(PACK_SHOWN);
+        let cancel = button("pack-cancel", "Cancel", false);
+        let cancel = ringed(cancel, form.spot == pack::Spot::Cancel)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_pack(cx)));
+        let compress = button("pack-compress", "Compress", ready);
+        let compress = ringed(compress, form.spot == pack::Spot::Go)
+            .when(!ready, |d| d.text_color(dim))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press_pack(window, cx)));
+        Some(
+            div()
+                .id("pack")
+                .absolute()
+                .inset_0()
+                // Nothing below is clicked or scrolled through it.
+                .occlude()
+                .overflow_y_scroll()
+                .p(px(24.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .bg(rgb(theme::now().background))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::BOLD)
+                        .child(plain(&form.title())),
+                )
+                .child(
+                    row("Name").child(
+                        div()
+                            .id("pack-name")
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .h(px(36.))
+                            .border_b_2()
+                            .border_color(if named { rgb(theme::now().accent) } else { dim })
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if let Some(open) = &mut this.panels.pack {
+                                    open.form.spot = pack::Spot::Name;
+                                    cx.notify();
+                                }
+                            }))
+                            // The caret shows only where typing goes.
+                            .child(if named {
+                                line_field(&form.line).into_any_element()
+                            } else {
+                                div()
+                                    .truncate()
+                                    .child(form.line.text().to_string())
+                                    .into_any_element()
+                            }),
+                    ),
+                )
+                .child(row("Kind").children(kinds))
+                .child(row("").child(div().flex_1().text_color(dim).child(form.kind.note())))
+                .children(items)
+                .when(more > 0, |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(dim)
+                            .child(format!("and {} more", listing::group(more))),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(ROW_GAP))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(dim)
+                                .child(plain(&message)),
+                        )
+                        .child(cancel)
+                        .child(compress),
+                ),
+        )
+    }
+
+    pub(super) fn rebuilding(&self) -> bool {
+        self.panels.rebuilt.is_some()
+    }
+
+    pub(super) fn close_rebuilt(&mut self, cx: &mut Context<Self>) {
+        if self.panels.rebuilt.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// "66.1 GB can be rebuilt…": the panel, on what the count has found.
+    pub(super) fn open_rebuilt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.choosing() {
+            return;
+        }
+        let items = self.rebuilt_here();
+        if items.is_empty() {
+            return;
+        }
+        self.close_properties(cx);
+        self.close_settings(cx);
+        self.drop_question(cx);
+        self.end_rename(window, cx);
+        self.panels.rebuilt = Some(RebuiltView {
+            folder: self.tabs.active().path().to_path_buf(),
+            panel: sizes::Panel::open(&items, seconds() as i64),
+            scroll: ScrollHandle::new(),
+        });
+        cx.notify();
+    }
+
+    /// Closes the panel once the view or the folder on show has moved on.
+    pub(super) fn sync_rebuilt(&mut self, cx: &mut Context<Self>) {
+        let moved = self
+            .panels
+            .rebuilt
+            .as_ref()
+            .is_some_and(|open| !self.mapped() || open.folder != self.tabs.active().path());
+        if moved {
+            self.close_rebuilt(cx);
+        }
+    }
+
+    fn flip_rebuilt(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.panels.rebuilt {
+            open.panel.flip(ix);
+            cx.notify();
+        }
+    }
+
+    /// A key while the panel is open. False lets a command through.
+    pub(super) fn rebuild_key(
+        &mut self,
+        key: &str,
+        held: Modifiers,
+        repeated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let combined = held.control || held.alt || held.platform;
+        let Some(open) = &mut self.panels.rebuilt else {
+            return false;
+        };
+        let press = if key == "tab" && held.shift && !combined && !repeated {
+            open.panel.tab(-1);
+            sizes::Press::Nothing
+        } else {
+            open.panel.key(key, combined, repeated)
+        };
+        if let sizes::Spot::Row(ix) = open.panel.spot() {
+            open.scroll.scroll_to_item(ix);
+        }
+        match press {
+            sizes::Press::Pass => return false,
+            sizes::Press::Nothing => cx.notify(),
+            sizes::Press::Close => self.close_rebuilt(cx),
+            sizes::Press::Trash => self.press_rebuilt(window, cx),
+        }
+        true
+    }
+
+    /// "Move to Trash": the picked folders, each looked at once more on the
+    /// step's thread, as one step that one undo brings back.
+    fn press_rebuilt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.panels.rebuilt else {
+            return;
+        };
+        let picked = open.panel.picked();
+        let Some(first) = picked.first() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = picked.iter().map(|item| item.path.clone()).collect();
+        let lane = jobs::drive_of(&first.path, self.files.mounts());
+        let title = format!("Moving {} to the Trash", item_count(picked.len()));
+        self.close_rebuilt(cx);
+        self.note_trashing(&paths);
+        let home = super::sizes::home();
+        self.queue(
+            lane,
+            title,
+            None,
+            false,
+            window,
+            cx,
+            move |history, control| match Trash::from_env() {
+                Ok(trash) => {
+                    jobs::trash_rebuilt(history, &picked, home.as_deref(), &trash, control)
+                }
+                Err(error) => Done::told(format!("The Trash is not there: {error}")),
+            },
+        );
+    }
+
+    /// The "Can be rebuilt" panel, over the stage.
+    pub(super) fn rebuild_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let open = self.panels.rebuilt.as_ref()?;
+        let panel = &open.panel;
+        let theme = theme::now();
+        let dim = rgb(theme.dim);
+        let home = super::sizes::home();
+        let box_of = |picked: bool| {
+            let frame = div()
+                .flex_shrink_0()
+                .w(px(20.))
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_2()
+                .border_color(rgb(if picked { theme.accent } else { theme.dim }))
+                .bg(rgb(if picked {
+                    theme.accent
+                } else {
+                    theme.background
+                }));
+            if picked {
+                frame.child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme.on_accent))
+                        .child("✓"),
+                )
+            } else {
+                frame
+            }
+        };
+        let rows = panel.rows().iter().enumerate().map(|(ix, row)| {
+            let path = &row.folder.path;
+            let parent = path.parent().unwrap_or(Path::new("/"));
+            let above = parent.parent().unwrap_or(Path::new("/"));
+            let place = sizes::place_text(above, home.as_deref());
+            let where_it_is = if row.changed {
+                format!("in {place} · changed just now")
+            } else {
+                format!("in {place}")
+            };
+            let name = format!("{} / {}", folder_name(parent), folder_name(path));
+            div()
+                .id(("rebuilt-row", ix))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(rgb(theme.line))
+                .when(panel.spot() == sizes::Spot::Row(ix), |d| {
+                    d.bg(rgb(theme.selected))
+                })
+                .hover(|d| d.bg(rgb(theme.raised)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.flip_rebuilt(ix, cx)))
+                .child(box_of(row.picked))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .truncate()
+                                .child(plain(&name)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(dim)
+                                .truncate()
+                                .child(plain(&where_it_is)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(dim)
+                        .child(listing::format_size(row.folder.bytes)),
+                )
+        });
+        let any = !panel.picked().is_empty();
+        let cancel = ringed(
+            button("rebuilt-cancel", "Cancel", false),
+            panel.spot() == sizes::Spot::Cancel,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_rebuilt(cx)));
+        let go = ringed(
+            button("rebuilt-trash", "Move to Trash", true).when(!any, |d| d.text_color(dim)),
+            panel.spot() == sizes::Spot::Trash,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press_rebuilt(window, cx)));
+        Some(
+            div()
+                .id("rebuilt")
+                .absolute()
+                .inset_0()
+                // Nothing below is clicked or scrolled through it.
+                .occlude()
+                .p(px(24.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .bg(rgb(theme.background))
+                .text_color(rgb(theme.text))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::BOLD)
+                        .child("Can be rebuilt"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(px(560.))
+                        .text_color(dim)
+                        .child(REBUILT_LEAD),
+                )
+                .child(
+                    div()
+                        .id("rebuilt-rows")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&open.scroll)
+                        .flex()
+                        .flex_col()
+                        .border_t_1()
+                        .border_color(rgb(theme.line))
+                        .children(rows),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(ROW_GAP))
+                        .pt(px(12.))
+                        .border_t_1()
+                        .border_color(rgb(theme.line))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(dim)
+                                .child(plain(&panel.foot())),
+                        )
+                        .child(cancel)
+                        .child(go),
+                ),
+        )
+    }
+
+    pub(super) fn renaming(&self) -> bool {
+        self.panels.rename.is_some()
+    }
+
+    /// The line of "Rename"'s field that typing goes to.
+    pub(super) fn rename_many_line(&self) -> Option<&Line> {
+        let open = self.panels.rename.as_ref()?;
+        Some(open.form.line_in_focus())
+    }
+
+    pub(super) fn edit_rename_many(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Line),
+    ) {
+        if let Some(open) = &mut self.panels.rename {
+            open.form.edit(change);
+            window.notify_text_input_changed(&self.focus);
+            cx.notify();
+        }
+    }
+
+    /// F2 with several picked: the panel, for items of one folder.
+    pub(super) fn open_rename_many(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.choosing() {
+            return;
+        }
+        let items = self.panel_picks();
+        let paths: Vec<PathBuf> = items.iter().map(|item| item.path.clone()).collect();
+        let Some(folder) = pack::folder_of(&paths).map(Path::to_path_buf) else {
+            return self.say(rename_many::NOT_ONE_FOLDER, cx);
+        };
+        let picked = rename_picked(&items);
+        if picked.len() < 2 {
+            return;
+        }
+        self.close_properties(cx);
+        self.close_settings(cx);
+        self.drop_question(cx);
+        self.end_rename(window, cx);
+        self.panels.selections += 1;
+        let (visit, revision) = {
+            let tab = self.tabs.active();
+            (tab.visit(), tab.revision())
+        };
+        self.panels.rename = Some(Renaming {
+            form: rename_many::Form::new(picked),
+            folder,
+            asked: self.panels.selections,
+            visit,
+            changes: self.changes,
+            revision,
+            stale: true,
+            reading: false,
+            scroll: UniformListScrollHandle::new(),
+        });
+        window.focus(&self.focus, cx);
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    pub(super) fn close_rename_many(&mut self, cx: &mut Context<Self>) {
+        if self.panels.rename.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Closes the panel once the view has moved on, follows the picks, and
+    /// reads the names in the folder again after a change. The disk is read
+    /// off the UI thread.
+    pub(super) fn sync_rename_many(&mut self, cx: &mut Context<Self>) {
+        if self.panels.rename.is_none() {
+            return;
+        }
+        /// What the panel does next, with the borrow of it let go.
+        enum Next {
+            Close,
+            Wait,
+            Read {
+                asked: u64,
+                folder: PathBuf,
+                names: Vec<std::ffi::OsString>,
+            },
+        }
+        let items = self.panel_picks();
+        let picked = rename_picked(&items);
+        let paths: Vec<PathBuf> = items.iter().map(|item| item.path.clone()).collect();
+        let folder = pack::folder_of(&paths).map(Path::to_path_buf);
+        let moving = self.choosing() || self.in_trash();
+        let (visit, revision) = {
+            let tab = self.tabs.active();
+            (tab.visit(), tab.revision())
+        };
+        let changes = self.changes;
+        let next = {
+            let Some(open) = &mut self.panels.rename else {
+                return;
+            };
+            let stale = open.stale || (open.changes, open.revision) != (changes, revision);
+            if moving || open.visit != visit {
+                Next::Close
+            } else if picked.is_empty() {
+                // A list being read again has nothing picked for a moment.
+                Next::Wait
+            } else if picked.len() < 2 || folder.as_deref() != Some(open.folder.as_path()) {
+                Next::Close
+            } else {
+                let mut read = stale;
+                if open.form.picked() != picked.as_slice() {
+                    // What was read of the old picks says nothing of these.
+                    self.panels.selections += 1;
+                    open.form.pick(picked);
+                    open.asked = self.panels.selections;
+                    open.stale = true;
+                    open.reading = false;
+                    read = true;
+                }
+                if open.reading || !read {
+                    Next::Wait
+                } else {
+                    (open.stale, open.reading, open.changes, open.revision) =
+                        (false, true, changes, revision);
+                    Next::Read {
+                        asked: open.asked,
+                        folder: open.folder.clone(),
+                        names: open.form.names(),
+                    }
+                }
+            }
+        };
+        match next {
+            Next::Close => self.close_rename_many(cx),
+            Next::Wait => {}
+            Next::Read {
+                asked,
+                folder,
+                names,
+            } => {
+                let read = cx.background_spawn(async move { rename_many::look(&folder, &names) });
+                cx.spawn(async move |this, cx| {
+                    let seen = read.await;
+                    this.update(cx, |this, cx| {
+                        let open = this.panels.rename.as_mut();
+                        // The panel has moved on.
+                        let Some(open) = open.filter(|open| open.asked == asked) else {
+                            return;
+                        };
+                        open.form.seen(seen);
+                        open.reading = false;
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// A click on one of the panel's fields puts the keyboard in it.
+    fn focus_field(
+        &mut self,
+        field: rename_many::Field,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(open) = &mut self.panels.rename {
+            open.form.set_focus(field);
+            window.notify_text_input_changed(&self.focus);
+            cx.notify();
+        }
+    }
+
+    fn pick_how(&mut self, how: rename_many::How, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.panels.rename {
+            open.form.set_how(how);
+            cx.notify();
+        }
+    }
+
+    /// "Rename": nothing while the foot's message says why not.
+    fn press_rename_many(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.panels.rename else {
+            return;
+        };
+        let foot = open.form.foot();
+        let pairs = open.form.pairs();
+        if !foot.ready || pairs.is_empty() {
+            return;
+        }
+        let folder = open.folder.clone();
+        let title = format!("Renaming {}", item_count(pairs.len()));
+        self.close_rename_many(cx);
+        let lane = jobs::drive_of(&folder, self.files.mounts());
+        self.queue(
+            lane,
+            title,
+            None,
+            false,
+            window,
+            cx,
+            move |history, control| jobs::rename_many(history, &folder, pairs, control),
+        );
+    }
+
+    /// A key while the "Rename" panel is open; false is plain typing.
+    pub(super) fn rename_many_key(
+        &mut self,
+        key: &str,
+        held: Modifiers,
+        repeated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if held.alt || held.platform {
+            return false;
+        }
+        let (word, extend) = (held.control, held.shift);
+        let press = self.panels.rename.as_ref();
+        let press = press.and_then(|open| open.form.press(key));
+        match (held.control, key) {
+            (false, "escape") => self.close_rename_many(cx),
+            (false, "enter" | "space") if press.is_some() => match press.filter(|_| !repeated) {
+                Some(rename_many::Press::How(how)) => self.pick_how(how, cx),
+                Some(rename_many::Press::Cancel) => self.close_rename_many(cx),
+                Some(rename_many::Press::Rename) => self.press_rename_many(window, cx),
+                None => {}
+            },
+            (false, "tab") => {
+                if let Some(open) = &mut self.panels.rename {
+                    open.form.tab(if extend { -1 } else { 1 });
+                    window.notify_text_input_changed(&self.focus);
+                    cx.notify();
+                }
+            }
+            (_, "left") => self.edit_rename_many(window, cx, |line| line.left(word, extend)),
+            (_, "right") => self.edit_rename_many(window, cx, |line| line.right(word, extend)),
+            (_, "home") => self.edit_rename_many(window, cx, |line| line.home(extend)),
+            (_, "end") => self.edit_rename_many(window, cx, |line| line.end(extend)),
+            (_, "backspace") => self.edit_rename_many(window, cx, |line| {
+                line.backspace(word);
+            }),
+            (_, "delete") => self.edit_rename_many(window, cx, |line| line.delete(word)),
+            (true, "a") => self.edit_rename_many(window, cx, |line| line.select_all()),
+            (true, "c" | "x") => {
+                let Some(line) = self.rename_many_line() else {
+                    return true;
+                };
+                let selected = line.selection();
+                if !selected.is_empty() {
+                    let text = line.text()[selected].to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if key == "x" {
+                        self.edit_rename_many(window, cx, |line| line.insert(""));
+                    }
+                }
+            }
+            (true, "v") => {
+                let text = cx.read_from_clipboard().and_then(|item| item.text());
+                if let Some(text) = text {
+                    self.edit_rename_many(window, cx, |line| {
+                        line.insert(&text);
+                    });
+                }
+            }
+            _ => return super::command(key, held.control, held.alt, held.shift).is_some(),
+        }
+        true
+    }
+
+    pub(super) fn rename_many_view(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let open = self.panels.rename.as_ref()?;
+        let form = &open.form;
+        let dim = rgb(theme::now().dim);
+        let row = |name: &'static str| {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(ROW_GAP))
+                .child(
+                    div()
+                        .w(px(FACT_NAME))
+                        .flex_shrink_0()
+                        .text_color(dim)
+                        .child(name),
+                )
+        };
+        let hows = [
+            (
+                "rename-change",
+                "Change the names",
+                rename_many::How::Change,
+            ),
+            (
+                "rename-number",
+                "New name and number",
+                rename_many::How::Number,
+            ),
+        ]
+        .map(|(id, label, how)| {
+            let focused = form.spot() == rename_many::Spot::How(how);
+            ringed(button(id, label, form.how() == how), focused)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_how(how, cx)))
+        });
+        let fields: Vec<gpui::Div> = form
+            .fields()
+            .iter()
+            .map(|&field| rename_field(cx, form, field))
+            .collect();
+        let header = div()
+            .flex_shrink_0()
+            .flex()
+            .gap(px(ROW_GAP))
+            .pl(px(ROW_LEFT))
+            .pr(px(ROW_RIGHT))
+            .text_size(px(12.))
+            .text_color(dim)
+            .child(div().flex_1().min_w_0().child("Now"))
+            .child(div().flex_1().min_w_0().child("New name"));
+        let table = uniform_list(
+            "rename-rows",
+            form.rows().len(),
+            cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, _| {
+                let Some(open) = &this.panels.rename else {
+                    return Vec::new();
+                };
+                let rows = open.form.rows();
+                range
+                    .filter_map(|ix| {
+                        let row = rows.get(ix)?;
+                        let (dim, tint) = (rgb(theme::now().dim), rgb(theme::now().selected));
+                        let new = div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .when(row.bad.is_some(), |d| d.bg(tint))
+                            .child(
+                                div()
+                                    .flex()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .when(row.differs, |d| d.text_color(rgb(theme::now().text)))
+                                    .when(!row.differs, |d| d.text_color(dim))
+                                    .children(row.parts().into_iter().map(|(text, changed)| {
+                                        div()
+                                            .flex_shrink_0()
+                                            .when(changed, |d| d.bg(tint))
+                                            .child(text.to_string())
+                                    })),
+                            )
+                            .when(row.bad.is_some(), |d| {
+                                d.child(div().text_size(px(12.)).truncate().child(
+                                    row.bad.as_ref().map(|why| why.said()).unwrap_or_default(),
+                                ))
+                            });
+                        Some(
+                            div()
+                                .id(("rename-row", ix))
+                                .h(px(RENAME_ROW))
+                                .w_full()
+                                .flex()
+                                .items_start()
+                                .gap(px(ROW_GAP))
+                                .pl(px(ROW_LEFT))
+                                .pr(px(ROW_RIGHT))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .pt(px(4.))
+                                        .text_color(dim)
+                                        .child(row.now.clone()),
+                                )
+                                .child(div().flex_1().min_w_0().pt(px(4.)).child(new)),
+                        )
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&open.scroll)
+        .flex_1()
+        .min_h_0()
+        .w_full();
+        let foot = form.foot();
+        let cancel = button("rename-cancel", "Cancel", false);
+        let cancel = ringed(cancel, form.spot() == rename_many::Spot::Cancel)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_rename_many(cx)));
+        let rename = button("rename-go", foot.button.clone(), foot.ready);
+        let rename = ringed(rename, form.spot() == rename_many::Spot::Go)
+            .when(!foot.ready, |d| d.text_color(dim))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.press_rename_many(window, cx);
+            }));
+        Some(
+            div()
+                .id("rename")
+                .absolute()
+                .inset_0()
+                // Nothing below is clicked or scrolled through it.
+                .occlude()
+                .overflow_hidden()
+                .p(px(24.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .bg(rgb(theme::now().background))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::BOLD)
+                        .child(plain(&form.title())),
+                )
+                .child(row("How").children(hows))
+                .children(fields)
+                .when(form.how() == rename_many::How::Number, |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .gap(px(ROW_GAP))
+                            .child(div().w(px(FACT_NAME)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .text_color(dim)
+                                    .child(NUMBER_NOTE),
+                            ),
+                    )
+                })
+                .child(header)
+                .child(table)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(ROW_GAP))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(dim)
+                                .child(plain(&foot.said)),
+                        )
+                        .child(cancel)
+                        .child(rename),
+                ),
+        )
     }
 
     pub(super) fn properties_open(&self) -> bool {

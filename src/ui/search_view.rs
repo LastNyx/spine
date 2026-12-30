@@ -519,10 +519,13 @@ impl Shell {
         true
     }
 
-    /// The line that typing goes to: a name being changed, else the title.
+    /// The line that typing goes to: a field of the "Rename" panel, the name
+    /// of a new archive, a name being changed, else the title.
     fn typed(&self) -> &Line {
         let rename = self.files.rename.as_ref();
-        rename.map_or(&self.search.line, |rename| &rename.line)
+        self.rename_many_line()
+            .or_else(|| self.pack_line())
+            .unwrap_or_else(|| rename.map_or(&self.search.line, |rename| &rename.line))
     }
 
     /// Lets input methods and plain typing reach the title.
@@ -982,9 +985,15 @@ impl EntityInputHandler for Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match &mut self.files.rename {
-            Some(rename) => rename.line.select(range),
-            None => self.search.line.select(range),
+        if self.renaming() {
+            self.edit_rename_many(window, cx, |line| line.select(range));
+        } else if self.packing() {
+            self.edit_pack(window, cx, |line| line.select(range));
+        } else {
+            match &mut self.files.rename {
+                Some(rename) => rename.line.select(range),
+                None => self.search.line.select(range),
+            }
         }
         window.notify_text_selection_changed(&self.focus);
         cx.notify();
@@ -995,7 +1004,13 @@ impl EntityInputHandler for Shell {
         line.marked().map(|marked| line.to_utf16(marked))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming() {
+            return self.edit_rename_many(window, cx, Line::unmark);
+        }
+        if self.packing() {
+            return self.edit_pack(window, cx, Line::unmark);
+        }
         match &mut self.files.rename {
             Some(rename) => rename.line.unmark(),
             None => self.search.line.unmark(),
@@ -1014,6 +1029,12 @@ impl EntityInputHandler for Shell {
         if self.choosing() || self.in_trash() || self.menu.is_some() {
             return;
         }
+        if self.renaming() {
+            return self.edit_rename_many(window, cx, |line| line.replace(range, text));
+        }
+        if self.packing() {
+            return self.edit_pack(window, cx, |line| line.replace(range, text));
+        }
         if self.files.rename.is_some() {
             return self.edit_name(window, cx, |line| line.replace(range, text));
         }
@@ -1030,6 +1051,12 @@ impl EntityInputHandler for Shell {
     ) {
         if self.choosing() || self.in_trash() || self.menu.is_some() {
             return;
+        }
+        if self.renaming() {
+            return self.edit_rename_many(window, cx, |line| line.mark(range, text, selected));
+        }
+        if self.packing() {
+            return self.edit_pack(window, cx, |line| line.mark(range, text, selected));
         }
         if self.files.rename.is_some() {
             return self.edit_name(window, cx, |line| line.mark(range, text, selected));

@@ -198,11 +198,43 @@ fn refusal(refusal: dnd::Refusal) -> &'static str {
     }
 }
 
+/// A typed line with its selection and caret.
+pub(super) fn line_field(line: &Line) -> gpui::Div {
+    let (text, selection) = (line.text(), line.selection());
+    let caret = || {
+        div()
+            .w(px(1.))
+            .h(px(18.))
+            .flex_shrink_0()
+            .bg(rgb(theme::now().accent))
+    };
+    let part = |text: &str| div().flex_shrink_0().child(text.to_string());
+    let at_start = line.cursor() == selection.start;
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .flex()
+        .items_center()
+        .px(px(3.))
+        .bg(rgb(theme::now().background))
+        .text_color(rgb(theme::now().text))
+        // A long name keeps the caret in sight.
+        .when(line.cursor() > 40, |d| d.justify_end())
+        .child(part(&text[..selection.start]))
+        .when(at_start, |d| d.child(caret()))
+        .child(part(&text[selection.clone()]).bg(rgb(theme::now().selected)))
+        .when(!at_start, |d| d.child(caret()))
+        .child(part(&text[selection.end..]))
+}
+
 pub(super) fn button(
     id: impl Into<SharedString>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     on: bool,
 ) -> Stateful<gpui::Div> {
+    let label: SharedString = label.into();
     div()
         .id(gpui::ElementId::Name(id.into()))
         .flex_shrink_0()
@@ -576,6 +608,7 @@ impl Shell {
         } = step;
         self.files.shelf.gone(&done.gone);
         self.forget(&done.touched, window, cx);
+        self.say_freed(&done.gone, cx);
         // A move that waits for answers keeps the shelf until it has them.
         let cut = match (cut, done.ask.is_some()) {
             (Some(held), false) if held.from.is_some() => {
@@ -695,11 +728,14 @@ impl Shell {
         }
     }
 
-    /// F2: the name of the row the keyboard is on, without its extension
-    /// selected.
+    /// F2: the panel for several picked items, or the name of the row the
+    /// keyboard is on, without its extension selected.
     pub(super) fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.may_edit() {
             return;
+        }
+        if self.tabs.active().several() {
+            return self.open_rename_many(window, cx);
         }
         let tab = self.tabs.active();
         let row: Option<&Row> = tab.cursor().and_then(|ix| {
@@ -710,6 +746,12 @@ impl Shell {
             return;
         };
         let (old, is_dir) = (row.file_name().to_os_string(), row.is_dir);
+        // No field is typed into that is not on screen.
+        if self.mapped() && !self.has_tile(&old) {
+            return self.say("Too small to draw here: rename it in the list", cx);
+        }
+        self.close_pack(cx);
+        self.close_rename_many(cx);
         // The field is in the list.
         self.leave_wide(cx);
         let tab = self.tabs.active();
@@ -834,36 +876,7 @@ impl Shell {
             .rename
             .as_ref()
             .filter(|rename| rename.old == name && rename.dir == self.tabs.active().path())?;
-        let line = &rename.line;
-        let (text, selection) = (line.text(), line.selection());
-        let caret = || {
-            div()
-                .w(px(1.))
-                .h(px(18.))
-                .flex_shrink_0()
-                .bg(rgb(theme::now().accent))
-        };
-        let part = |text: &str| div().flex_shrink_0().child(text.to_string());
-        let at_start = line.cursor() == selection.start;
-        Some(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .flex()
-                .items_center()
-                .px(px(3.))
-                .bg(rgb(theme::now().background))
-                .text_color(rgb(theme::now().text))
-                // A long name keeps the caret in sight.
-                .when(line.cursor() > 40, |d| d.justify_end())
-                .child(part(&text[..selection.start]))
-                .when(at_start, |d| d.child(caret()))
-                .child(part(&text[selection.clone()]).bg(rgb(theme::now().selected)))
-                .when(!at_start, |d| d.child(caret()))
-                .child(part(&text[selection.end..])),
-        )
+        Some(line_field(&rename.line))
     }
 
     /// Ctrl+Shift+N: a folder, then its name.
@@ -908,6 +921,7 @@ impl Shell {
         let Some(first) = paths.first() else {
             return;
         };
+        self.note_trashing(&paths);
         let lane = jobs::drive_of(first, &self.files.mounts);
         let title = format!("Moving {} to the Trash", count_of(&paths));
         self.queue(
@@ -925,6 +939,41 @@ impl Shell {
                 },
             },
         );
+    }
+
+    /// Extracts `paths` beside themselves, each archive a step of its own so
+    /// that each can be undone on its own.
+    pub(super) fn unpack_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(first) = paths.first() else {
+            return;
+        };
+        let lane = jobs::drive_of(first, &self.files.mounts);
+        for path in paths {
+            let title = format!(
+                "Extracting {}",
+                folder_name(path).replace(char::is_control, " ")
+            );
+            self.queue(lane.clone(), title, None, false, window, cx, {
+                let path = path.clone();
+                move |history, control| jobs::unpack(history, &path, control)
+            });
+        }
+    }
+
+    /// Extracts the archive on the stage beside itself.
+    pub(super) fn extract_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.archive_button_shown() {
+            return;
+        }
+        let Some(path) = self.stage.archived().map(|(file, _)| file.path.clone()) else {
+            return;
+        };
+        self.unpack_paths(&[path], window, cx);
     }
 
     /// Reads the mount table, off the UI thread.

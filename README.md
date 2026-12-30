@@ -43,11 +43,23 @@ Most file managers give the right half of the window to a small thumbnail and a 
 
 It also shows SVG, the contents of archives without unpacking them, text and code, and the title and artist of sound files.
 
+An archive shows what it holds as a treemap. Above it are its name, `31 MB packed, 74 MB unpacked.` (the unpacked part only when the whole listing was read) and an accent **Extract here** button; Tab reaches the button and Space or Enter presses it.
+
 ## The grid
 
 **List** and **Grid**, at the right of the breadcrumbs, or Ctrl+1 and Ctrl+2, show the files as rows or as tiles. The choice is remembered for the folder on show and everything below it, until another is made there. A tile shows the picture, the video or the first page of a PDF, the first lines of a text, what is in a folder, or else the extension, and below it the name and what the files are sorted by. **Smaller** and **Larger**, or Ctrl and the wheel, go through three sizes: tiles at least 112, 164 or 236 px wide.
 
 The grid takes the preview's place. Space shows the selected file over the whole window and brings the grid back; while Settings or the properties are open, the preview is beside it again. Search results and the Trash stay lists.
+
+## Sizes
+
+**Sizes**, right of List and Grid, or Ctrl+3, draws the folder as a map: the area of a tile is the room it takes on disk. Folders are framed around what is in them, up to four levels. What would be under 26 px goes into one **+N smaller** tile, which opens the list sorted by size; if that would be too small as well, the line above says how many items are too small to draw. It also says how much is here, how much of the drive is free and how many folders could not be read.
+
+The tiles of the folder itself work like rows: click, Ctrl+click, double click or Enter to go in, Backspace out, the menu, Delete and dragging. The arrows go to the next tile in that direction, and Shift adds it to the selection. Hidden files are shown and counted, whatever the setting.
+
+Spine counts the blocks used: a file with several names once, links not followed, nothing on another filesystem: a folder that is on another drive is not drawn, and the line above the map names it or says how many there are. The count is kept in memory only, serves the folders below too, and is made anew after changes in them that Spine sees, or with F5. Sizes belongs to the tab, goes along into other folders and is not remembered. The Trash, search results and archives have none.
+
+The line above the map also says what can be rebuilt, when anything can: **66.1 GB can be rebuilt…** opens the panel of the folders a build or an install makes again, largest first. One is a `node_modules` with a `package.json` and a lock file (npm, Yarn, pnpm or Bun) beside it, or a folder whose `CACHEDIR.TAG` has the standard signature line. Nothing in a Trash is listed, and nothing in or below a dot folder in your home itself, like `~/.cache` or `~/.vscode`, where installed programs keep their things; never by the name `target`, `build` or `dist` alone, and one inside another is listed once. Each row shows its parent and name, where it is and how much room it takes, with a box to pick it. All are picked but those changed in the last hour, which may be in use and say **changed just now**. **Move to Trash** is one step with one undo and nothing is deleted for good; each folder is looked at once more before it goes, and one that is not there, is no longer the same folder or is not rebuildable now stays and is said. Tab and Shift+Tab go round the rows, **Cancel** and **Move to Trash**; Space or Enter ticks a row or presses the button, and Escape keeps.
 
 ## Search is the title
 
@@ -79,7 +91,13 @@ Copy, move, rename, new folder, Trash and permission changes are steps you can u
 
 In the Trash, **Put back** and **Delete for good…** act on the selected items, and **Empty Trash…** on all that is listed; the Delete key and the right-click menu do the same. Spine first asks, with the names and sizes and the focus on **Keep them**. What is deleted for good cannot be undone, and steps of the history that needed it are greyed; undo and redo pass over them without touching a file.
 
-The right-click menu also opens a file with another installed program, copies paths as text, and opens your terminal in a folder.
+The right-click menu also opens a file with another installed program, copies paths as text, and opens your terminal in a folder. When every picked item is an archive, it has **Extract here**, or **Extract N archives here**: never in the Trash, and greyed where the folder cannot be written to. Each archive is a step of its own, so each can be undone on its own, with the same progress and Cancel as other steps. A name already taken gets a number: `name (2).ext` for a file, `folder (2)` for a folder. An archive that leaves entries out says so in the report, as other steps do.
+
+**Compress…** is in the menu of any picked items outside the Trash. It opens a panel with a name (that of the one item without its ending, else of the folder), **ZIP** (opens on every system, Windows too) or **TAR.ZST** (smaller and faster to make, keeps Linux permissions and links), the picked items with their sizes, and **Cancel** and **Compress**. Enter in the name presses Compress and Escape closes. Tab and Shift+Tab go round the name, both kinds, **Cancel** and **Compress**, and Space or Enter presses the button they are on. The archive is made beside the items, which stay. A name that is taken or is no name switches the button off; nothing is ever replaced. Links are stored as links. If a file cannot be read or changes meanwhile, if there is a pipe, socket or device among them, or on Cancel, no archive is kept and the reason is said. Undo removes the archive if it is still the one that was made.
+
+**Rename many** opens with F2 when two or more items are picked, and as **Rename 13 items…** in their menu. One picked item renames in place, as before. **Change the names** replaces text (exact, capitals count, every place before the ending) and adds text in front and at the end; **New name and number** gives each item a name and a number that counts along the list, with as many digits as the last number (`beach-01.jpg`), starting from **First number**. The endings stay, a folder's dot is part of its name, and a dotfile has none. The table shows each name now and the name it would get, the changed parts tinted; a name that cannot be used says why: it is already here, it would be empty, it holds a slash, another of them would get it, or it is not UTF-8. Nothing is renamed until every name works, and one undo brings all the old names back. Enter in a field presses Rename and Escape closes. Tab and Shift+Tab go round the two ways, the fields, **Cancel** and **Rename**, and Space or Enter presses the button they are on. Renamed items are still picked.
+
+**Pin to places** is in the menu of one folder, and of the folder on show. The folder joins the places column, in your order, between the standard folders and the drives; only the most exact place is in bold. Right-click a pin to **Unpin from places** or **Move up** and **Move down**, off at the ends; a click opens it, a middle click opens it in a new tab, and files can be dropped on it. A pin whose folder is gone, or on a drive that is not mounted, stays and is faint, and a click says so. Up to `50` folders can be pinned, each once; the column scrolls and Settings stays at the bottom.
 
 ## Measured
 
@@ -169,7 +187,7 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Any letter, Ctrl+F | search |
 | Up, Down, Home, End, Page Up, Page Down | move through the list, or by rows of tiles, with Shift to select |
 | Left, Right | one tile back or on, in the grid |
-| Ctrl+1, Ctrl+2 | list, grid |
+| Ctrl+1, Ctrl+2, Ctrl+3 | list, grid, sizes |
 | Ctrl and the wheel over the grid | smaller and larger tiles |
 | Enter | open |
 | Ctrl+click, Shift+click, Ctrl+A | select more, select all |
@@ -182,7 +200,7 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Ctrl+H, F5 | hidden files, read again |
 | Ctrl+comma | open and close Settings |
 | Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste; a copy pasted in its own folder is named "name (2).ext"; also to and from other file managers |
-| F2, Ctrl+Shift+N | rename, new folder |
+| F2, Ctrl+Shift+N | rename (many: the Rename panel), new folder |
 | Delete | move to the Trash |
 | Delete, in the Trash | delete the selected items for good, after asking |
 | Alt+Enter, then Alt+Enter or Escape | properties and permissions of the selection, and close them |
@@ -198,7 +216,7 @@ Each tab keeps its own history, selection and scroll position.
 - A list of files from another program's clipboard is pasted only if every entry is a plain file on this PC. It is moved only if the list is marked as cut; in doubt it is copied. What is on the clipboard is never logged.
 - Network and FUSE folders are never read for a preview you did not ask for.
 - Permissions change only for files you own, and never through a link: the file is held open, checked to be the one you looked at, and that one is changed. setuid, setgid and sticky are kept as they are. Undo puts the old permissions back only if nobody has changed them since.
-- Besides the files you tell it to change, Spine writes to `~/.cache/spine` (small previews and the search index, readable by you alone), to `~/.local/state/spine/journal` (a record of each step, removed after 30 days once there is nothing left to tell), to `~/.local/state/spine/theme` (one word, `dark`, `light` or `system`, as last chosen in [Settings](#settings)), to `~/.local/state/spine/hidden` (`show` or `hide`, chosen there too), to `~/.local/state/spine/tabs` (the folder of each open tab and which one is in front, readable by you alone, with `tabs.lock` beside it), to `~/.local/state/spine/views` (the folders you chose List or Grid for and the tile size, readable by you alone, with `views.lock` beside it), to `~/.local/state/spine/folders-before` (the program folders opened in before Spine), to `~/.local/state/spine/update` and the two files of the newest release beside it (see [New versions](#new-versions)) and to `~/.local/state/spine/log` (errors, crashes and steps of the last 10 runs, never sent anywhere). The **Open folders in Spine** button in [Settings](#settings) also rewrites Spine's own menu entry, `spine.desktop`.
+- Besides the files you tell it to change, Spine writes to `~/.cache/spine` (small previews and the search index, readable by you alone), to `~/.local/state/spine/journal` (a record of each step, removed after 30 days once there is nothing left to tell), to `~/.local/state/spine/theme` (one word, `dark`, `light` or `system`, as last chosen in [Settings](#settings)), to `~/.local/state/spine/hidden` (`show` or `hide`, chosen there too), to `~/.local/state/spine/tabs` (the folder of each open tab and which one is in front, readable by you alone, with `tabs.lock` beside it), to `~/.local/state/spine/views` (the folders you chose List or Grid for and the tile size, readable by you alone, with `views.lock` beside it), to `~/.local/state/spine/pins` (the folders pinned to the places column, in your order, readable by you alone, with `pins.lock` beside it), to `~/.local/state/spine/folders-before` (the program folders opened in before Spine), to `~/.local/state/spine/update` and the two files of the newest release beside it (see [New versions](#new-versions)) and to `~/.local/state/spine/log` (errors, crashes and steps of the last 10 runs, never sent anywhere). The **Open folders in Spine** button in [Settings](#settings) also rewrites Spine's own menu entry, `spine.desktop`.
 - If Spine ends in the middle of a step (a crash, a power cut), the next start says which step was cut off, how far it came, where the item it stopped at is now, and which temporary files were left. Nothing is finished, undone or removed by itself. Network and FUSE folders are not looked at.
 - To send a log with a bug report, look through it first: it holds file and folder names.
 
@@ -206,7 +224,7 @@ A test kills the program at random moments during copies, moves, merges and undo
 
 ## Not there yet
 
-Sharing copied or cut files with other programs on X11 or on a desktop without `ext_data_control_v1`, changing the owner, permissions of everything inside a folder, ACLs, network folders, packages.
+Sharing copied or cut files with other programs on X11 or on a desktop without `ext_data_control_v1`, changing the owner, permissions of everything inside a folder, ACLs, network folders, packages, archives with a password, adding to or changing an archive, extracting to another folder, finding duplicates, search inside files.
 
 ## How it is made
 

@@ -14,12 +14,16 @@ use crate::history::label;
 use crate::mosaic::Touched;
 use crate::naming;
 use crate::ops::journal::{self, Unfinished};
+use crate::ops::pack;
 use crate::ops::plan::{Choice, Clash, Mode, plan};
 use crate::ops::purge::Purged;
+use crate::ops::rename_many::{Pair, net};
 use crate::ops::run::{Report, run};
 use crate::ops::trash::{Item, Trash};
 use crate::ops::undo::{History, Left, Undone, Why};
+use crate::ops::unpack;
 use crate::ops::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind, Progress};
+use crate::sizes::{self, Rebuilt};
 
 /// Where a running step is, for the line that shows it.
 #[derive(Debug)]
@@ -310,6 +314,8 @@ fn trouble(problem: &Problem) -> String {
             format!("is in the Trash at {}: {reason}", file.display())
         }
         ProblemKind::ModeKept(why) => format!("keeps its permissions: {why}"),
+        ProblemKind::LeftOut(what) => what.clone(),
+        ProblemKind::NotRenamed(why) => format!("was not renamed: {why}"),
     };
     format!("{} {what}", name_of(&problem.path))
 }
@@ -841,6 +847,38 @@ pub fn rename(history: &Mutex<History>, from: &Path, name: &str, control: &Contr
     }
 }
 
+/// Renames items of `folder` together. What has its new name is to be picked.
+pub fn rename_many(
+    history: &Mutex<History>,
+    folder: &Path,
+    pairs: Vec<Pair>,
+    control: &Control,
+) -> Done {
+    let mut step = Logged::start("rename", pairs.len(), Some(folder), None);
+    let out = step.held(history, |history| {
+        history.rename_many(folder, pairs, control)
+    });
+    step.outcome(&out);
+    step.end();
+    let (mut from, mut to) = (Vec::new(), Vec::new());
+    for change in net(&out.changes) {
+        if let Change::Moved {
+            from: old, path, ..
+        } = change
+        {
+            from.push(old);
+            to.push(path);
+        }
+    }
+    Done {
+        said: said(&out, Vec::new()),
+        touched: touched(&out.changes),
+        gone: gone_from(&from),
+        copies: to,
+        ..Done::default()
+    }
+}
+
 pub fn new_folder(history: &Mutex<History>, folder: &Path, control: &Control) -> Done {
     // Another program may take the name between the look and the making.
     let mut step = Logged::start("new folder", 0, Some(folder), None);
@@ -860,6 +898,72 @@ pub fn new_folder(history: &Mutex<History>, folder: &Path, control: &Control) ->
         };
     }
     Done::default()
+}
+
+/// Unpacks `archive` beside itself, as one step. The history is not held
+/// while it runs, which may be long.
+pub fn unpack(history: &Mutex<History>, archive: &Path, control: &Control) -> Done {
+    let mut step = Logged::start("extract", 1, archive.parent(), None);
+    let journal = match step.held(history, |history| history.start()) {
+        Ok(journal) => journal,
+        Err(error) => {
+            step.error(&error);
+            step.end();
+            return Done::told(error.to_string());
+        }
+    };
+    let out = unpack::unpack(archive, journal, control);
+    step.held(history, |history| {
+        history.record_unpack(archive, &out.changes)
+    });
+    step.outcome(&out);
+    step.end();
+    Done {
+        said: match out.error {
+            // Nothing of it stays, unlike what other steps had done.
+            Some(Error::Cancelled) => Some("Cancelled; nothing was extracted".into()),
+            _ => said(&out, Vec::new()),
+        },
+        touched: touched(&out.changes),
+        made: out.changes.first().map(|change| change.path().into()),
+        ..Done::default()
+    }
+}
+
+/// Packs `sources`, all in one folder, into `archive` beside them, as one
+/// step. The history is not held while it runs, which may be long.
+pub fn pack(
+    history: &Mutex<History>,
+    sources: &[PathBuf],
+    archive: &Path,
+    kind: pack::Kind,
+    control: &Control,
+) -> Done {
+    let mut step = Logged::start("compress", sources.len(), archive.parent(), None);
+    let journal = match step.held(history, |history| history.start()) {
+        Ok(journal) => journal,
+        Err(error) => {
+            step.error(&error);
+            step.end();
+            return Done::told(error.to_string());
+        }
+    };
+    let out = pack::pack(sources, archive, kind, journal, control);
+    step.held(history, |history| {
+        history.record_pack(sources, archive, kind, &out.changes)
+    });
+    step.outcome(&out);
+    step.end();
+    Done {
+        said: match out.error {
+            // Nothing of it stays, unlike what other steps had done.
+            Some(Error::Cancelled) => Some("Cancelled; no archive was made".into()),
+            _ => said(&out, Vec::new()),
+        },
+        touched: touched(&out.changes),
+        made: out.changes.first().map(|change| change.path().into()),
+        ..Done::default()
+    }
 }
 
 /// Switches permission bits on and off, as one step.
@@ -897,6 +1001,47 @@ pub fn trash(
         said: said(&out, Vec::new()),
         touched: touched(&out.changes),
         gone: gone_from(paths),
+        ..Done::default()
+    }
+}
+
+/// Moves the folders a build makes again to the Trash, as one step. Each is
+/// looked at once more first: one that is not there, is no longer the same
+/// folder, or is not rebuildable now stays, and is said.
+pub fn trash_rebuilt(
+    history: &Mutex<History>,
+    items: &[Rebuilt],
+    home: Option<&Path>,
+    trash: &Trash,
+    control: &Control,
+) -> Done {
+    let mut step = Logged::start("trash", items.len(), None, None);
+    let mut paths = Vec::new();
+    let mut left = Vec::new();
+    for item in items {
+        match sizes::still_rebuildable(item, home) {
+            Ok(()) => paths.push(item.path.clone()),
+            Err(why) => {
+                let line = format!("{} {why}", name_of(&item.path));
+                step.problem(&line);
+                left.push(line);
+            }
+        }
+    }
+    if paths.is_empty() {
+        step.end();
+        return Done {
+            said: (!left.is_empty()).then(|| left.join("\n")),
+            ..Done::default()
+        };
+    }
+    let out = step.held(history, |history| history.trash(&paths, trash, control));
+    step.outcome(&out);
+    step.end();
+    Done {
+        said: said(&out, left),
+        touched: touched(&out.changes),
+        gone: gone_from(&paths),
         ..Done::default()
     }
 }
@@ -1633,6 +1778,76 @@ mod tests {
         assert_eq!(done.gone, std::slice::from_ref(&a));
         assert!(!a.exists());
         assert_eq!(history.lock().unwrap().steps().len(), 3);
+    }
+
+    /// The folders a build makes again in `t`, as a fresh count finds them.
+    fn rebuilt(t: &Temp) -> Vec<Rebuilt> {
+        let count = crate::sizes::Count::start(t.0.clone(), None);
+        let start = Instant::now();
+        while !count.done() {
+            assert!(start.elapsed() < Duration::from_secs(60), "never counted");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        count.rebuilds(&t.0)
+    }
+
+    #[test]
+    fn rebuild_trash_is_one_step_and_undo_brings_all_back() {
+        let t = Temp::new();
+        t.file("app/package.json", "{}");
+        t.file("app/yarn.lock", "");
+        t.file("app/node_modules/a.js", "a");
+        t.file(
+            "menu/target/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        t.file("menu/target/debug/object", "object");
+        let history = t.history();
+        let (trash, control) = (t.trash(), Control::default());
+        let items = rebuilt(&t);
+        assert_eq!(items.len(), 2);
+        let done = trash_rebuilt(&history, &items, None, &trash, &control);
+        assert_eq!(done.said, None);
+        assert_eq!(done.gone.len(), 2);
+        assert!(!t.at("app/node_modules").exists());
+        assert!(!t.at("menu/target").exists());
+        assert!(t.at("app/package.json").exists());
+        // One step, and one undo brings both back with what was in them.
+        assert_eq!(history.lock().unwrap().steps().len(), 1);
+        travel(&history, To::Undo, &Answers::new(), &trash, &control);
+        assert_eq!(
+            fs::read_to_string(t.at("app/node_modules/a.js")).unwrap(),
+            "a"
+        );
+        assert_eq!(
+            fs::read_to_string(t.at("menu/target/debug/object")).unwrap(),
+            "object"
+        );
+    }
+
+    #[test]
+    fn rebuild_trash_leaves_one_that_changed_and_says_it() {
+        let t = Temp::new();
+        t.file("app/package.json", "{}");
+        t.file("app/yarn.lock", "");
+        t.file("app/node_modules/a.js", "a");
+        t.file(
+            "menu/target/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        let history = t.history();
+        let (trash, control) = (t.trash(), Control::default());
+        let items = rebuilt(&t);
+        // A new file in target since it was listed.
+        std::thread::sleep(Duration::from_millis(10));
+        t.file("menu/target/new", "new");
+        let done = trash_rebuilt(&history, &items, None, &trash, &control);
+        assert_eq!(
+            done.said.as_deref(),
+            Some("target changed since it was listed")
+        );
+        assert!(t.at("menu/target/new").exists());
+        assert!(!t.at("app/node_modules").exists());
     }
 
     #[test]

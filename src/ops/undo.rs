@@ -21,9 +21,12 @@ use super::fs::{
     plain, remove_moved_source, sync_dir,
 };
 use super::journal::Journal;
+use super::pack::{Kind as PackKind, pack_into};
 use super::plan::{Choice, Clash, Kind, Mode, Plan, Side, plan};
+use super::rename_many::{Pair, net, rename_all};
 use super::run::{Report, run};
 use super::trash::{Item, NAME_MAX, Trash, numbered, put_back, take_out};
+use super::unpack::unpack_into;
 use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
 
 /// Why a change was not taken back.
@@ -141,8 +144,14 @@ impl Renewed {
     /// The steps that hold on to what they are to change.
     fn steps(&self, steps: &mut [Step]) {
         for step in steps {
-            if let Action::Permissions { items, .. } = &mut step.action {
-                items.iter_mut().for_each(|(_, id)| self.renew(id));
+            match &mut step.action {
+                Action::Permissions { items, .. } => {
+                    items.iter_mut().for_each(|(_, id)| self.renew(id));
+                }
+                Action::RenameMany { pairs, .. } => {
+                    pairs.iter_mut().for_each(|pair| self.renew(&mut pair.id));
+                }
+                _ => {}
             }
         }
     }
@@ -202,7 +211,7 @@ fn look(path: &Path) -> Result<Metadata, Why> {
 
 /// Whether `path` still holds what the step left. A folder is the same one
 /// whatever has gone in or out of it.
-fn same(path: &Path, id: Identity) -> Result<Metadata, Why> {
+pub(super) fn same(path: &Path, id: Identity) -> Result<Metadata, Why> {
     let meta = look(path)?;
     let now = Identity::of(&meta);
     let same = if meta.is_dir() {
@@ -629,6 +638,11 @@ pub enum Action {
         from: PathBuf,
         to: PathBuf,
     },
+    /// Items of one folder renamed together.
+    RenameMany {
+        folder: PathBuf,
+        pairs: Vec<Pair>,
+    },
     NewFolder {
         path: PathBuf,
     },
@@ -645,17 +659,28 @@ pub enum Action {
         add: u32,
         remove: u32,
     },
+    /// An archive unpacked beside itself.
+    Unpack {
+        archive: PathBuf,
+    },
+    /// An archive made of items of one folder.
+    Pack {
+        sources: Vec<PathBuf>,
+        archive: PathBuf,
+        kind: PackKind,
+    },
 }
 
 impl Action {
     /// The folder the step works in, as its journal tells it.
     fn folder(&self) -> Option<&Path> {
         match self {
-            Action::Transfer { folder, .. } => Some(folder),
+            Action::Transfer { folder, .. } | Action::RenameMany { folder, .. } => Some(folder),
             Action::Rename { from: path, .. } | Action::NewFolder { path } => Some(parent(path)),
             Action::Trash { paths } => paths.first().map(|path| parent(path)),
             Action::Restore { items } => items.first().map(|(_, original)| parent(original)),
             Action::Permissions { items, .. } => items.first().map(|(path, _)| parent(path)),
+            Action::Unpack { archive } | Action::Pack { archive, .. } => Some(parent(archive)),
         }
     }
 }
@@ -816,7 +841,19 @@ impl Step {
                 add: *add,
                 remove: *remove,
             }),
-            Action::Transfer { .. } | Action::Rename { .. } | Action::NewFolder { .. } => None,
+            Action::RenameMany { folder, pairs } => Some(Action::RenameMany {
+                folder: folder.clone(),
+                pairs: pairs
+                    .iter()
+                    .filter(|pair| !self.is_gone(&folder.join(&pair.to)))
+                    .cloned()
+                    .collect(),
+            }),
+            Action::Transfer { .. }
+            | Action::Rename { .. }
+            | Action::NewFolder { .. }
+            | Action::Unpack { .. }
+            | Action::Pack { .. } => None,
         }
     }
 
@@ -948,6 +985,28 @@ impl History {
         self.push(action, &report.outcome.changes);
     }
 
+    /// Adds what unpacking `archive` made as a new step.
+    pub fn record_unpack(&mut self, archive: &Path, changes: &[Change]) {
+        let archive = plain(archive);
+        self.push(Action::Unpack { archive }, changes);
+    }
+
+    /// Adds the archive packed of `sources` as a new step.
+    pub fn record_pack(
+        &mut self,
+        sources: &[PathBuf],
+        archive: &Path,
+        kind: PackKind,
+        changes: &[Change],
+    ) {
+        let action = Action::Pack {
+            sources: sources.to_vec(),
+            archive: plain(archive),
+            kind,
+        };
+        self.push(action, changes);
+    }
+
     /// Does what needs no plan, recording it.
     fn act(&self, action: &Action, trash: Option<&Trash>, control: &Control) -> Outcome {
         let mut out = Outcome::default();
@@ -960,11 +1019,13 @@ impl History {
         }
         let doing = match action {
             Action::Transfer { .. } => "copy",
-            Action::Rename { .. } => "rename",
+            Action::Rename { .. } | Action::RenameMany { .. } => "rename",
             Action::NewFolder { .. } => "new folder",
             Action::Trash { .. } => "trash",
             Action::Restore { .. } => "put back",
             Action::Permissions { .. } => "permissions",
+            Action::Unpack { .. } => "unpack",
+            Action::Pack { .. } => "pack",
         };
         if let Some(folder) = action.folder() {
             out.begin(doing, folder);
@@ -995,6 +1056,30 @@ impl History {
                 })
             }
             Action::Rename { from, to } => move_into(from, to, control, &mut out),
+            Action::Unpack { archive } => unpack_into(archive, control, &mut out),
+            Action::RenameMany { folder, pairs } => {
+                let (left, done) = rename_all(folder, pairs, true, control, &mut out);
+                for (at, why) in left {
+                    let why = match why {
+                        Why::Taken => "its new name is in use".into(),
+                        Why::Missing => "it is not there any more".into(),
+                        Why::Failed(why) => why,
+                        Why::Changed | Why::NotEmpty | Why::Purged => {
+                            "it changed since it was looked at".into()
+                        }
+                    };
+                    out.problems.push(Problem {
+                        path: folder.join(&pairs[at].from),
+                        kind: ProblemKind::NotRenamed(why),
+                    });
+                }
+                done
+            }
+            Action::Pack {
+                sources,
+                archive,
+                kind,
+            } => pack_into(sources, archive, *kind, control, &mut out),
             Action::NewFolder { path } => new_folder_into(path, control, &mut out),
             Action::Trash { paths } => {
                 let mut first = None;
@@ -1077,6 +1162,29 @@ impl History {
         self.step(Action::Rename { from, to }, None, control)
     }
 
+    /// Gives items of `folder` their new names together, as one step.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn rename_many(&mut self, folder: &Path, pairs: Vec<Pair>, control: &Control) -> Outcome {
+        let folder = plain(folder);
+        let action = Action::RenameMany { folder, pairs };
+        let out = self.act(&action, None, control);
+        // One change an item: the hops and what went back are of the journal.
+        let changes = net(&out.changes);
+        let Action::RenameMany { folder, mut pairs } = action else {
+            return out;
+        };
+        let renamed: HashSet<&Path> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Moved { from, .. } => Some(from.as_path()),
+                _ => None,
+            })
+            .collect();
+        pairs.retain(|pair| renamed.contains(folder.join(&pair.from).as_path()));
+        self.push(Action::RenameMany { folder, pairs }, &changes);
+        out
+    }
+
     pub fn new_folder(&mut self, path: &Path, control: &Control) -> Outcome {
         let path = plain(path);
         self.step(Action::NewFolder { path }, None, control)
@@ -1125,6 +1233,15 @@ impl History {
         }
         if matches!(self.steps[at].action, Action::Restore { .. }) {
             let mut undone = self.trash_again(at, trash, journal, control);
+            if self.position == at {
+                undone.left.extend(self.steps[at].left_gone());
+            }
+            undone.outcome.close();
+            return Some(undone);
+        }
+        if let Action::RenameMany { folder, .. } = &self.steps[at].action {
+            let folder = folder.clone();
+            let mut undone = self.rename_back(at, &folder, journal, control);
             if self.position == at {
                 undone.left.extend(self.steps[at].left_gone());
             }
@@ -1270,6 +1387,68 @@ impl History {
         undone
     }
 
+    /// The undo of a batch of renames is a batch the other way, so that names
+    /// that go round come back with the same care.
+    fn rename_back(
+        &mut self,
+        at: usize,
+        folder: &Path,
+        journal: Arc<Journal>,
+        control: &Control,
+    ) -> Undone {
+        let name = |path: &Path| path.file_name().unwrap_or_default().to_os_string();
+        let pairs: Vec<Pair> = self.steps[at]
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Moved { from, path, id } => Some(Pair {
+                    from: name(path),
+                    to: name(from),
+                    id: *id,
+                }),
+                _ => None,
+            })
+            .collect();
+        let mut undone = Undone {
+            outcome: Outcome {
+                journal: Some(journal),
+                ..Outcome::default()
+            },
+            ..Undone::default()
+        };
+        let (left, done) = rename_all(folder, &pairs, false, control, &mut undone.outcome);
+        undone.left = left
+            .into_iter()
+            .map(|(ix, why)| {
+                // A name in use is told by the old name, which the user knows.
+                let name = match why {
+                    Why::Taken => &pairs[ix].to,
+                    _ => &pairs[ix].from,
+                };
+                Left {
+                    path: folder.join(name),
+                    why,
+                }
+            })
+            .collect();
+        let cancelled = matches!(done, Err(Error::Cancelled));
+        undone.outcome.error = done.err();
+        let back: HashSet<PathBuf> = net(&undone.outcome.changes)
+            .into_iter()
+            .filter_map(|change| match change {
+                Change::Moved { from, .. } => Some(from),
+                _ => None,
+            })
+            .collect();
+        let step = &mut self.steps[at];
+        if cancelled && step.changes.iter().any(|c| !back.contains(c.path())) {
+            step.changes.retain(|change| !back.contains(change.path()));
+        } else {
+            self.position = at;
+        }
+        undone
+    }
+
     /// Undoes the steps after `position`, the newest first, and stops at the
     /// first that could not be undone completely.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1377,9 +1556,13 @@ impl History {
                 (report, None)
             }
         };
-        if !report.outcome.changes.is_empty() {
+        let changes = match step.action {
+            Action::RenameMany { .. } => net(&report.outcome.changes),
+            _ => report.outcome.changes.clone(),
+        };
+        if !changes.is_empty() {
             let step = &mut self.steps[self.position];
-            let before = std::mem::replace(&mut step.changes, report.outcome.changes.clone());
+            let before = std::mem::replace(&mut step.changes, changes);
             if let (Action::Transfer { choices: old, .. }, Some(new)) = (&mut step.action, choices)
             {
                 *old = new;

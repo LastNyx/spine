@@ -1,5 +1,5 @@
-//! The places column: Home, the XDG folders and the mounted drives. No GPUI
-//! types.
+//! The places column: Home, the XDG folders, the pinned folders and the
+//! mounted drives. No GPUI types.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
+
+use crate::pins::Pins;
 
 /// How long a drive may take to tell its free space.
 pub const TIMEOUT: Duration = Duration::from_secs(2);
@@ -169,7 +171,7 @@ fn decode_label(name: &[u8]) -> String {
 }
 
 /// The last part of a path, or all of a root.
-fn last_part(path: &Path) -> String {
+pub(crate) fn last_part(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
@@ -267,6 +269,80 @@ pub fn current(places: &[Place], folder: &Path) -> Option<usize> {
     (0..places.len())
         .filter(|&ix| folder.starts_with(&places[ix].path))
         .max_by_key(|&ix| places[ix].path.components().count())
+}
+
+/// One row of the places column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub place: Place,
+    /// The user pinned this folder.
+    pub pin: bool,
+    /// A pin whose folder is not there now.
+    pub missing: bool,
+    /// The open folder is here, most exactly.
+    pub current: bool,
+}
+
+/// Which of `pins` are not folders now. Blocks: not for the UI thread.
+pub fn missing(pins: &[PathBuf]) -> HashSet<PathBuf> {
+    pins.iter().filter(|path| !path.is_dir()).cloned().collect()
+}
+
+/// What a click on a pin says when its folder is not there.
+pub fn gone(path: &Path) -> String {
+    format!("{} is not there", path.display())
+}
+
+/// The places column: the standard folders, then the pins in the user's
+/// order, then the drives. Only the most exact place is marked as current;
+/// a pin whose folder is not there is not.
+pub fn column(places: &[Place], pins: &Pins, missing: &HashSet<PathBuf>, open: &Path) -> Vec<Row> {
+    fn plain(place: Place) -> Row {
+        Row {
+            place,
+            pin: false,
+            missing: false,
+            current: false,
+        }
+    }
+    let mut rows: Vec<Row> = Vec::with_capacity(places.len() + pins.paths().len());
+    rows.extend(
+        places
+            .iter()
+            .filter(|place| !place.drive)
+            .cloned()
+            .map(plain),
+    );
+    for path in pins.paths() {
+        rows.push(Row {
+            place: Place {
+                name: last_part(path),
+                path: path.clone(),
+                drive: false,
+            },
+            pin: true,
+            missing: missing.contains(path),
+            current: false,
+        });
+    }
+    rows.extend(
+        places
+            .iter()
+            .filter(|place| place.drive)
+            .cloned()
+            .map(plain),
+    );
+    let holders: Vec<(usize, Place)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| !row.missing)
+        .map(|(ix, row)| (ix, row.place.clone()))
+        .collect();
+    let shown: Vec<Place> = holders.iter().map(|(_, place)| place.clone()).collect();
+    if let Some(at) = current(&shown, open) {
+        rows[holders[at].0].current = true;
+    }
+    rows
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -546,5 +622,106 @@ XDG_VIDEOS_DIR="$HOME/Unduhan"
             asking.ask(path, Duration::from_secs(5), |_| Some(2)) == Some(2)
         });
         assert!(answered);
+    }
+
+    fn pinned(paths: &[&str]) -> Pins {
+        let mut pins = Pins::default();
+        for path in paths {
+            pins.apply(&crate::pins::Change::Pin(path.into()));
+        }
+        pins
+    }
+
+    fn folder(path: &str, name: &str) -> Place {
+        Place {
+            path: path.into(),
+            name: name.into(),
+            drive: false,
+        }
+    }
+
+    #[test]
+    fn pins_are_a_group_between_the_folders_and_the_drives() {
+        let places = [
+            folder("/home/ben", "Home"),
+            folder("/home/ben/Dokumen", "Dokumen"),
+            drive("/mnt/data", "data"),
+        ];
+        let pins = pinned(&["/home/ben/kerja", "/mnt/data/arsip"]);
+        let rows = column(&places, &pins, &HashSet::new(), Path::new("/home/ben"));
+        let names: Vec<(&str, bool, bool)> = rows
+            .iter()
+            .map(|row| (row.place.name.as_str(), row.pin, row.place.drive))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("Home", false, false),
+                ("Dokumen", false, false),
+                ("kerja", true, false),
+                ("arsip", true, false),
+                ("data", false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn pins_only_the_most_exact_place_is_current() {
+        let places = [
+            folder("/home/ben", "Home"),
+            folder("/home/ben/Dokumen", "Dokumen"),
+        ];
+        let pins = pinned(&["/home/ben/kerja", "/home/ben/Dokumen"]);
+        let here = |open: &str, missing: &HashSet<PathBuf>| -> Vec<(String, bool)> {
+            column(&places, &pins, missing, Path::new(open))
+                .into_iter()
+                .filter(|row| row.current)
+                .map(|row| (row.place.name, row.pin))
+                .collect()
+        };
+        let none = HashSet::new();
+        assert_eq!(
+            here("/home/ben/kerja/proyek", &none),
+            [("kerja".to_string(), true)]
+        );
+        assert_eq!(
+            here("/home/ben/kerja", &none),
+            [("kerja".to_string(), true)]
+        );
+        assert_eq!(here("/home/ben", &none), [("Home".to_string(), false)]);
+        // A pin of a standard folder is the one marked, not both.
+        assert_eq!(
+            here("/home/ben/Dokumen/a", &none),
+            [("Dokumen".to_string(), true)]
+        );
+        assert_eq!(here("/etc", &none), []);
+        // A pin that is not there is not the current place.
+        let gone = HashSet::from([PathBuf::from("/home/ben/kerja")]);
+        assert_eq!(
+            here("/home/ben/kerja/proyek", &gone),
+            [("Home".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn pins_a_gone_pin_is_marked_missing() {
+        let temp = crate::log_file::tests::Temp::new("places-pins");
+        let there = temp.0.join("there");
+        let away = temp.0.join("away");
+        std::fs::create_dir(&there).unwrap();
+        let found = missing(&[there.clone(), away.clone()]);
+        assert_eq!(found, HashSet::from([away.clone()]));
+        let places = [folder("/home/ben", "Home")];
+        let mut pins = Pins::default();
+        pins.apply(&crate::pins::Change::Pin(there.clone()));
+        pins.apply(&crate::pins::Change::Pin(away.clone()));
+        let rows = column(&places, &pins, &found, &there);
+        let pins: Vec<(bool, bool)> = rows
+            .iter()
+            .filter(|row| row.pin)
+            .map(|row| (row.missing, row.current))
+            .collect();
+        assert_eq!(pins, [(false, true), (true, false)]);
+        assert!(gone(&away).contains("is not there"));
     }
 }

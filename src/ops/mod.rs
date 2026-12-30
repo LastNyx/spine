@@ -6,12 +6,18 @@ pub mod fs;
 pub mod journal;
 #[cfg(test)]
 mod merge_tests;
+pub mod pack;
+#[cfg(test)]
+mod pack_tests;
 pub mod plan;
 #[cfg(test)]
 mod props_tests;
 pub mod purge;
 #[cfg(test)]
 mod purge_tests;
+pub mod rename_many;
+#[cfg(test)]
+mod rename_many_tests;
 pub mod run;
 #[cfg(test)]
 mod tests;
@@ -23,6 +29,9 @@ mod trash_tests;
 pub mod undo;
 #[cfg(test)]
 mod undo_tests;
+pub mod unpack;
+#[cfg(test)]
+mod unpack_tests;
 
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -244,6 +253,10 @@ pub enum ProblemKind {
     LeftInTrash { file: PathBuf, reason: String },
     /// Its permissions were not changed.
     ModeKept(String),
+    /// Of the archive not all was unpacked: how much not, and why.
+    LeftOut(String),
+    /// It was to get another name in a batch, and why it did not.
+    NotRenamed(String),
 }
 
 /// Why a step ended early.
@@ -259,6 +272,12 @@ pub enum Error {
         path: PathBuf,
         reason: String,
     },
+    /// Why nothing of an archive was unpacked.
+    Unpack(String),
+    /// Why no archive was made.
+    Pack(String),
+    /// Why nothing of a batch was renamed.
+    Rename(String),
     /// Seen before anything was changed.
     NoSpace {
         needed: u64,
@@ -287,6 +306,7 @@ impl std::fmt::Display for Error {
             Error::TrashUnavailable { path, reason } => {
                 write!(f, "{} cannot go to the Trash: {reason}", path.display())
             }
+            Error::Unpack(why) | Error::Pack(why) | Error::Rename(why) => f.write_str(why),
             Error::NoSpace { needed, free } => {
                 write!(f, "{needed} bytes are needed and {free} are free")
             }
@@ -311,10 +331,14 @@ pub struct Outcome {
 
 impl Outcome {
     fn write_down(&self, done: bool, change: &Change) -> Result<(), Error> {
+        self.write_all_down(done, std::slice::from_ref(change))
+    }
+
+    fn write_all_down(&self, done: bool, changes: &[Change]) -> Result<(), Error> {
         let Some(journal) = &self.journal else {
             return Ok(());
         };
-        journal.append(done, change).map_err(|error| Error::Io {
+        journal.append(done, changes).map_err(|error| Error::Io {
             doing: "record the step in",
             path: journal.path().into(),
             error,
@@ -333,6 +357,19 @@ impl Outcome {
         if let Some(journal) = &self.journal {
             journal.copying(from, to);
         }
+    }
+
+    /// Says in the journal that `from` is about to wait at `temp` for the name
+    /// `to`. Synced with the change that follows.
+    fn hop(&self, temp: &Path, from: &Path, to: &Path) -> Result<(), Error> {
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        journal.hop(temp, from, to).map_err(|error| Error::Io {
+            doing: "record the step in",
+            path: journal.path().into(),
+            error,
+        })
     }
 
     /// Writes the closing line: the step has ended, however it went.
@@ -356,6 +393,35 @@ impl Outcome {
     fn done(&mut self, change: Change) -> Result<(), Error> {
         let written = self.write_down(true, &change);
         self.changes.push(change);
+        written
+    }
+
+    /// `done` without the sync: the line outlives the program at once, and a
+    /// disk that stops once the journal is synced again. For a change that
+    /// was intended.
+    fn done_later(&mut self, change: Change) -> Result<(), Error> {
+        let written = match &self.journal {
+            Some(journal) => journal
+                .append_unsynced(true, &change)
+                .map_err(|error| Error::Io {
+                    doing: "record the step in",
+                    path: journal.path().into(),
+                    error,
+                }),
+            None => Ok(()),
+        };
+        self.changes.push(change);
+        written
+    }
+
+    /// `intend` for changes that one call makes together: synced once.
+    fn intend_all(&self, changes: &[Change]) -> Result<(), Error> {
+        self.write_all_down(false, changes)
+    }
+
+    fn done_all(&mut self, changes: Vec<Change>) -> Result<(), Error> {
+        let written = self.write_all_down(true, &changes);
+        self.changes.extend(changes);
         written
     }
 }

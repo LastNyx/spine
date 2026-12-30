@@ -6,9 +6,10 @@ mod menu;
 mod panels;
 mod search_view;
 pub mod settings;
+mod sizes;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -42,12 +43,12 @@ use crate::preview_cache::{self, Store, Warm};
 use crate::reader::{Reader, Ticket, Update};
 use crate::search::{self, Engine, Queries, Search};
 use crate::stage::{
-    Found, Job, Quality, Song, Stage, Steps, Target, Text, Travel, View, Wheel, Wide,
+    Archived, Found, Job, Quality, Song, Stage, Steps, Target, Text, Travel, View, Wheel, Wide,
 };
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
 use crate::{
-    Args, archive, dnd, frame, kept_tabs, listing, open, preview, stage, theme, title, video,
+    Args, archive, dnd, frame, kept_tabs, listing, open, pins, preview, stage, theme, title, video,
     views, watch,
 };
 use files::{Files, RowDrag};
@@ -70,6 +71,8 @@ const RESCAN_AFTER: Duration = Duration::from_secs(1);
 const DROPPED_SHOWN: usize = 100;
 /// Width of the places column.
 const PLACES: f32 = 132.0;
+/// How faint a pin whose folder is not there is drawn.
+const PIN_GONE: f32 = 0.45;
 /// How often the free space of the drives is asked for.
 const SPACE_EVERY: Duration = Duration::from_secs(30);
 /// Width of the files column.
@@ -128,6 +131,12 @@ fn line_width(window: &Window, face: &Font, size: f32, text: &str) -> f32 {
     f32::from(line.width)
 }
 
+/// How faint a pin whose folder is not there is drawn; a pin that is there
+/// is drawn as any other place.
+fn pin_opacity(missing: bool) -> f32 {
+    if missing { PIN_GONE } else { 1.0 }
+}
+
 /// Kept free around a sheet on the stage.
 const SHEET_MARGIN: f32 = 32.0;
 
@@ -138,6 +147,8 @@ const DWELL: Duration = Duration::from_millis(500);
 const SCRUB_LINE: f32 = 3.0;
 /// The artist and length of a sound.
 const SONG_TEXT: f32 = 19.0;
+/// The header above an archive's contents: its name, sizes and Extract button.
+const ARCHIVE_HEAD: f32 = 124.0;
 
 /// The length of a video, or once dragged `across` it the time there too.
 fn time_at(across: Option<f32>, length: f64) -> String {
@@ -449,6 +460,7 @@ enum Command {
     Move(Motion, bool),
     /// The list, or the grid.
     Show(Shape),
+    Sizes,
     SelectAll,
     SelectNone,
     Open,
@@ -503,6 +515,39 @@ fn light_appearance(appearance: WindowAppearance) -> bool {
     )
 }
 
+/// What a key does to the Extract button over an archive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StageKey {
+    Nothing,
+    /// Tab goes to the button.
+    ToButton,
+    /// Tab goes back to the list.
+    ToList,
+    /// Space or Enter: the focused button sees the key itself.
+    Pressed,
+}
+
+/// The keys of the stage while it shows an archive and nothing else has the
+/// keyboard.
+fn stage_key(
+    key: &str,
+    control: bool,
+    other: bool,
+    shift: bool,
+    open: bool,
+    on_button: bool,
+) -> StageKey {
+    if !open || control || other {
+        return StageKey::Nothing;
+    }
+    match key {
+        "tab" if on_button => StageKey::ToList,
+        "tab" => StageKey::ToButton,
+        "enter" | "space" if on_button && !shift => StageKey::Pressed,
+        _ => StageKey::Nothing,
+    }
+}
+
 /// What Space does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Space {
@@ -533,6 +578,7 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
         (true, false, "f") if !shift => Command::Search,
         (true, false, "1") if !shift => Command::Show(Shape::List),
         (true, false, "2") if !shift => Command::Show(Shape::Grid),
+        (true, false, "3") if !shift => Command::Sizes,
         (true, false, "c") if !shift => Command::Copy,
         (true, false, "x") if !shift => Command::Cut,
         (true, false, "v") if !shift => Command::Paste,
@@ -586,6 +632,7 @@ pub struct Shell {
     title_cache: Rc<RefCell<title::Cache>>,
     /// Tiles instead of rows.
     grid: grid::Grid,
+    sizes: sizes::Sizes,
     /// The handle of the list on screen.
     scroll: UniformListScrollHandle,
     /// The visit `scroll` was made for.
@@ -593,6 +640,8 @@ pub struct Shell {
     /// The visit whose scroll position `scroll` holds.
     shown: Option<u64>,
     focus: FocusHandle,
+    /// The Extract button over an archive, reached with Tab.
+    extract_focus: FocusHandle,
     /// The shelf, the rename field and the running steps.
     files: Files,
     /// The strip, the reports, the clash choosing and the Trash view.
@@ -634,6 +683,15 @@ pub struct Shell {
     /// A press on the top row that becomes a window move if the pointer moves.
     moving: bool,
     places: Vec<Place>,
+    /// The pinned folders, in the user's order.
+    pins: pins::Pins,
+    /// Where the pins are kept; `None` while measuring.
+    pins_store: Option<pins::Store>,
+    /// The pins whose folder is not there now, checked off the UI thread.
+    pins_missing: HashSet<PathBuf>,
+    /// How many changes to the pins there have been, so that what was read
+    /// before one is dropped.
+    pins_asks: u64,
     /// Free bytes of the drives that have answered.
     free: HashMap<PathBuf, u64>,
     asking: Asking,
@@ -705,6 +763,7 @@ impl Shell {
         args: Args,
         kept: Option<kept_tabs::Owner>,
         (store, views): (Option<views::Store>, views::Views),
+        (pins_store, pins): (Option<pins::Store>, pins::Pins),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -745,11 +804,13 @@ impl Shell {
             generated: args.rows,
             bench_scroll: args.bench_scroll,
             title_cache: Rc::default(),
+            sizes: sizes::Sizes::default(),
             grid: grid::Grid::new(store, views),
             scroll: UniformListScrollHandle::new(),
             handle_of: None,
             shown: None,
             focus,
+            extract_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             files: Files::default(),
             panels: Panels::default(),
             menu: None,
@@ -773,6 +834,10 @@ impl Shell {
             strip: Strip::default(),
             moving: false,
             places: Vec::new(),
+            pins,
+            pins_store,
+            pins_missing: HashSet::new(),
+            pins_asks: 0,
             free: HashMap::new(),
             asking: Asking::default(),
             changes: 0,
@@ -847,9 +912,13 @@ impl Shell {
                 .update(cx, |this, cx| this.may_close(cx))
                 .unwrap_or(true)
         });
-        // The menu does not stay over a window that is left.
+        // The menu does not stay over a window that is left; another window
+        // may have pinned or moved a folder since it was last at the front.
         cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                this.sync_pins(cx);
+                this.check_pins(cx);
+            } else {
                 this.close_menu(cx);
             }
         })
@@ -858,6 +927,7 @@ impl Shell {
         shell.read_cut_off(cx);
         shell.start_reads(window, cx);
         shell.follow_places(cx);
+        shell.check_pins(cx);
         shell.follow_clipboard(window, cx);
         shell.find_monospace(cx);
         shell
@@ -961,6 +1031,8 @@ impl Shell {
                         index.set_drives(drives.map(|place| place.path.clone()).collect());
                     }
                     this.places = places;
+                    // A drive of a pin may have come or gone with the mounts.
+                    this.check_pins(cx);
                     this.read_mounts(cx);
                     this.measure(cx);
                     cx.notify();
@@ -1006,45 +1078,186 @@ impl Shell {
         }
     }
 
-    /// The column of places, the one holding the open folder in bold.
-    fn places_column(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let current =
-            places::current(&self.places, self.tabs.active().path()).filter(|_| !self.in_trash());
-        let first_drive = self.places.iter().position(|place| place.drive);
-        let mut column = div()
+    /// Writes the pins not yet written, at once, for a window that is closing.
+    fn flush_pins(&self) {
+        if let Some(Err(error)) = self.pins_store.as_ref().map(pins::Store::sync) {
+            log::error!("pins: {error}");
+        }
+    }
+
+    /// Writes what has been pinned or moved and reads the file, off the UI
+    /// thread.
+    fn sync_pins(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.pins_store.clone() else {
+            return;
+        };
+        let asks = self.pins_asks;
+        let reader = store.clone();
+        let synced = cx.background_spawn(async move { reader.sync() });
+        cx.spawn(async move |this, cx| {
+            let synced = synced.await;
+            this.update(cx, |this, cx| match synced {
+                Ok(pins) if this.pins_asks == asks => {
+                    let changed = this.pins != pins;
+                    this.pins = pins;
+                    let kept = &this.pins;
+                    this.pins_missing.retain(|path| kept.has(path));
+                    if changed {
+                        this.check_pins(cx);
+                        cx.notify();
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => store.failed(&error),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Checks off the UI thread which pins are not there now.
+    fn check_pins(&mut self, cx: &mut Context<Self>) {
+        let paths = self.pins.paths().to_vec();
+        if paths.is_empty() {
+            if !self.pins_missing.is_empty() {
+                self.pins_missing.clear();
+                cx.notify();
+            }
+            return;
+        }
+        let asked = paths.clone();
+        let found = cx.background_spawn(async move { places::missing(&asked) });
+        cx.spawn(async move |this, cx| {
+            let missing = found.await;
+            this.update(cx, |this, cx| {
+                if this.pins.paths() != paths.as_slice() {
+                    return;
+                }
+                if this.pins_missing != missing {
+                    this.pins_missing = missing;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Pins or unpins `path`, and writes the file off the UI thread.
+    fn set_pin(&mut self, path: PathBuf, pin: bool, cx: &mut Context<Self>) {
+        if pin && !self.pins.has(&path) && self.pins.paths().len() >= pins::MOST {
+            return self.say(&format!("No more than {} pinned folders", pins::MOST), cx);
+        }
+        let change = if pin {
+            pins::Change::Pin(path.clone())
+        } else {
+            pins::Change::Unpin(path.clone())
+        };
+        self.pins.apply(&change);
+        self.pins_asks += 1;
+        if let Some(store) = &self.pins_store {
+            store.ask(change);
+        }
+        let name = places::last_part(&path);
+        let said = if pin { "Pinned" } else { "Unpinned" };
+        self.say(&format!("{said} {name}"), cx);
+        let kept = &self.pins;
+        self.pins_missing.retain(|path| kept.has(path));
+        self.check_pins(cx);
+        self.sync_pins(cx);
+        cx.notify();
+    }
+
+    /// Moves the pin `path` one place up or down.
+    fn move_pin(&mut self, path: &Path, up: bool, cx: &mut Context<Self>) {
+        let change = pins::Change::Move {
+            path: path.to_path_buf(),
+            up,
+        };
+        self.pins.apply(&change);
+        self.pins_asks += 1;
+        if let Some(store) = &self.pins_store {
+            store.ask(change);
+        }
+        self.sync_pins(cx);
+        cx.notify();
+    }
+
+    /// The column of places: the standard folders, the pins, then the drives,
+    /// with the open folder in bold. Settings stays in reach below them.
+    fn places_column(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let in_trash = self.in_trash();
+        let open = self.tabs.active().path();
+        let mut rows = places::column(&self.places, &self.pins, &self.pins_missing, open);
+        if in_trash {
+            // In the Trash, the Trash is the place that is here.
+            for row in &mut rows {
+                row.current = false;
+            }
+        }
+        let mut list = div()
             .id("places")
-            .w(px(PLACES))
-            .h_full()
-            .flex_shrink_0()
+            .w_full()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .overflow_y_scroll()
             .pt(px(17.))
-            .pb(px(9.))
-            .pl(px(20.))
-            .pr(px(8.));
-        for (ix, place) in self.places.iter().enumerate() {
-            let bold = current == Some(ix);
-            let free = self.free.get(&place.path);
-            let (here, behind) = (place.path.clone(), place.path.clone());
-            let target = place.path.clone();
-            let row = div()
-                .id(("place", ix))
+            .pb(px(9.));
+        let mut first_pin = true;
+        let mut first_drive = true;
+        for (ix, row) in rows.iter().enumerate() {
+            let place = &row.place;
+            let bold = row.current;
+            let missing = row.missing;
+            let gap = (row.pin && first_pin) || (place.drive && first_drive);
+            if row.pin {
+                first_pin = false;
+            }
+            if place.drive {
+                first_drive = false;
+            }
+            let free = if row.pin {
+                None
+            } else {
+                self.free.get(&place.path)
+            };
+            let (here, behind, target) =
+                (place.path.clone(), place.path.clone(), place.path.clone());
+            let name = if row.pin {
+                let face = font("Spine Text");
+                let face = if bold { face.bold() } else { face };
+                let room = PLACES - 20.0 - 8.0;
+                let clean = place.name.replace(char::is_control, " ");
+                listing::cut_middle(&clean, room, |text| {
+                    line_width(window, &face, ROW_TEXT, text)
+                })
+            } else {
+                place.name.replace(char::is_control, " ")
+            };
+            let row_id = if row.pin { "pin" } else { "place" };
+            let mut element = div()
+                .id((row_id, ix))
                 .min_h(px(28.))
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .justify_center()
-                .when(first_drive == Some(ix), |d| d.mt(px(16.)))
+                .when(gap, |d| d.mt(px(16.)))
                 .text_color(rgb(if bold {
                     theme::now().text
                 } else {
                     theme::now().dim
                 }))
+                .opacity(pin_opacity(missing))
                 .hover(|d| d.text_color(rgb(theme::now().text)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
+                        if missing {
+                            return this.say(&places::gone(&here), cx);
+                        }
                         // The current place too: it ends a search.
                         this.close_settings(cx);
                         let path = here.clone();
@@ -1058,29 +1271,45 @@ impl Shell {
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(move |this, _, window, cx| {
+                        if missing {
+                            return this.say(&places::gone(&behind), cx);
+                        }
                         let path = behind.clone();
                         this.change(window, cx, |tabs| tabs.open_path_in_background(path));
                     }),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .truncate()
-                        .when(bold, |d| d.font_weight(FontWeight::BOLD))
-                        .child(place.name.replace(char::is_control, " ")),
-                )
-                .children(free.map(|&free| {
-                    div()
-                        .w_full()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(rgb(theme::now().dim))
-                        .child(format!("{} free", listing::format_size(free)))
-                }));
-            column = column.child(self.drop_target(row, target, false, cx));
+                );
+            if row.pin {
+                let path = target.clone();
+                let full: SharedString = place.path.to_string_lossy().into_owned().into();
+                element = element
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let at = (f32::from(event.position.x), f32::from(event.position.y));
+                            this.menu_on_pin(&path, at, cx);
+                        }),
+                    )
+                    .tooltip(move |_, cx| cx.new(|_| DragName(full.clone())).into());
+            }
+            element = element.child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .when(bold, |d| d.font_weight(FontWeight::BOLD))
+                    .child(name),
+            );
+            element = element.children(free.map(|&free| {
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::now().dim))
+                    .child(format!("{} free", listing::format_size(free)))
+            }));
+            list = list.child(self.drop_target(element, target, false, cx));
         }
-        let in_trash = self.in_trash();
-        let column = column.child(
+        let list = list.child(
             div()
                 .id("trash-place")
                 .min_h(px(28.))
@@ -1119,8 +1348,17 @@ impl Shell {
                 cx.listener(|this, _, window, cx| this.switch_settings(window, cx)),
             )
             .child("Settings");
-        // At the bottom, or below the places where they fill the column.
-        column.child(div().mt_auto().pt(px(16.)).flex_shrink_0().child(settings))
+        // The list scrolls; Settings stays at the bottom, in reach.
+        div()
+            .w(px(PLACES))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .pl(px(20.))
+            .pr(px(8.))
+            .child(list)
+            .child(div().pt(px(16.)).pb(px(9.)).flex_shrink_0().child(settings))
     }
 
     /// Reads, off the UI thread, every folder the tabs have asked for, and then
@@ -1195,6 +1433,12 @@ impl Shell {
 
     /// Takes what has changed on disk. Returns false if the tab is gone.
     fn apply_change(&mut self, visit: u64, change: Change, cx: &mut Context<Self>) -> bool {
+        if self.counting_sizes()
+            && let Some(tab) = self.tabs.tabs().iter().find(|tab| tab.visit() == visit)
+        {
+            let touched = change.touched(tab.path());
+            self.sizes_touched(&touched);
+        }
         self.save_scroll();
         if !self.tabs.apply_change(visit, change) {
             return false;
@@ -1407,7 +1651,11 @@ impl Shell {
     fn sync_archive(&mut self, window: &Window) {
         let (width, height) = self.stage_size(window);
         self.archive_tiles = match self.stage.view() {
-            View::Found(Found::Archive(folder)) => mosaic::tiles(folder, width, height),
+            View::Found(Found::Archive(archived)) => mosaic::tiles(
+                archived.folder.as_ref(),
+                width,
+                (height - ARCHIVE_HEAD).max(1.0),
+            ),
             _ => Vec::new(),
         };
         self.archive_numbers
@@ -1538,6 +1786,8 @@ impl Shell {
             return;
         }
         self.forget_faces(touched, window, cx);
+        self.sizes_touched(touched);
+        self.forget_map_pictures(touched, window, cx);
         let rows = self.row_previews.forget(touched);
         for (image, _) in self.previews.forget(touched).into_iter().chain(rows) {
             cx.drop_image(image, Some(window));
@@ -1969,27 +2219,101 @@ impl Shell {
         }))
     }
 
-    /// The treemap of what an archive holds. Its tiles lead nowhere: nothing
+    /// The treemap of what an archive holds, under its name, sizes and the
+    /// button that extracts it beside itself. Its tiles lead nowhere: nothing
     /// in it is a file.
     fn archive_view(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
-        let area = div().relative().size_full().overflow_hidden();
-        if self.archive_tiles.is_empty() {
-            return area
-                .flex()
+        let Some((file, archived)) = self.stage.archived() else {
+            return div().size_full();
+        };
+        let head = self.archive_head(file, archived, cx);
+        let area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden();
+        let inside = if self.archive_tiles.is_empty() {
+            area.flex()
                 .items_center()
                 .justify_center()
                 .text_color(rgb(theme::now().dim))
-                .child("Empty");
+                .child("Empty")
+        } else {
+            area.children(
+                self.archive_tiles
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(ix, tile)| {
+                        let numbers = self.archive_numbers[ix].clone();
+                        self.tile(ix, tile, None, numbers, window, cx)
+                    }),
+            )
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(head)
+            .child(inside)
+    }
+
+    /// What sits above an archive's contents: its name, its sizes, and an
+    /// accent button that extracts it beside itself.
+    fn archive_head(
+        &self,
+        file: &stage::File,
+        archived: &Archived,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let name = folder_name(&file.path).replace(char::is_control, " ");
+        let reachable = self.archive_button_shown();
+        let mut button = files::button("archive-extract", "Extract here", true)
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.extract_stage(window, cx);
+            }));
+        if reachable {
+            button = button
+                .track_focus(&self.extract_focus)
+                .focus_visible(|style| style.border_color(rgb(theme::now().text)));
         }
-        area.children(
-            self.archive_tiles
-                .iter()
-                .enumerate()
-                .flat_map(|(ix, tile)| {
-                    let numbers = self.archive_numbers[ix].clone();
-                    self.tile(ix, tile, None, numbers, window, cx)
-                }),
-        )
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(ARCHIVE_HEAD))
+            .px(px(28.))
+            .pt(px(20.))
+            .flex()
+            .flex_col()
+            .items_start()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_size(px(22.))
+                    .line_height(px(28.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(name),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .mt(px(4.))
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .text_color(rgb(theme::now().dim))
+                    .child(stage::packed_line(
+                        file.len,
+                        archived.folder.bytes,
+                        archived.complete,
+                    )),
+            )
+            .child(div().mt(px(10.)).child(button))
     }
 
     /// The cover of a sound, or else what it says of itself: the title in large
@@ -2389,7 +2713,12 @@ impl Shell {
                             })
                         })
                     } else {
-                        archive::list(&path, &stop).map(|folder| Found::Archive(Arc::new(folder)))
+                        archive::list(&path, &stop).map(|listing| {
+                            Found::Archive(Archived {
+                                folder: Arc::new(listing.folder),
+                                complete: listing.complete,
+                            })
+                        })
                     }
                 });
                 cx.spawn_in(window, async move |this, cx| {
@@ -2642,6 +2971,9 @@ impl Shell {
         }
         area = area
             .children(self.properties_view(cx))
+            .children(self.pack_view(cx))
+            .children(self.rebuild_view(cx))
+            .children(self.rename_many_view(cx))
             .children(self.settings_view(cx));
         area.child(
             div()
@@ -2788,6 +3120,7 @@ impl Shell {
     /// Writes the kept tabs, and the choices of view not yet written, at once,
     /// for a window that is closing.
     fn flush_kept(&mut self) {
+        self.flush_pins();
         self.flush_views();
         let Some(owner) = self.kept.clone() else {
             return;
@@ -2805,6 +3138,9 @@ impl Shell {
 
     /// Moves the cursor with the keyboard and brings it into view.
     fn travel_to(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
+        if self.mapped() {
+            return self.travel_in_sizes(motion, extend, cx);
+        }
         if self.grid.shape == Shape::Grid {
             return self.travel_in_grid(motion, extend, cx);
         }
@@ -2877,6 +3213,7 @@ impl Shell {
         match command {
             Command::Move(motion, extend) => self.travel_to(motion, extend, cx),
             Command::Show(shape) => self.set_shape(shape, cx),
+            Command::Sizes => self.show_sizes(window, cx),
             Command::SelectAll => {
                 self.close_settings(cx);
                 self.tabs.select_all();
@@ -2911,7 +3248,10 @@ impl Shell {
             Command::PreviousTab => self.change(window, cx, |tabs| tabs.cycle(-1)),
             Command::ToggleHidden => self.change(window, cx, Tabs::toggle_hidden),
             // The tab's own task does the reading.
-            Command::Reload => self.tabs.reload(),
+            Command::Reload => {
+                self.count_anew();
+                self.tabs.reload();
+            }
             Command::Search => {
                 self.leave_trash();
                 self.open_search(cx);
@@ -2957,6 +3297,34 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        // The "Can be rebuilt" panel has the keyboard; a command goes on past
+        // it.
+        if self.rebuilding() && self.rebuild_key(key, held, event.is_held, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        // The "Compress" panel has the keyboard; plain typing reaches its
+        // name through the input handler.
+        if self.packing() {
+            if self.pack_key(key, held, event.is_held, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        // The "Rename" panel has the keyboard; plain typing reaches its field
+        // through the input handler.
+        if self.renaming() {
+            if self.rename_many_key(key, held, event.is_held, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        // Tab reaches the Extract button of an archive, and Space or Enter
+        // presses it there.
+        if self.stage_key_taken(key, held, event.is_held, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if key == "space" && !(held.control || held.alt || held.platform || held.shift) {
             let taken = self.choosing() || self.in_trash();
             let renaming = self.files.rename.is_some();
@@ -2984,7 +3352,9 @@ impl Shell {
             }
             return;
         }
-        let tiles = self.grid.shape == Shape::Grid && !self.searching && !self.in_trash();
+        let tiles = (self.grid.shape == Shape::Grid || self.tabs.active().sizes())
+            && !self.searching
+            && !self.in_trash();
         let command = command(key, held.control, held.alt, held.shift).or_else(|| {
             tiles
                 .then(|| grid::sideways(key, held.control, held.alt, held.shift))
@@ -3029,6 +3399,66 @@ impl Shell {
             self.run(command, window, cx);
         }
         cx.stop_propagation();
+    }
+
+    /// True for a key that the stage's Extract button has taken.
+    fn stage_key_taken(
+        &mut self,
+        key: &str,
+        held: gpui::Modifiers,
+        repeated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let on_button = self.extract_focus.is_focused(window);
+        let open = self.archive_button_shown();
+        match stage_key(
+            key,
+            held.control,
+            held.alt || held.platform,
+            held.shift,
+            open,
+            on_button,
+        ) {
+            StageKey::Nothing => false,
+            StageKey::ToButton => {
+                if !repeated {
+                    if held.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                }
+                true
+            }
+            StageKey::ToList => {
+                if !repeated {
+                    window.focus(&self.focus, cx);
+                }
+                true
+            }
+            StageKey::Pressed => true,
+        }
+    }
+
+    /// Whether the stage's Extract button is on screen and hears keys.
+    fn archive_button_shown(&self) -> bool {
+        self.stage.archived().is_some()
+            && !self.stage_hidden()
+            && !self.settings_open()
+            && !self.packing()
+            && !self.rebuilding()
+            && !self.renaming()
+            && !self.choosing()
+            && self.files.rename.is_none()
+            && !self.asking_to_close()
+    }
+
+    /// Returns the keyboard to the list when the Extract button is gone.
+    fn sync_extract_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.archive_button_shown() && self.extract_focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
     }
 
     /// Whether there are rows that no frame has laid out yet.
@@ -3197,6 +3627,11 @@ impl Shell {
                     this.close_settings(cx);
                     if event.modifiers.control {
                         this.tabs.toggle(ix);
+                    } else if event.modifiers.shift && this.mapped() {
+                        // The map has no order to stretch along: it is added.
+                        if !this.tabs.active().is_picked_at(ix) {
+                            this.tabs.toggle(ix);
+                        }
                     } else if event.modifiers.shift {
                         this.tabs.extend_to(ix);
                     } else {
@@ -3556,6 +3991,7 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_grid(window, cx);
+        self.sync_sizes(window, cx);
         self.restore_scroll();
         self.bring_selection();
         self.sync_files(window, cx);
@@ -3563,6 +3999,9 @@ impl Render for Shell {
         self.sync_menu();
         self.sync_settings(window, cx);
         self.sync_properties(cx);
+        self.sync_pack(cx);
+        self.sync_rename_many(cx);
+        self.sync_rebuilt(cx);
         // A folder that was left gets no more small versions made.
         self.warm.open(self.tabs.active().visit());
         // The grid may have the stage's place.
@@ -3575,6 +4014,7 @@ impl Render for Shell {
             self.sync_mosaic(window, cx);
             self.sync_archive(window);
         }
+        self.sync_extract_focus(window, cx);
         let rows = self.tabs.active().rows();
         self.painted = rows.and_then(|rows| {
             let rows = rows.as_ref().ok()?;
@@ -3609,11 +4049,20 @@ impl Render for Shell {
                 self.results(cx),
             )
         } else {
-            (
-                self.breadcrumbs(cx).into_any_element(),
-                self.columns(cx).into_any_element(),
-                self.list(cx),
-            )
+            let crumbs = self.breadcrumbs(cx).into_any_element();
+            let rows = self.tabs.active().rows();
+            let mapped = rows
+                .and_then(|rows| rows.as_ref().ok())
+                .filter(|rows| !rows.is_empty() && self.mapped())
+                .map(|rows| rows.shown.clone());
+            match mapped {
+                Some(rows) => (
+                    crumbs,
+                    self.sizes_line(cx).into_any_element(),
+                    self.size_map(rows, window, cx),
+                ),
+                None => (crumbs, self.columns(cx).into_any_element(), self.list(cx)),
+            }
         };
         let title = self.search_title(cx);
         let back = cx.listener(|this, _: &MouseDownEvent, window, cx| {
@@ -3670,6 +4119,16 @@ impl Render for Shell {
             .text_size(px(14.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            // A click anywhere takes the keyboard back to the list, also from
+            // the Extract button.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    if this.extract_focus.is_focused(window) {
+                        window.focus(&this.focus, cx);
+                    }
+                }),
+            )
             .group("window")
             .on_drop(dropped)
             // The line under a drag follows the keys.
@@ -3704,7 +4163,7 @@ impl Render for Shell {
                             .children(notes),
                     )
                 } else {
-                    body.child(self.places_column(cx))
+                    body.child(self.places_column(window, cx))
                         .child(
                             div()
                                 .map(|d| {
@@ -3900,12 +4359,32 @@ mod tests {
         let ctrl = |key, shift| command(key, true, false, shift);
         assert_eq!(ctrl("1", false), Some(Command::Show(Shape::List)));
         assert_eq!(ctrl("2", false), Some(Command::Show(Shape::Grid)));
+        assert_eq!(ctrl("3", false), Some(Command::Sizes));
         assert_eq!(ctrl("2", true), None);
         assert_eq!(command("2", false, false, false), None);
         assert!(!Command::Show(Shape::Grid).changes_files());
         // Left and right are not the list's.
         assert_eq!(command("left", false, false, false), None);
         assert_eq!(command("right", false, false, false), None);
+    }
+
+    #[test]
+    fn unpack_stage_tab_reaches_the_button() {
+        use StageKey::*;
+        let open = |key, control, other, shift, on_button| {
+            stage_key(key, control, other, shift, true, on_button)
+        };
+        assert_eq!(open("tab", false, false, false, false), ToButton);
+        assert_eq!(open("tab", false, false, true, false), ToButton);
+        assert_eq!(open("tab", false, false, false, true), ToList);
+        assert_eq!(open("enter", false, false, false, true), Pressed);
+        assert_eq!(open("space", false, false, false, true), Pressed);
+        // Not without an archive on the stage, not with a modifier.
+        assert_eq!(stage_key("tab", false, false, false, false, false), Nothing);
+        assert_eq!(open("enter", false, false, false, false), Nothing);
+        assert_eq!(open("space", false, false, true, true), Nothing);
+        assert_eq!(open("tab", true, false, false, false), Nothing);
+        assert_eq!(open("tab", false, true, false, false), Nothing);
     }
 
     #[test]
@@ -3970,5 +4449,11 @@ mod tests {
         }
         // And still tells that it is cut.
         assert!(cut_fade(true, true).1 < 1.0 && cut_fade(true, false).0 < 1.0);
+    }
+
+    #[test]
+    fn pins_a_gone_pin_is_faint() {
+        assert_eq!(pin_opacity(false), 1.0);
+        assert!(pin_opacity(true) < 0.5);
     }
 }
