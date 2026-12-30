@@ -540,8 +540,9 @@ fn unchanged(before: &Metadata, now: &Metadata) -> bool {
             || (before.ctime(), before.ctime_nsec()) == (now.ctime(), now.ctime_nsec()))
 }
 
-/// The only unlink of a user's file: the source of a move across filesystems,
-/// once `copy` is complete and synced. `seen` is the source as it was copied.
+/// The only unlink of a user's file outside a Trash folder (`purge` deletes
+/// what is in one): the source of a move across filesystems, once `copy` is
+/// complete and synced. `seen` is the source as it was copied.
 pub(super) fn remove_moved_source(
     source: &Path,
     seen: &Metadata,

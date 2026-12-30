@@ -765,7 +765,8 @@ fn access_lists_are_kept_on_files_and_folders() {
     assert_eq!(read("dst/f"), read("src/f"));
 }
 
-/// Spec: `src/ops/` holds every call that changes files.
+/// Spec: `src/ops/` holds every call that changes files. That includes deleting
+/// for good, in `ops/purge.rs`; nothing on the list below is allowed to.
 #[test]
 fn only_ops_the_caches_and_tests_change_files() {
     const CALLS: [&str; 24] = [
