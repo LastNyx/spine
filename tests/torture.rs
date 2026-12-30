@@ -143,9 +143,19 @@ fn check(root: &Path, mut required: HashSet<Vec<u8>>) -> Vec<String> {
     let mut wrong = Vec::new();
     let journals: String = decoded(&journals(root).concat());
     for path in found {
-        // A temporary name of a batch is one a journal knows.
+        // A temporary name of a batch is one a journal knows. The other program
+        // may have put a file there, which can go to the Trash later: a kill
+        // right after its info is written leaves that in no journal yet.
         for part in path.iter().filter_map(|part| part.to_str()) {
-            if part.starts_with(".spine-hop-") && !journals.contains(part) {
+            let Some(rest) = part.strip_prefix(".spine-hop-") else {
+                continue;
+            };
+            // The Trash may have put a number behind the name: `….2.trashinfo`.
+            let known = match rest.strip_suffix(".trashinfo") {
+                Some(rest) => rest.split('.').next().unwrap_or(rest),
+                None => rest,
+            };
+            if !journals.contains(&format!(".spine-hop-{known}")) {
                 wrong.push(format!("in no journal: {}", path.display()));
             }
         }
