@@ -6,6 +6,9 @@ pub mod fs;
 pub mod journal;
 #[cfg(test)]
 mod merge_tests;
+pub mod pack;
+#[cfg(test)]
+mod pack_tests;
 pub mod plan;
 #[cfg(test)]
 mod props_tests;
@@ -266,6 +269,8 @@ pub enum Error {
     },
     /// Why nothing of an archive was unpacked.
     Unpack(String),
+    /// Why no archive was made.
+    Pack(String),
     /// Seen before anything was changed.
     NoSpace {
         needed: u64,
@@ -294,7 +299,7 @@ impl std::fmt::Display for Error {
             Error::TrashUnavailable { path, reason } => {
                 write!(f, "{} cannot go to the Trash: {reason}", path.display())
             }
-            Error::Unpack(why) => f.write_str(why),
+            Error::Unpack(why) | Error::Pack(why) => f.write_str(why),
             Error::NoSpace { needed, free } => {
                 write!(f, "{needed} bytes are needed and {free} are free")
             }

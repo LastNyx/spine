@@ -198,6 +198,7 @@ impl Shell {
             && !self.wide.on()
             && !self.settings_open()
             && !self.properties_open()
+            && !self.packing()
             && !dropped
     }
 

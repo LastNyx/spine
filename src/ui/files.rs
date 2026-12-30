@@ -198,6 +198,37 @@ fn refusal(refusal: dnd::Refusal) -> &'static str {
     }
 }
 
+/// A typed line with its selection and caret.
+pub(super) fn line_field(line: &Line) -> gpui::Div {
+    let (text, selection) = (line.text(), line.selection());
+    let caret = || {
+        div()
+            .w(px(1.))
+            .h(px(18.))
+            .flex_shrink_0()
+            .bg(rgb(theme::now().accent))
+    };
+    let part = |text: &str| div().flex_shrink_0().child(text.to_string());
+    let at_start = line.cursor() == selection.start;
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .flex()
+        .items_center()
+        .px(px(3.))
+        .bg(rgb(theme::now().background))
+        .text_color(rgb(theme::now().text))
+        // A long name keeps the caret in sight.
+        .when(line.cursor() > 40, |d| d.justify_end())
+        .child(part(&text[..selection.start]))
+        .when(at_start, |d| d.child(caret()))
+        .child(part(&text[selection.clone()]).bg(rgb(theme::now().selected)))
+        .when(!at_start, |d| d.child(caret()))
+        .child(part(&text[selection.end..]))
+}
+
 pub(super) fn button(
     id: impl Into<SharedString>,
     label: &'static str,
@@ -710,6 +741,7 @@ impl Shell {
             return;
         };
         let (old, is_dir) = (row.file_name().to_os_string(), row.is_dir);
+        self.close_pack(cx);
         // The field is in the list.
         self.leave_wide(cx);
         let tab = self.tabs.active();
@@ -834,36 +866,7 @@ impl Shell {
             .rename
             .as_ref()
             .filter(|rename| rename.old == name && rename.dir == self.tabs.active().path())?;
-        let line = &rename.line;
-        let (text, selection) = (line.text(), line.selection());
-        let caret = || {
-            div()
-                .w(px(1.))
-                .h(px(18.))
-                .flex_shrink_0()
-                .bg(rgb(theme::now().accent))
-        };
-        let part = |text: &str| div().flex_shrink_0().child(text.to_string());
-        let at_start = line.cursor() == selection.start;
-        Some(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .flex()
-                .items_center()
-                .px(px(3.))
-                .bg(rgb(theme::now().background))
-                .text_color(rgb(theme::now().text))
-                // A long name keeps the caret in sight.
-                .when(line.cursor() > 40, |d| d.justify_end())
-                .child(part(&text[..selection.start]))
-                .when(at_start, |d| d.child(caret()))
-                .child(part(&text[selection.clone()]).bg(rgb(theme::now().selected)))
-                .when(!at_start, |d| d.child(caret()))
-                .child(part(&text[selection.end..])),
-        )
+        Some(line_field(&rename.line))
     }
 
     /// Ctrl+Shift+N: a folder, then its name.

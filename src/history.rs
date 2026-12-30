@@ -53,6 +53,11 @@ pub fn label(action: &Action) -> String {
             let name = name.to_string_lossy().replace(char::is_control, " ");
             format!("Extracted {name}")
         }
+        Action::Pack { archive, .. } => {
+            let name = archive.file_name().unwrap_or(archive.as_os_str());
+            let name = name.to_string_lossy().replace(char::is_control, " ");
+            format!("Made {name}")
+        }
     }
 }
 

@@ -143,7 +143,11 @@ pub(super) fn temporary_name(folder: &Path) -> PathBuf {
 }
 
 /// Gives `temp` the name `target`, which must be free.
-fn put_in_place(temp: &Path, target: &Path, problems: &mut Vec<Problem>) -> Result<(), Error> {
+pub(super) fn put_in_place(
+    temp: &Path,
+    target: &Path,
+    problems: &mut Vec<Problem>,
+) -> Result<(), Error> {
     let renamed = gate(Op::Rename, target).and_then(|()| {
         Ok(rustix::fs::renameat_with(
             CWD,

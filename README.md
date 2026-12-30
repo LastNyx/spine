@@ -83,6 +83,8 @@ In the Trash, **Put back** and **Delete for good…** act on the selected items,
 
 The right-click menu also opens a file with another installed program, copies paths as text, and opens your terminal in a folder. When every picked item is an archive, it has **Extract here**, or **Extract N archives here**: never in the Trash, and greyed where the folder cannot be written to. Each archive is a step of its own, so each can be undone on its own, with the same progress and Cancel as other steps. A name already taken gets a number: `name (2).ext` for a file, `folder (2)` for a folder. An archive that leaves entries out says so in the report, as other steps do.
 
+**Compress…** is in the menu of any picked items outside the Trash. It opens a panel with a name (that of the one item without its ending, else of the folder), **ZIP** (opens on every system, Windows too) or **TAR.ZST** (smaller and faster to make, keeps Linux permissions and links), the picked items with their sizes, and **Cancel** and **Compress**. Enter presses Compress, Escape closes, Tab switches the kind. The archive is made beside the items, which stay. A name that is taken or is no name switches the button off; nothing is ever replaced. Links are stored as links. If a file cannot be read or changes meanwhile, if there is a pipe, socket or device among them, or on Cancel, no archive is kept and the reason is said. Undo removes the archive if it is still the one that was made.
+
 ## Measured
 
 On an 8-thread laptop with Intel UHD 630 graphics, on 28 December 2026, release build.

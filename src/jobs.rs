@@ -14,6 +14,7 @@ use crate::history::label;
 use crate::mosaic::Touched;
 use crate::naming;
 use crate::ops::journal::{self, Unfinished};
+use crate::ops::pack;
 use crate::ops::plan::{Choice, Clash, Mode, plan};
 use crate::ops::purge::Purged;
 use crate::ops::run::{Report, run};
@@ -886,6 +887,42 @@ pub fn unpack(history: &Mutex<History>, archive: &Path, control: &Control) -> Do
         said: match out.error {
             // Nothing of it stays, unlike what other steps had done.
             Some(Error::Cancelled) => Some("Cancelled; nothing was extracted".into()),
+            _ => said(&out, Vec::new()),
+        },
+        touched: touched(&out.changes),
+        made: out.changes.first().map(|change| change.path().into()),
+        ..Done::default()
+    }
+}
+
+/// Packs `sources`, all in one folder, into `archive` beside them, as one
+/// step. The history is not held while it runs, which may be long.
+pub fn pack(
+    history: &Mutex<History>,
+    sources: &[PathBuf],
+    archive: &Path,
+    kind: pack::Kind,
+    control: &Control,
+) -> Done {
+    let mut step = Logged::start("compress", sources.len(), archive.parent(), None);
+    let journal = match step.held(history, |history| history.start()) {
+        Ok(journal) => journal,
+        Err(error) => {
+            step.error(&error);
+            step.end();
+            return Done::told(error.to_string());
+        }
+    };
+    let out = pack::pack(sources, archive, kind, journal, control);
+    step.held(history, |history| {
+        history.record_pack(sources, archive, kind, &out.changes)
+    });
+    step.outcome(&out);
+    step.end();
+    Done {
+        said: match out.error {
+            // Nothing of it stays, unlike what other steps had done.
+            Some(Error::Cancelled) => Some("Cancelled; no archive was made".into()),
             _ => said(&out, Vec::new()),
         },
         touched: touched(&out.changes),

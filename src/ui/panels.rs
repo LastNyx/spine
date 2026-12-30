@@ -5,16 +5,17 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, FontWeight, Modifiers, MouseButton, MouseDownEvent, RenderImage,
-    ScrollHandle, ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, div,
-    prelude::*, px, rgb, uniform_list,
+    ClickEvent, ClipboardItem, Context, FontWeight, Modifiers, MouseButton, MouseDownEvent,
+    RenderImage, ScrollHandle, ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window,
+    div, prelude::*, px, rgb, uniform_list,
 };
 use image::Frame;
 
-use super::files::button;
+use super::files::{button, line_field};
 use super::menu;
 use super::{ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, Shown, folder_name, item_count, picture_view};
 use crate::clash::{self, Ask, Duel, From, Newer, Weight};
@@ -24,9 +25,11 @@ use crate::jobs::{self, How, To};
 use crate::listing::{self, Date};
 use crate::ops::Control;
 use crate::ops::journal::{self, Journal, Unfinished};
+use crate::ops::pack;
 use crate::ops::plan::{Choice, Kind, Mode};
 use crate::ops::trash::{Item, Listing, Trash};
-use crate::shelf::Held;
+use crate::search::Line;
+use crate::shelf::{Held, Item as Picked};
 use crate::update::{self, Kept, Offer, Program, Source, Staged};
 use crate::{preview, props, stage, theme};
 
@@ -141,6 +144,30 @@ struct Properties {
     reading: bool,
 }
 
+/// The "Compress" panel, while it is open.
+struct Packing {
+    form: pack::Form,
+    /// Tells its look apart from that of an earlier panel.
+    asked: u64,
+    /// The visit it was opened in.
+    visit: u64,
+    /// `Shell::changes` at the last look.
+    changes: u64,
+    stale: bool,
+    reading: bool,
+    /// Stops the weighing.
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Packing {
+    fn drop(&mut self) {
+        self.stop.store(true, SeqCst);
+    }
+}
+
+/// Items the "Compress" panel names before it only counts them.
+const PACK_SHOWN: usize = 8;
+
 /// A bit with its label, also the one where it differs.
 type Bit = (u32, &'static str, &'static str);
 
@@ -178,6 +205,7 @@ const FACT_NAME: f32 = 100.0;
 #[derive(Default)]
 pub(super) struct Panels {
     properties: Option<Properties>,
+    pack: Option<Packing>,
     /// Selections the panel was opened on.
     selections: u64,
     pub(super) updates: Updates,
@@ -313,13 +341,332 @@ impl Shell {
         }
     }
 
-    /// Whether there was a panel to close. Its count stops with it.
+    /// Whether there was a panel to close. Its count stops with it. Whatever
+    /// closes it closes the "Compress" panel too.
     pub(super) fn close_properties(&mut self, cx: &mut Context<Self>) -> bool {
+        self.close_pack(cx);
         let open = self.panels.properties.take().is_some();
         if open {
             cx.notify();
         }
         open
+    }
+
+    pub(super) fn close_pack(&mut self, cx: &mut Context<Self>) {
+        if self.panels.pack.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn packing(&self) -> bool {
+        self.panels.pack.is_some()
+    }
+
+    /// The line of the name in the "Compress" panel.
+    pub(super) fn pack_line(&self) -> Option<&Line> {
+        self.panels.pack.as_ref().map(|open| &open.form.line)
+    }
+
+    pub(super) fn edit_pack(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Line),
+    ) {
+        if let Some(open) = &mut self.panels.pack {
+            change(&mut open.form.line);
+            window.notify_text_input_changed(&self.focus);
+            cx.notify();
+        }
+    }
+
+    /// The picked items "Compress…" is about; none in the Trash.
+    fn pack_picks(&self) -> Vec<Picked> {
+        if self.in_trash() {
+            Vec::new()
+        } else if self.showing_results() {
+            let hit = self.search.selected();
+            hit.map(|hit| Picked {
+                path: hit.path.clone(),
+                is_dir: hit.row.is_dir,
+            })
+            .into_iter()
+            .collect()
+        } else {
+            self.selected_files()
+        }
+    }
+
+    pub(super) fn open_pack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.choosing() {
+            return;
+        }
+        let picked = self.pack_picks();
+        let is_dir = picked.first().is_some_and(|item| item.is_dir);
+        let paths = picked.into_iter().map(|item| item.path).collect();
+        let Some(form) = pack::Form::new(paths, is_dir) else {
+            return;
+        };
+        self.close_properties(cx);
+        self.close_settings(cx);
+        self.drop_question(cx);
+        self.end_rename(window, cx);
+        self.panels.selections += 1;
+        self.panels.pack = Some(Packing {
+            form,
+            asked: self.panels.selections,
+            visit: self.tabs.active().visit(),
+            changes: self.changes,
+            stale: true,
+            reading: false,
+            stop: Arc::default(),
+        });
+        window.focus(&self.focus, cx);
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    /// Closes the panel once the view or the selection has moved on, and
+    /// reads the sizes and names it tells of, off the UI thread.
+    pub(super) fn sync_pack(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &self.panels.pack else {
+            return;
+        };
+        let mut picked: Vec<PathBuf> = self.pack_picks().into_iter().map(|i| i.path).collect();
+        picked.sort();
+        let mut shown = open.form.paths.clone();
+        shown.sort();
+        // A list being read again has nothing picked for a moment.
+        if self.choosing()
+            || self.in_trash()
+            || open.visit != self.tabs.active().visit()
+            || (!picked.is_empty() && picked != shown)
+        {
+            return self.close_pack(cx);
+        }
+        let changes = self.changes;
+        let Some(open) = &mut self.panels.pack else {
+            return;
+        };
+        if open.reading || !(open.stale || open.changes != changes) {
+            return;
+        }
+        (open.stale, open.reading, open.changes) = (false, true, changes);
+        let (asked, paths, stop) = (open.asked, open.form.paths.clone(), open.stop.clone());
+        let read = cx.background_spawn(async move { pack::look(&paths, &stop) });
+        cx.spawn(async move |this, cx| {
+            let seen = read.await;
+            this.update(cx, |this, cx| {
+                let open = this.panels.pack.as_mut();
+                // The view has moved on.
+                let Some(open) = open.filter(|open| open.asked == asked) else {
+                    return;
+                };
+                open.form.seen = Some(seen);
+                open.reading = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn pick_kind(&mut self, kind: pack::Kind, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.panels.pack {
+            open.form.kind = kind;
+            cx.notify();
+        }
+    }
+
+    /// "Compress": nothing while the message says why not.
+    fn press_pack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.panels.pack else {
+            return;
+        };
+        let (true, Some(archive)) = (open.form.message().1, open.form.archive()) else {
+            return;
+        };
+        let (sources, kind) = (open.form.paths.clone(), open.form.kind);
+        self.close_pack(cx);
+        let lane = jobs::drive_of(&archive, self.files.mounts());
+        let title = format!("Compressing {}", folder_name(&archive));
+        self.queue(
+            lane,
+            title,
+            None,
+            false,
+            window,
+            cx,
+            move |history, control| jobs::pack(history, &sources, &archive, kind, control),
+        );
+    }
+
+    /// A key while the panel is open. Returns false for plain typing.
+    pub(super) fn pack_key(
+        &mut self,
+        key: &str,
+        held: Modifiers,
+        repeated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if held.alt || held.platform {
+            return false;
+        }
+        let (word, extend) = (held.control, held.shift);
+        match (held.control, key) {
+            (false, "escape") => self.close_pack(cx),
+            (false, "enter") if !repeated => self.press_pack(window, cx),
+            (false, "enter") => {}
+            (false, "tab") => {
+                if let Some(open) = &self.panels.pack {
+                    self.pick_kind(open.form.kind.other(), cx);
+                }
+            }
+            (_, "left") => self.edit_pack(window, cx, |line| line.left(word, extend)),
+            (_, "right") => self.edit_pack(window, cx, |line| line.right(word, extend)),
+            (false, "home") => self.edit_pack(window, cx, |line| line.home(extend)),
+            (false, "end") => self.edit_pack(window, cx, |line| line.end(extend)),
+            (_, "backspace") => self.edit_pack(window, cx, |line| line.backspace(word)),
+            (_, "delete") => self.edit_pack(window, cx, |line| line.delete(word)),
+            (true, "a") => self.edit_pack(window, cx, Line::select_all),
+            (true, "v") => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.edit_pack(window, cx, |line| line.insert(&text));
+                }
+            }
+            (true, "c" | "x") => {
+                let Some(line) = self.pack_line() else {
+                    return true;
+                };
+                let selected = line.selection();
+                if !selected.is_empty() {
+                    let text = line.text()[selected].to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if key == "x" {
+                        self.edit_pack(window, cx, |line| line.insert(""));
+                    }
+                }
+            }
+            // Any other command waits until the panel is closed.
+            _ => return super::command(key, held.control, held.alt, held.shift).is_some(),
+        }
+        true
+    }
+
+    /// The "Compress" panel over the stage.
+    pub(super) fn pack_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let form = &self.panels.pack.as_ref()?.form;
+        let dim = rgb(theme::now().dim);
+        let (message, ready) = form.message();
+        let row = |name: &'static str| {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(ROW_GAP))
+                .child(
+                    div()
+                        .w(px(FACT_NAME))
+                        .flex_shrink_0()
+                        .text_color(dim)
+                        .child(name),
+                )
+        };
+        let kinds = [
+            ("pack-zip", "ZIP", pack::Kind::Zip),
+            ("pack-zst", "TAR.ZST", pack::Kind::TarZst),
+        ]
+        .map(|(id, label, kind)| {
+            button(id, label, form.kind == kind)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_kind(kind, cx)))
+        });
+        let items = form
+            .paths
+            .iter()
+            .take(PACK_SHOWN)
+            .enumerate()
+            .map(|(ix, path)| {
+                let size = form.seen.as_ref().and_then(|seen| seen.sizes.get(ix));
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .gap(px(ROW_GAP))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(plain(&folder_name(path))),
+                    )
+                    .children(size.map(|&bytes| {
+                        div()
+                            .flex_shrink_0()
+                            .text_color(dim)
+                            .child(listing::format_size(bytes))
+                    }))
+            });
+        let more = form.paths.len().saturating_sub(PACK_SHOWN);
+        let cancel = button("pack-cancel", "Cancel", false)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_pack(cx)));
+        let compress = button("pack-compress", "Compress", ready)
+            .when(!ready, |d| d.text_color(dim))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press_pack(window, cx)));
+        Some(
+            div()
+                .id("pack")
+                .absolute()
+                .inset_0()
+                // Nothing below is clicked or scrolled through it.
+                .occlude()
+                .overflow_y_scroll()
+                .p(px(24.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .bg(rgb(theme::now().background))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::BOLD)
+                        .child(plain(&form.title())),
+                )
+                .child(
+                    row("Name").child(
+                        line_field(&form.line)
+                            .h(px(36.))
+                            .border_b_2()
+                            .border_color(rgb(theme::now().accent)),
+                    ),
+                )
+                .child(row("Kind").children(kinds))
+                .child(row("").child(div().flex_1().text_color(dim).child(form.kind.note())))
+                .children(items)
+                .when(more > 0, |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(dim)
+                            .child(format!("and {} more", listing::group(more))),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(ROW_GAP))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(dim)
+                                .child(plain(&message)),
+                        )
+                        .child(cancel)
+                        .child(compress),
+                ),
+        )
     }
 
     pub(super) fn properties_open(&self) -> bool {

@@ -21,6 +21,7 @@ use super::fs::{
     plain, remove_moved_source, sync_dir,
 };
 use super::journal::Journal;
+use super::pack::{Kind as PackKind, pack_into};
 use super::plan::{Choice, Clash, Kind, Mode, Plan, Side, plan};
 use super::run::{Report, run};
 use super::trash::{Item, NAME_MAX, Trash, numbered, put_back, take_out};
@@ -650,6 +651,12 @@ pub enum Action {
     Unpack {
         archive: PathBuf,
     },
+    /// An archive made of items of one folder.
+    Pack {
+        sources: Vec<PathBuf>,
+        archive: PathBuf,
+        kind: PackKind,
+    },
 }
 
 impl Action {
@@ -661,7 +668,7 @@ impl Action {
             Action::Trash { paths } => paths.first().map(|path| parent(path)),
             Action::Restore { items } => items.first().map(|(_, original)| parent(original)),
             Action::Permissions { items, .. } => items.first().map(|(path, _)| parent(path)),
-            Action::Unpack { archive } => Some(parent(archive)),
+            Action::Unpack { archive } | Action::Pack { archive, .. } => Some(parent(archive)),
         }
     }
 }
@@ -825,7 +832,8 @@ impl Step {
             Action::Transfer { .. }
             | Action::Rename { .. }
             | Action::NewFolder { .. }
-            | Action::Unpack { .. } => None,
+            | Action::Unpack { .. }
+            | Action::Pack { .. } => None,
         }
     }
 
@@ -963,6 +971,22 @@ impl History {
         self.push(Action::Unpack { archive }, changes);
     }
 
+    /// Adds the archive packed of `sources` as a new step.
+    pub fn record_pack(
+        &mut self,
+        sources: &[PathBuf],
+        archive: &Path,
+        kind: PackKind,
+        changes: &[Change],
+    ) {
+        let action = Action::Pack {
+            sources: sources.to_vec(),
+            archive: plain(archive),
+            kind,
+        };
+        self.push(action, changes);
+    }
+
     /// Does what needs no plan, recording it.
     fn act(&self, action: &Action, trash: Option<&Trash>, control: &Control) -> Outcome {
         let mut out = Outcome::default();
@@ -981,6 +1005,7 @@ impl History {
             Action::Restore { .. } => "put back",
             Action::Permissions { .. } => "permissions",
             Action::Unpack { .. } => "unpack",
+            Action::Pack { .. } => "pack",
         };
         if let Some(folder) = action.folder() {
             out.begin(doing, folder);
@@ -1012,6 +1037,11 @@ impl History {
             }
             Action::Rename { from, to } => move_into(from, to, control, &mut out),
             Action::Unpack { archive } => unpack_into(archive, control, &mut out),
+            Action::Pack {
+                sources,
+                archive,
+                kind,
+            } => pack_into(sources, archive, *kind, control, &mut out),
             Action::NewFolder { path } => new_folder_into(path, control, &mut out),
             Action::Trash { paths } => {
                 let mut first = None;

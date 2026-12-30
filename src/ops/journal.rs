@@ -481,6 +481,7 @@ impl Unfinished {
             Some("undo") => "Undo in",
             Some("permissions") => "Permissions in",
             Some("unpack") => "Extract into",
+            Some("pack") => "Compress in",
             _ => "A step in",
         };
         let folder = match &self.folder {

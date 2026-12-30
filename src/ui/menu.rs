@@ -16,6 +16,7 @@ use gpui::{
 use super::search_view::How;
 use super::{Command, PLACES, Shell, item_count};
 use crate::open::{self, Program, Programs, System};
+use crate::ops::pack;
 use crate::ops::plan::Mode;
 use crate::ops::trash::Item as Trashed;
 use crate::shelf::Item as Held;
@@ -51,6 +52,7 @@ pub(super) enum Entry {
     Rename,
     Trash,
     Extract,
+    Compress,
     Properties,
     PutBack,
     /// In the Trash only, and it asks first.
@@ -88,7 +90,8 @@ impl Entry {
             | Entry::With { .. }
             | Entry::CopyPath
             | Entry::Terminal
-            | Entry::Extract => return None,
+            | Entry::Extract
+            | Entry::Compress => return None,
         })
     }
 
@@ -105,6 +108,7 @@ impl Entry {
             Entry::With { default: true, .. } => "Default",
             Entry::DeleteForGood => "Delete",
             Entry::Extract
+            | Entry::Compress
             | Entry::PutBack
             | Entry::EmptyTrash
             | Entry::OpenWith
@@ -122,6 +126,7 @@ impl Entry {
             Entry::Rename => "Rename",
             Entry::Trash => "Move to Trash",
             Entry::Extract => "Extract here",
+            Entry::Compress => "Compress…",
             Entry::Properties => "Properties",
             Entry::PutBack => "Put back",
             Entry::DeleteForGood => "Delete for good…",
@@ -261,10 +266,8 @@ fn row_items(place: Place, count: usize, folder: bool, unpack: Unpack) -> Vec<It
         items.push(entry(Entry::Rename));
     }
     items.extend([entry(Entry::Trash), Item::Line]);
-    if let Some(extract) = unpack_entry(count, unpack) {
-        items.extend([extract, Item::Line]);
-    }
-    items.push(entry(Entry::Properties));
+    items.extend(unpack_entry(count, unpack));
+    items.extend([entry(Entry::Compress), Item::Line, entry(Entry::Properties)]);
     items
 }
 
@@ -614,7 +617,20 @@ impl Shell {
             archives,
             writable: true,
         };
-        let items = row_items(self.menu_view_now().place, count, folder, unpack);
+        let mut items = row_items(self.menu_view_now().place, count, folder, unpack);
+        // One archive is made in one folder, of items that are all in it.
+        if pack::folder_of(&paths).is_none() {
+            for item in &mut items {
+                if let Item::Entry {
+                    entry: Entry::Compress,
+                    off,
+                    ..
+                } = item
+                {
+                    *off = true;
+                }
+            }
+        }
         let asked = paths.clone();
         let seen = cx.background_spawn(async move { marks(&asked) });
         let check = archives.then(|| {
@@ -1029,6 +1045,7 @@ impl Shell {
                             (Entry::Terminal, Some(path)) => this.open_terminal(path, cx),
                             (Entry::CopyPath, _) => this.copy_paths(&paths, cx),
                             (Entry::Extract, _) => this.unpack_paths(&paths, window, cx),
+                            (Entry::Compress, _) => this.open_pack(window, cx),
                             _ if view.place == Place::Results => {
                                 this.run_on_result(entry, &paths, window, cx)
                             }
@@ -1114,7 +1131,8 @@ impl Shell {
             | Entry::With { .. }
             | Entry::CopyPath
             | Entry::Terminal
-            | Entry::Extract => {}
+            | Entry::Extract
+            | Entry::Compress => {}
         }
         cx.notify();
     }
@@ -1332,7 +1350,7 @@ mod tests {
         for place in [Place::Folder, Place::Results] {
             let one = row_items(place, 1, false, NOT_ARCHIVES);
             let file = [
-                Open, OpenWith, Copy, Cut, CopyPath, Rename, Trash, Properties,
+                Open, OpenWith, Copy, Cut, CopyPath, Rename, Trash, Compress, Properties,
             ];
             assert_eq!(entries(&one), file);
             assert_eq!(lines(&one), 3);
@@ -1342,7 +1360,10 @@ mod tests {
         assert!(!entries(&folder).contains(&OpenWith));
         let several = row_items(Place::Folder, 3, false, NOT_ARCHIVES);
         assert_eq!(several[0], Item::Head("3 selected".into()));
-        assert_eq!(entries(&several), [Copy, Cut, CopyPath, Trash, Properties]);
+        assert_eq!(
+            entries(&several),
+            [Copy, Cut, CopyPath, Trash, Compress, Properties]
+        );
         assert_eq!(lines(&several), 3);
     }
 
@@ -1373,7 +1394,7 @@ mod tests {
             let items = row_items(place, 2, false, unpack);
             assert_eq!(
                 entries(&items),
-                [Copy, Cut, CopyPath, Trash, Extract, Properties]
+                [Copy, Cut, CopyPath, Trash, Extract, Compress, Properties]
             );
             assert_eq!(lines(&items), 4);
             // One row of an archive offers it too.
@@ -1381,7 +1402,8 @@ mod tests {
             assert_eq!(
                 entries(&one),
                 [
-                    Open, OpenWith, Copy, Cut, CopyPath, Rename, Trash, Extract, Properties
+                    Open, OpenWith, Copy, Cut, CopyPath, Rename, Trash, Extract, Compress,
+                    Properties
                 ]
             );
             assert_eq!(lines(&one), 4);
