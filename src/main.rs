@@ -34,6 +34,7 @@ mod title;
 mod ui;
 mod update;
 mod video;
+mod views;
 mod watch;
 
 use std::borrow::Cow;
@@ -277,6 +278,15 @@ impl Args {
             && !self.bench_select
             && self.bench_search.is_none()
     }
+
+    /// Whether this is one of the `--bench*` modes.
+    pub fn measuring(&self) -> bool {
+        self.bench_scroll
+            || self.bench_stage
+            || self.bench_open
+            || self.bench_select
+            || self.bench_search.is_some()
+    }
 }
 
 fn main() {
@@ -346,6 +356,7 @@ fn main() {
     args.start = default_app::default_app_start(&args.given, &home);
     // Only a plain start opens and keeps the tabs of the last time.
     let kept = kept_tabs::take(kept_tabs::file(), args.plain_start());
+    let views = views::take(views::file(), args.measuring());
     if let Ok(folder) = ops::journal::Journal::folder() {
         jobs::journals_in(folder);
     }
@@ -372,12 +383,7 @@ fn main() {
             .expect("bundled fonts load");
         let bounds = Bounds::centered(None, size(px(1440.), px(880.)), cx);
         let mut options = frame::window_options(bounds);
-        if args.bench_scroll
-            || args.bench_stage
-            || args.bench_open
-            || args.bench_select
-            || args.bench_search.is_some()
-        {
+        if args.measuring() {
             // GPUI draws an unfocused window at 30 fps, which would be measured.
             options.inactive_frame_interval = None;
         }
@@ -396,7 +402,7 @@ fn main() {
                 ),
                 None => log::info!("GPU not told"),
             }
-            cx.new(|cx| Shell::new(args, kept, window, cx))
+            cx.new(|cx| Shell::new(args, kept, views, window, cx))
         })
         .detach_and_log_err(cx);
         cx.activate(true);

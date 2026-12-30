@@ -1,6 +1,6 @@
 //! The grid: rows of tiles, their faces and the words that switch to it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,7 +19,7 @@ use crate::listing::{self, Date, Key, Row, Stat};
 use crate::mosaic::{self, Content, Previews, Rect, Wanted};
 use crate::stage::{self, Quality, Wheel};
 use crate::tabs::Pitch;
-use crate::{archive, preview, theme};
+use crate::{archive, preview, theme, views};
 
 /// The most things a folder's face shows.
 const INSIDE: usize = 6;
@@ -41,8 +41,16 @@ pub(super) struct Inside {
 /// The view switch and what the grid keeps.
 #[derive(Default)]
 pub(super) struct Grid {
+    /// What the folder on show is shown as.
     pub(super) shape: Shape,
-    size: Option<usize>,
+    /// The choices, and the size of the tiles.
+    views: views::Views,
+    /// Where they are kept; `None` while measuring.
+    store: Option<views::Store>,
+    /// The visit and folder `shape` was looked up for.
+    folder: Option<(u64, PathBuf)>,
+    /// How many picks there have been, to drop what was read before one.
+    picks: u64,
     pub(super) layout: Layout,
     /// The selected tile is to be brought into view.
     pub(super) bring: bool,
@@ -54,8 +62,12 @@ pub(super) struct Grid {
 }
 
 impl Grid {
-    fn size(&self) -> usize {
-        self.size.unwrap_or(grid::MIDDLE)
+    pub(super) fn new(store: Option<views::Store>, views: views::Views) -> Grid {
+        Grid {
+            store,
+            views,
+            ..Grid::default()
+        }
     }
 }
 
@@ -172,6 +184,7 @@ impl Shell {
     /// Before a frame: lays the tiles out, and keeps the place and the
     /// selection when the view or the window has changed.
     pub(super) fn sync_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_folder(cx);
         let hidden = self
             .tabs
             .active()
@@ -193,7 +206,7 @@ impl Shell {
             } else {
                 COLUMN
             };
-            self.grid.layout = Layout::of(width, self.grid.size());
+            self.grid.layout = Layout::of(width, self.grid.views.size());
             Pitch {
                 columns: self.grid.layout.columns,
                 height: self.grid.layout.pitch(),
@@ -201,7 +214,7 @@ impl Shell {
         } else {
             Pitch::default()
         };
-        if self.tabs.pitch() != pitch {
+        if self.tabs.pitch() != pitch || self.tabs.stale() {
             self.save_scroll();
             self.tabs.set_pitch(pitch);
             // A fresh handle, put where the tab now says it is.
@@ -228,14 +241,77 @@ impl Shell {
         ix / self.tabs.pitch().columns
     }
 
-    pub(super) fn set_shape(&mut self, shape: Shape, cx: &mut Context<Self>) {
-        self.grid.shape = shape;
+    /// When another folder is on show: its view as far as it is known, then
+    /// the file again, for what another window has picked since.
+    fn enter_folder(&mut self, cx: &mut Context<Self>) {
+        let tab = self.tabs.active();
+        let there = self.grid.folder.as_ref();
+        if there.is_some_and(|(visit, path)| *visit == tab.visit() && path == tab.path()) {
+            return;
+        }
+        self.grid.folder = Some((tab.visit(), tab.path().to_path_buf()));
+        self.grid.shape = self.grid.views.shape_of(tab.path());
+        self.sync_views(cx);
+    }
+
+    /// Writes what has been picked and reads the file, off the UI thread.
+    fn sync_views(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.grid.store.clone() else {
+            return;
+        };
+        let picks = self.grid.picks;
+        let synced = cx.background_spawn(async move { store.sync() });
+        cx.spawn(async move |this, cx| {
+            let synced = synced.await;
+            this.update(cx, |this, cx| match synced {
+                // A later pick brings its own answer.
+                Ok(views) if this.grid.picks == picks => {
+                    this.grid.views = views;
+                    this.grid.shape = this.grid.views.shape_of(this.tabs.active().path());
+                    cx.notify();
+                }
+                Ok(_) => {}
+                Err(error) => log::error!("views: {error}"),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Writes what is not yet written at once, for a window that is closing.
+    pub(super) fn flush_views(&self) {
+        if let Some(Err(error)) = self.grid.store.as_ref().map(views::Store::sync) {
+            log::error!("views: {error}");
+        }
+    }
+
+    fn pick(&mut self, change: views::Change, cx: &mut Context<Self>) {
+        self.grid.views.apply(&change);
+        self.grid.picks += 1;
+        if let Some(store) = &self.grid.store {
+            store.ask(change);
+        }
+        self.sync_views(cx);
         cx.notify();
     }
 
+    /// "List" or "Grid", for the folder on show. Search results and the Trash
+    /// are no folder to choose for.
+    pub(super) fn set_shape(&mut self, shape: Shape, cx: &mut Context<Self>) {
+        if self.showing_results() || self.in_trash() || self.choosing() {
+            return;
+        }
+        let folder = self.tabs.active().path().to_path_buf();
+        self.grid.shape = shape;
+        self.pick(views::Change::Shape(folder, shape), cx);
+    }
+
     fn resize_tiles(&mut self, by: isize, cx: &mut Context<Self>) {
-        self.grid.size = Some(grid::resized(self.grid.size(), by));
-        cx.notify();
+        let size = self.grid.views.size();
+        let to = grid::resized(size, by);
+        if to != size {
+            self.pick(views::Change::Size(to), cx);
+        }
     }
 
     /// A key that moves in the grid.
@@ -301,7 +377,7 @@ impl Shell {
         };
         let mut words = div().flex().flex_shrink_0().gap(px(14.));
         if shape == Shape::Grid {
-            let size = self.grid.size();
+            let size = self.grid.views.size();
             words = words
                 .child(resize("Smaller", -1, cx).when(size == 0, |d| d.opacity(0.4)))
                 .child(

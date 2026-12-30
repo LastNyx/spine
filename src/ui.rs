@@ -47,7 +47,8 @@ use crate::stage::{
 use crate::tabs::{ROW_HEIGHT, Strip, Tabs};
 use crate::watch::{Change, Follow, Watches};
 use crate::{
-    Args, archive, dnd, frame, kept_tabs, listing, open, preview, stage, theme, title, video, watch,
+    Args, archive, dnd, frame, kept_tabs, listing, open, preview, stage, theme, title, video,
+    views, watch,
 };
 use files::{Files, RowDrag};
 use panels::Panels;
@@ -703,6 +704,7 @@ impl Shell {
     pub fn new(
         args: Args,
         kept: Option<kept_tabs::Owner>,
+        (store, views): (Option<views::Store>, views::Views),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -743,7 +745,7 @@ impl Shell {
             generated: args.rows,
             bench_scroll: args.bench_scroll,
             title_cache: Rc::default(),
-            grid: grid::Grid::default(),
+            grid: grid::Grid::new(store, views),
             scroll: UniformListScrollHandle::new(),
             handle_of: None,
             shown: None,
@@ -2783,8 +2785,10 @@ impl Shell {
         .detach();
     }
 
-    /// Writes the kept tabs at once, for a window that is closing.
+    /// Writes the kept tabs, and the choices of view not yet written, at once,
+    /// for a window that is closing.
     fn flush_kept(&mut self) {
+        self.flush_views();
         let Some(owner) = self.kept.clone() else {
             return;
         };

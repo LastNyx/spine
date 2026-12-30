@@ -260,7 +260,7 @@ fn parse(bytes: &[u8]) -> Result<Kept, String> {
 
 /// The next line of `bytes` up to its newline, from `at` on; `at` then points
 /// past it.
-fn next_line<'a>(bytes: &'a [u8], at: &mut usize) -> Result<&'a [u8], String> {
+pub(crate) fn next_line<'a>(bytes: &'a [u8], at: &mut usize) -> Result<&'a [u8], String> {
     let rest = &bytes[*at..];
     let end = rest
         .iter()
@@ -271,7 +271,7 @@ fn next_line<'a>(bytes: &'a [u8], at: &mut usize) -> Result<&'a [u8], String> {
 }
 
 /// A number of the file: digits only, and not too many for a `usize`.
-fn number(bytes: &[u8]) -> Result<usize, String> {
+pub(crate) fn number(bytes: &[u8]) -> Result<usize, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "a number expected".to_string())?;
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return Err("a number expected".into());
