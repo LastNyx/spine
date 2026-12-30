@@ -608,6 +608,7 @@ impl Shell {
         } = step;
         self.files.shelf.gone(&done.gone);
         self.forget(&done.touched, window, cx);
+        self.say_freed(&done.gone, cx);
         // A move that waits for answers keeps the shelf until it has them.
         let cut = match (cut, done.ask.is_some()) {
             (Some(held), false) if held.from.is_some() => {
@@ -745,6 +746,10 @@ impl Shell {
             return;
         };
         let (old, is_dir) = (row.file_name().to_os_string(), row.is_dir);
+        // No field is typed into that is not on screen.
+        if self.mapped() && !self.has_tile(&old) {
+            return self.say("Too small to draw here: rename it in the list", cx);
+        }
         self.close_pack(cx);
         self.close_rename_many(cx);
         // The field is in the list.
@@ -916,6 +921,7 @@ impl Shell {
         let Some(first) = paths.first() else {
             return;
         };
+        self.note_trashing(&paths);
         let lane = jobs::drive_of(first, &self.files.mounts);
         let title = format!("Moving {} to the Trash", count_of(&paths));
         self.queue(

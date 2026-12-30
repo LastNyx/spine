@@ -875,6 +875,9 @@ impl Shell {
                     // In the grid, at the tile's column.
                     let tile = self.grid.layout.tile + crate::grid::GAP_X;
                     at.0 += (ix % pitch.columns) as f32 * tile;
+                    if self.mapped() {
+                        at = self.map_point(ix);
+                    }
                     self.selected_menu(at, cx);
                 }
             }

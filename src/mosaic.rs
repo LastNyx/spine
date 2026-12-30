@@ -853,7 +853,7 @@ fn lift(values: &[f32], area: Rect, least: (f32, f32)) -> Option<Vec<Rect>> {
 }
 
 /// `squarify` of values that are areas already.
-fn lay_out(values: &[f32], width: f32, height: f32) -> Vec<Rect> {
+pub fn lay_out(values: &[f32], width: f32, height: f32) -> Vec<Rect> {
     let mut order: Vec<usize> = (0..values.len()).collect();
     order.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
     let mut rects = vec![

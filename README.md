@@ -51,6 +51,14 @@ An archive shows what it holds as a treemap. Above it are its name, `31 MB packe
 
 The grid takes the preview's place. Space shows the selected file over the whole window and brings the grid back; while Settings or the properties are open, the preview is beside it again. Search results and the Trash stay lists.
 
+## Sizes
+
+**Sizes**, right of List and Grid, or Ctrl+3, draws the folder as a map: the area of a tile is the room it takes on disk. Folders are framed around what is in them, up to four levels. What would be under 26 px goes into one **+N smaller** tile, which opens the list sorted by size; if that would be too small as well, the line above says how many items are too small to draw. It also says how much is here, how much of the drive is free and how many folders could not be read.
+
+The tiles of the folder itself work like rows: click, Ctrl+click, double click or Enter to go in, Backspace out, the menu, Delete and dragging. The arrows go to the next tile in that direction, and Shift adds it to the selection. Hidden files are shown and counted, whatever the setting.
+
+Spine counts the blocks used: a file with several names once, links not followed, nothing on another filesystem. The count is kept in memory only, serves the folders below too, and is made anew after changes in them that Spine sees, or with F5. Sizes belongs to the tab, goes along into other folders and is not remembered. The Trash, search results and archives have none.
+
 ## Search is the title
 
 <img src="docs/images/search.jpg" width="100%" alt="Search results for a word typed into the folder title">
@@ -177,7 +185,7 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Any letter, Ctrl+F | search |
 | Up, Down, Home, End, Page Up, Page Down | move through the list, or by rows of tiles, with Shift to select |
 | Left, Right | one tile back or on, in the grid |
-| Ctrl+1, Ctrl+2 | list, grid |
+| Ctrl+1, Ctrl+2, Ctrl+3 | list, grid, sizes |
 | Ctrl and the wheel over the grid | smaller and larger tiles |
 | Enter | open |
 | Ctrl+click, Shift+click, Ctrl+A | select more, select all |

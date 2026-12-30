@@ -6,6 +6,7 @@ mod menu;
 mod panels;
 mod search_view;
 pub mod settings;
+mod sizes;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -459,6 +460,7 @@ enum Command {
     Move(Motion, bool),
     /// The list, or the grid.
     Show(Shape),
+    Sizes,
     SelectAll,
     SelectNone,
     Open,
@@ -576,6 +578,7 @@ fn command(key: &str, control: bool, alt: bool, shift: bool) -> Option<Command> 
         (true, false, "f") if !shift => Command::Search,
         (true, false, "1") if !shift => Command::Show(Shape::List),
         (true, false, "2") if !shift => Command::Show(Shape::Grid),
+        (true, false, "3") if !shift => Command::Sizes,
         (true, false, "c") if !shift => Command::Copy,
         (true, false, "x") if !shift => Command::Cut,
         (true, false, "v") if !shift => Command::Paste,
@@ -629,6 +632,7 @@ pub struct Shell {
     title_cache: Rc<RefCell<title::Cache>>,
     /// Tiles instead of rows.
     grid: grid::Grid,
+    sizes: sizes::Sizes,
     /// The handle of the list on screen.
     scroll: UniformListScrollHandle,
     /// The visit `scroll` was made for.
@@ -800,6 +804,7 @@ impl Shell {
             generated: args.rows,
             bench_scroll: args.bench_scroll,
             title_cache: Rc::default(),
+            sizes: sizes::Sizes::default(),
             grid: grid::Grid::new(store, views),
             scroll: UniformListScrollHandle::new(),
             handle_of: None,
@@ -1428,6 +1433,12 @@ impl Shell {
 
     /// Takes what has changed on disk. Returns false if the tab is gone.
     fn apply_change(&mut self, visit: u64, change: Change, cx: &mut Context<Self>) -> bool {
+        if self.counting_sizes()
+            && let Some(tab) = self.tabs.tabs().iter().find(|tab| tab.visit() == visit)
+        {
+            let touched = change.touched(tab.path());
+            self.sizes_touched(&touched);
+        }
         self.save_scroll();
         if !self.tabs.apply_change(visit, change) {
             return false;
@@ -1775,6 +1786,8 @@ impl Shell {
             return;
         }
         self.forget_faces(touched, window, cx);
+        self.sizes_touched(touched);
+        self.forget_map_pictures(touched, window, cx);
         let rows = self.row_previews.forget(touched);
         for (image, _) in self.previews.forget(touched).into_iter().chain(rows) {
             cx.drop_image(image, Some(window));
@@ -3124,6 +3137,9 @@ impl Shell {
 
     /// Moves the cursor with the keyboard and brings it into view.
     fn travel_to(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
+        if self.mapped() {
+            return self.travel_in_sizes(motion, extend, cx);
+        }
         if self.grid.shape == Shape::Grid {
             return self.travel_in_grid(motion, extend, cx);
         }
@@ -3196,6 +3212,7 @@ impl Shell {
         match command {
             Command::Move(motion, extend) => self.travel_to(motion, extend, cx),
             Command::Show(shape) => self.set_shape(shape, cx),
+            Command::Sizes => self.show_sizes(window, cx),
             Command::SelectAll => {
                 self.close_settings(cx);
                 self.tabs.select_all();
@@ -3230,7 +3247,10 @@ impl Shell {
             Command::PreviousTab => self.change(window, cx, |tabs| tabs.cycle(-1)),
             Command::ToggleHidden => self.change(window, cx, Tabs::toggle_hidden),
             // The tab's own task does the reading.
-            Command::Reload => self.tabs.reload(),
+            Command::Reload => {
+                self.count_anew();
+                self.tabs.reload();
+            }
             Command::Search => {
                 self.leave_trash();
                 self.open_search(cx);
@@ -3325,7 +3345,9 @@ impl Shell {
             }
             return;
         }
-        let tiles = self.grid.shape == Shape::Grid && !self.searching && !self.in_trash();
+        let tiles = (self.grid.shape == Shape::Grid || self.tabs.active().sizes())
+            && !self.searching
+            && !self.in_trash();
         let command = command(key, held.control, held.alt, held.shift).or_else(|| {
             tiles
                 .then(|| grid::sideways(key, held.control, held.alt, held.shift))
@@ -3597,6 +3619,11 @@ impl Shell {
                     this.close_settings(cx);
                     if event.modifiers.control {
                         this.tabs.toggle(ix);
+                    } else if event.modifiers.shift && this.mapped() {
+                        // The map has no order to stretch along: it is added.
+                        if !this.tabs.active().is_picked_at(ix) {
+                            this.tabs.toggle(ix);
+                        }
                     } else if event.modifiers.shift {
                         this.tabs.extend_to(ix);
                     } else {
@@ -3956,6 +3983,7 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_grid(window, cx);
+        self.sync_sizes(window, cx);
         self.restore_scroll();
         self.bring_selection();
         self.sync_files(window, cx);
@@ -4012,11 +4040,20 @@ impl Render for Shell {
                 self.results(cx),
             )
         } else {
-            (
-                self.breadcrumbs(cx).into_any_element(),
-                self.columns(cx).into_any_element(),
-                self.list(cx),
-            )
+            let crumbs = self.breadcrumbs(cx).into_any_element();
+            let rows = self.tabs.active().rows();
+            let mapped = rows
+                .and_then(|rows| rows.as_ref().ok())
+                .filter(|rows| !rows.is_empty() && self.mapped())
+                .map(|rows| rows.shown.clone());
+            match mapped {
+                Some(rows) => (
+                    crumbs,
+                    self.sizes_line().into_any_element(),
+                    self.size_map(rows, window, cx),
+                ),
+                None => (crumbs, self.columns(cx).into_any_element(), self.list(cx)),
+            }
         };
         let title = self.search_title(cx);
         let back = cx.listener(|this, _: &MouseDownEvent, window, cx| {
@@ -4313,6 +4350,7 @@ mod tests {
         let ctrl = |key, shift| command(key, true, false, shift);
         assert_eq!(ctrl("1", false), Some(Command::Show(Shape::List)));
         assert_eq!(ctrl("2", false), Some(Command::Show(Shape::Grid)));
+        assert_eq!(ctrl("3", false), Some(Command::Sizes));
         assert_eq!(ctrl("2", true), None);
         assert_eq!(command("2", false, false, false), None);
         assert!(!Command::Show(Shape::Grid).changes_files());

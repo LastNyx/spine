@@ -30,6 +30,7 @@ mod sandbox;
 mod search;
 mod selection;
 mod shelf;
+mod sizes;
 mod stage;
 mod tabs;
 mod theme;
