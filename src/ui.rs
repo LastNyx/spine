@@ -1,5 +1,6 @@
 //! The window's views.
 
+mod duplicates;
 mod files;
 mod framing;
 mod grid;
@@ -290,13 +291,16 @@ enum Mini {
 
 impl Mini {
     fn of(row: &Row) -> Mini {
+        Mini::of_file(Path::new(row.file_name()), row.is_dir)
+    }
+
+    fn of_file(path: &Path, is_dir: bool) -> Mini {
         const DOCUMENTS: [&str; 34] = [
             "c", "conf", "cpp", "css", "csv", "doc", "docx", "h", "html", "ini", "java", "js",
             "json", "log", "md", "odp", "ods", "odt", "pdf", "ppt", "pptx", "py", "rs", "rtf",
             "sh", "tex", "toml", "ts", "txt", "xls", "xlsx", "xml", "yaml", "yml",
         ];
-        let path = Path::new(row.file_name());
-        if row.is_dir {
+        if is_dir {
             Mini::Folder
         } else if stage::has_picture(path) && !stage::is_pdf(path) {
             Mini::Picture
@@ -3050,6 +3054,7 @@ impl Shell {
             .children(self.properties_view(cx))
             .children(self.pack_view(cx))
             .children(self.rebuild_view(cx))
+            .children(self.duplicates_view(window, cx))
             .children(self.rename_many_view(cx))
             .children(self.settings_view(cx));
         area.child(
@@ -3403,6 +3408,11 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        // So has the duplicates panel.
+        if self.duplicating() && self.duplicates_key(key, held, event.is_held, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         // The "Compress" panel has the keyboard; plain typing reaches its
         // name through the input handler.
         if self.packing() {
@@ -3564,6 +3574,7 @@ impl Shell {
             && !self.settings_open()
             && !self.packing()
             && !self.rebuilding()
+            && !self.duplicating()
             && !self.renaming()
             && !self.choosing()
             && self.files.rename.is_none()
@@ -4118,6 +4129,7 @@ impl Render for Shell {
         self.sync_pack(cx);
         self.sync_rename_many(cx);
         self.sync_rebuilt(cx);
+        self.sync_duplicates(window, cx);
         // A folder that was left gets no more small versions made.
         self.warm.open(self.tabs.active().visit());
         // The grid may have the stage's place.

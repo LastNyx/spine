@@ -55,6 +55,8 @@ pub(super) enum Entry {
     Trash,
     Extract,
     Compress,
+    /// Of one folder, or of the folder on show.
+    Duplicates,
     Properties,
     PutBack,
     /// In the Trash only, and it asks first.
@@ -99,6 +101,7 @@ impl Entry {
             | Entry::Terminal
             | Entry::Extract
             | Entry::Compress
+            | Entry::Duplicates
             | Entry::Pin
             | Entry::Unpin
             | Entry::MoveUp
@@ -121,6 +124,7 @@ impl Entry {
             Entry::DeleteForGood => "Delete",
             Entry::Extract
             | Entry::Compress
+            | Entry::Duplicates
             | Entry::PutBack
             | Entry::EmptyTrash
             | Entry::OpenWith
@@ -145,6 +149,7 @@ impl Entry {
             Entry::Trash => "Move to Trash",
             Entry::Extract => "Extract here",
             Entry::Compress => "Compress…",
+            Entry::Duplicates => "Find duplicates here…",
             Entry::Properties => "Properties",
             Entry::PutBack => "Put back",
             Entry::DeleteForGood => "Delete for good…",
@@ -342,6 +347,9 @@ fn row_items(
     items.extend(unpack_entry(count, unpack));
     items.push(entry(Entry::Compress));
     items.extend(pin_entry(pinning));
+    if place == Place::Folder && count == 1 && folder {
+        items.extend([Item::Line, entry(Entry::Duplicates)]);
+    }
     items.extend([Item::Line, entry(Entry::Properties)]);
     items
 }
@@ -366,6 +374,7 @@ fn space_items(place: Place, pasted: Pasted, pinning: Pinning) -> Option<Vec<Ite
             entry(Entry::CopyPath),
         ];
         items.extend(pin_entry(pinning));
+        items.extend([Item::Line, entry(Entry::Duplicates)]);
         items.extend([Item::Line, entry(Entry::Properties)]);
         items
     })
@@ -1112,6 +1121,9 @@ impl Shell {
                 } else if entry == Entry::Properties {
                     self.tabs.select_none();
                     self.show_properties(cx);
+                } else if entry == Entry::Duplicates {
+                    let folder = self.tabs.active().path().to_path_buf();
+                    self.open_duplicates(folder, window, cx);
                 } else if entry == Entry::Terminal {
                     self.open_terminal(self.tabs.active().path().to_path_buf(), cx);
                 } else if entry == Entry::CopyPath {
@@ -1174,6 +1186,9 @@ impl Shell {
                             (Entry::CopyPath, _) => this.copy_paths(&paths, cx),
                             (Entry::Extract, _) => this.unpack_paths(&paths, window, cx),
                             (Entry::Compress, _) => this.open_pack(window, cx),
+                            (Entry::Duplicates, Some(path)) => {
+                                this.open_duplicates(path, window, cx)
+                            }
                             (Entry::Pin, Some(path)) => this.set_pin(path, true, cx),
                             (Entry::Unpin, Some(path)) => this.set_pin(path, false, cx),
                             _ if view.place == Place::Results => {
@@ -1265,6 +1280,7 @@ impl Shell {
             | Entry::Terminal
             | Entry::Extract
             | Entry::Compress
+            | Entry::Duplicates
             | Entry::Pin
             | Entry::Unpin
             | Entry::MoveUp
@@ -1642,9 +1658,9 @@ mod tests {
     fn menu_of_the_empty_space_is_only_the_folders() {
         use Entry::*;
         let items = space_items(Place::Folder, Pasted::Files(3), Pinning::None).unwrap();
-        let all = [NewFolder, Paste, Terminal, CopyPath, Properties];
+        let all = [NewFolder, Paste, Terminal, CopyPath, Duplicates, Properties];
         assert_eq!(entries(&items), all);
-        assert_eq!(lines(&items), 2);
+        assert_eq!(lines(&items), 3);
         assert_eq!(
             space_items(Place::Trash, Pasted::Files(3), Pinning::None),
             None
@@ -1711,12 +1727,12 @@ mod tests {
     fn menu_keys_step_over_what_cannot_be_chosen() {
         let items = space_items(Place::Folder, Pasted::Nothing, Pinning::None).unwrap();
         // New folder, the greyed Paste, a line, terminal, path, a line,
-        // Properties.
+        // duplicates, a line, Properties.
         assert_eq!(step(&items, None, "home"), Some(0));
         assert_eq!(step(&items, Some(0), "down"), Some(3));
-        assert_eq!(step(&items, Some(6), "down"), Some(0));
-        assert_eq!(step(&items, Some(0), "up"), Some(6));
-        assert_eq!(step(&items, Some(0), "end"), Some(6));
+        assert_eq!(step(&items, Some(8), "down"), Some(0));
+        assert_eq!(step(&items, Some(0), "up"), Some(8));
+        assert_eq!(step(&items, Some(0), "end"), Some(8));
         assert_eq!(step(&items, Some(0), "a"), None);
     }
 
@@ -1909,13 +1925,16 @@ mod tests {
         for place in [Place::Folder, Place::Results] {
             let items = row_items(place, 1, true, NOT_ARCHIVES, pin);
             assert_eq!(pin_of(&items), Some(("Pin to places".into(), false)));
-            assert_eq!(
-                entries(&items),
-                [
-                    Open, Terminal, Copy, Cut, CopyPath, Rename, Trash, Compress, Pin, Properties
-                ]
-            );
-            assert_eq!(lines(&items), 4);
+            // Duplicates are not looked for from a result.
+            let mut all = vec![
+                Open, Terminal, Copy, Cut, CopyPath, Rename, Trash, Compress, Pin,
+            ];
+            if place == Place::Folder {
+                all.push(Duplicates);
+            }
+            all.push(Properties);
+            assert_eq!(entries(&items), all);
+            assert_eq!(lines(&items), if place == Place::Folder { 5 } else { 4 });
             let unpin = row_items(place, 1, true, NOT_ARCHIVES, Pinning::Unpin);
             assert_eq!(pin_of(&unpin), Some(("Unpin from places".into(), false)));
         }
@@ -1947,9 +1966,11 @@ mod tests {
             space_items(Place::Folder, Pasted::Nothing, Pinning::Pin { off: false }).unwrap();
         assert_eq!(
             entries(&items),
-            [NewFolder, Paste, Terminal, CopyPath, Pin, Properties]
+            [
+                NewFolder, Paste, Terminal, CopyPath, Pin, Duplicates, Properties
+            ]
         );
-        assert_eq!(lines(&items), 2);
+        assert_eq!(lines(&items), 3);
         let unpin = space_items(Place::Folder, Pasted::Nothing, Pinning::Unpin).unwrap();
         assert_eq!(pin_of(&unpin), Some(("Unpin from places".into(), false)));
         // Not in the Trash or over results.

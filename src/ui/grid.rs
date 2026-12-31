@@ -201,6 +201,7 @@ impl Shell {
             && !self.properties_open()
             && !self.packing()
             && !self.rebuilding()
+            && !self.duplicating()
             && !self.renaming()
             && !dropped
     }

@@ -1010,8 +1010,6 @@ pub fn trash(
 /// Moves the spare copies of `groups` to the Trash, as one step. Each is
 /// looked at and compared with the kept copy right before it goes; one that
 /// may not go stays, and is said.
-// The screen that presses it comes in its own change.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn trash_spares(
     history: &Mutex<History>,
     groups: &[Spares],

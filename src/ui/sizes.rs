@@ -277,6 +277,12 @@ impl Shell {
             false,
         )
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_rebuilt(window, cx)));
+        let duplicates = button("duplicates-here", "Find duplicates…", false).on_click(
+            cx.listener(|this, _: &ClickEvent, window, cx| {
+                let folder = this.tabs.active().path().to_path_buf();
+                this.open_duplicates(folder, window, cx);
+            }),
+        );
         div()
             .flex_shrink_0()
             .pl(px(ROW_LEFT))
@@ -290,6 +296,7 @@ impl Shell {
             .text_color(rgb(theme::now().dim))
             .child(sizes::line(sum, hidden, &away))
             .when(rebuilt > 0, |d| d.child(again))
+            .child(duplicates)
     }
 
     /// The tiles. Those of the folder itself are its rows.

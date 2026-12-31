@@ -86,6 +86,14 @@ The preview of a file found this way shows where your words are. A line at its t
 
 Press on empty space in a folder and drag: a frame is drawn, and everything it touches is selected. In the grid that is anywhere outside the tiles; in the list, right of a name's text and below the last row. A drag from a name, a small picture or a tile still drags the file. With Ctrl or Shift held at the press the frame adds to the selection, else it replaces it. Near the top or bottom edge the list scrolls, faster the farther you go, and the wheel works too. Escape, or leaving the window, brings the old selection back. A label at the pointer says how many are selected and how large they are. It works in folders, not in Sizes, search results, the Trash or archives.
 
+## Duplicates
+
+**Find duplicates here…** in the menu of one folder looks in that folder, in the menu of empty space in the folder on show; **Find duplicates…** above the map in Sizes does the latter too. It compares byte for byte, in the folder and below it; names do not matter. Hidden files, hidden folders, `node_modules`, links, empty files and other drives are left out. It is not offered in the Trash or in search results.
+
+The panel says how much the extra copies take. **Keep the oldest** (the start), **Keep the newest** or **Keep those in this folder…**, which offers up to 12 folders, says which copy of every group stays. The copies of the picked group are side by side, and all groups are listed below, those that take the most first. **Keep** moves to another copy, and a copy whose box you untick stays too. One copy of each group always stays.
+
+**Move N copies to Trash** is one step, and one undo brings all back. Right before a copy goes, it and the kept one are compared again; what changed stays and is named. The space is free once you empty the Trash. Closing the panel or leaving the folder stops the search.
+
 ## Moving files
 
 <table>
@@ -233,7 +241,7 @@ A test kills the program at random moments during copies, moves, merges and undo
 
 ## Not there yet
 
-Sharing copied or cut files with other programs on X11 or on a desktop without `ext_data_control_v1`, changing the owner, permissions of everything inside a folder, ACLs, network folders, packages, archives with a password, adding to or changing an archive, extracting to another folder, finding duplicates, search inside files.
+Sharing copied or cut files with other programs on X11 or on a desktop without `ext_data_control_v1`, changing the owner, permissions of everything inside a folder, ACLs, network folders, packages, archives with a password, adding to or changing an archive, extracting to another folder.
 
 ## How it is made
 

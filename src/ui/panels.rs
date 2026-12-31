@@ -232,8 +232,9 @@ pub(super) struct Panels {
     pack: Option<Packing>,
     rename: Option<Renaming>,
     rebuilt: Option<RebuiltView>,
+    pub(super) duplicates: Option<super::duplicates::View>,
     /// Selections the panel was opened on.
-    selections: u64,
+    pub(super) selections: u64,
     pub(super) updates: Updates,
     pub(super) strip: Strip,
     /// The history moved on since `strip` was taken.
@@ -314,7 +315,7 @@ fn ringed(button: gpui::Stateful<gpui::Div>, focused: bool) -> gpui::Stateful<gp
     }))
 }
 
-fn plain(text: &str) -> String {
+pub(super) fn plain(text: &str) -> String {
     text.replace(char::is_control, " ")
 }
 
@@ -469,6 +470,7 @@ impl Shell {
         self.close_pack(cx);
         self.close_rename_many(cx);
         self.close_rebuilt(cx);
+        self.close_duplicates(cx);
         let open = self.panels.properties.take().is_some();
         if open {
             cx.notify();
