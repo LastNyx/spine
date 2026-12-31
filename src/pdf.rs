@@ -69,6 +69,26 @@ pub fn info(path: &Path, page: u32, cancel: &Cancel) -> Result<Info, String> {
     parse(&String::from_utf8_lossy(&said), page).ok_or_else(|| "not a readable PDF".into())
 }
 
+/// Bytes of text taken from one PDF. A `Vec` that grows by doubling ends at
+/// this, not past it.
+const TEXT: usize = 16 << 20;
+
+/// Whether `text` has what it needs to run.
+pub fn has_text_tool() -> bool {
+    Path::new("/usr/bin/pdftotext").exists() && Path::new(sandbox::BWRAP).exists()
+}
+
+/// The text of all pages, in UTF-8, as a run in the background. What was read
+/// before an error comes too.
+pub fn text(path: &Path, cancel: &Cancel) -> (Vec<u8>, Result<(), Error>) {
+    let args = ["-enc", "UTF-8", sandbox::INPUT, "-"];
+    let limits = Limits {
+        output: TEXT,
+        ..Limits::default()
+    };
+    sandbox::run_spare("pdftotext", &args, path, limits, cancel)
+}
+
 /// The size a page of `page` points has when it fits whole into `room` pixels.
 fn fitted(page: (f32, f32), room: (u32, u32)) -> (u32, u32) {
     let scale = (room.0 as f32 / page.0).min(room.1 as f32 / page.1);

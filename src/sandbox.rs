@@ -107,34 +107,57 @@ impl std::fmt::Display for Error {
     }
 }
 
-static SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// The places in use.
+struct Places {
+    running: usize,
+    /// One of them is held by a spare run.
+    spare: bool,
+}
+
+static SLOTS: (Mutex<Places>, Condvar) = (
+    Mutex::new(Places {
+        running: 0,
+        spare: false,
+    }),
+    Condvar::new(),
+);
 
 /// One of the `RUNNING` places.
-struct Slot;
+struct Slot {
+    spare: bool,
+}
 
 impl Slot {
-    fn take(cancel: &Cancel) -> Result<Slot, Error> {
-        let (running, freed) = &SLOTS;
-        let mut count = running.lock().unwrap_or_else(PoisonError::into_inner);
-        while *count >= RUNNING {
+    /// A `spare` run is one in the background: only one of those has a place
+    /// at a time, so the others are never all held up by them.
+    fn take(cancel: &Cancel, spare: bool) -> Result<Slot, Error> {
+        let (places, freed) = &SLOTS;
+        let mut held = places.lock().unwrap_or_else(PoisonError::into_inner);
+        while held.running >= RUNNING || (spare && held.spare) {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            count = freed
-                .wait_timeout(count, LOOK)
+            held = freed
+                .wait_timeout(held, LOOK)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        *count += 1;
-        Ok(Slot)
+        held.running += 1;
+        held.spare |= spare;
+        Ok(Slot { spare })
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let (running, freed) = &SLOTS;
-        *running.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
-        freed.notify_one();
+        let (places, freed) = &SLOTS;
+        let mut held = places.lock().unwrap_or_else(PoisonError::into_inner);
+        held.running -= 1;
+        if self.spare {
+            held.spare = false;
+        }
+        // The one woken alone might be a spare run that may not go yet.
+        freed.notify_all();
     }
 }
 
@@ -358,7 +381,21 @@ pub fn run_partial<A: AsRef<OsStr>>(
     cancel: &Cancel,
 ) -> (Vec<u8>, Result<(), Error>) {
     let mut output = Vec::new();
-    let ended = collect(program, args, input, limits, cancel, &mut output);
+    let ended = collect(program, args, input, limits, cancel, false, &mut output);
+    (output, ended)
+}
+
+/// `run_partial` for work in the background, which leaves a place free for
+/// what is on show.
+pub fn run_spare<A: AsRef<OsStr>>(
+    program: &str,
+    args: &[A],
+    input: &Path,
+    limits: Limits,
+    cancel: &Cancel,
+) -> (Vec<u8>, Result<(), Error>) {
+    let mut output = Vec::new();
+    let ended = collect(program, args, input, limits, cancel, true, &mut output);
     (output, ended)
 }
 
@@ -368,6 +405,7 @@ fn collect<A: AsRef<OsStr>>(
     input: &Path,
     limits: Limits,
     cancel: &Cancel,
+    spare: bool,
     output: &mut Vec<u8>,
 ) -> Result<(), Error> {
     let failed = |why: io::Error| Error::Failed(why.to_string());
@@ -376,7 +414,7 @@ fn collect<A: AsRef<OsStr>>(
         return Err(Error::Failed("not a file".into()));
     }
     let input = std::path::absolute(input).map_err(failed)?;
-    let _slot = Slot::take(cancel)?;
+    let _slot = Slot::take(cancel, spare)?;
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }

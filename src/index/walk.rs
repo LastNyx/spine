@@ -234,7 +234,10 @@ fn stamp_of(folder: &fs::Metadata) -> Option<Stamp> {
 }
 
 /// Whether the contents of the folder at `path` are left out for what is in it.
-fn unwanted<'a>(path: &Path, listing: impl Iterator<Item = (&'a OsStr, bool)> + Clone) -> bool {
+pub(crate) fn unwanted<'a>(
+    path: &Path,
+    listing: impl Iterator<Item = (&'a OsStr, bool)> + Clone,
+) -> bool {
     let has = |name: &str| listing.clone().any(|(entry, _)| entry == name);
     let has_dir = |name: &str| listing.clone().any(|(entry, dir)| dir && entry == name);
     let name = path.file_name().unwrap_or_default();
@@ -266,7 +269,7 @@ pub fn left_out(path: &Path, mounts: &[PathBuf]) -> bool {
         })
 }
 
-fn skipped_by_name(path: &Path, mounted: bool) -> bool {
+pub(crate) fn skipped_by_name(path: &Path, mounted: bool) -> bool {
     let name = path.file_name().unwrap_or_default();
     name.as_bytes().starts_with(b".") || name == "node_modules" || name == "__pycache__" || mounted
 }

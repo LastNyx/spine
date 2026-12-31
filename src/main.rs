@@ -9,6 +9,7 @@ mod frame;
 mod grid;
 mod history;
 mod index;
+mod inside;
 mod jobs;
 mod kept_tabs;
 mod listing;

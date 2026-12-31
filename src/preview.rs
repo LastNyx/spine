@@ -30,8 +30,6 @@ const MAX_ALLOC: u64 = 1 << 30;
 /// The largest side of a thumbnail worth reading.
 const THUMBNAIL_SIDE: u32 = 4096;
 const THUMBNAIL_BYTES: u64 = 16 << 20;
-/// What decides whether a file is text.
-const SNIFF: usize = 8 << 10;
 /// The most that is read of a text file.
 const TEXT_BYTES: u64 = 256 << 10;
 const TEXT_LINES: usize = 200;
@@ -763,16 +761,22 @@ fn exif_thumbnail(path: &Path) -> Option<DynamicImage> {
     Some(thumbnail)
 }
 
-/// The first lines of `bytes`, if they are text: valid UTF-8 without NUL in the
-/// first 8 KB. A character cut off at an end is left out.
-pub fn text_lines(bytes: &[u8]) -> Option<Vec<String>> {
+/// Bytes from the start of a file that tell whether it is text.
+pub const SNIFF: usize = 8 << 10;
+
+/// Whether `bytes` are text: valid UTF-8 without NUL in the first 8 KB.
+pub fn is_text(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(SNIFF)];
-    if head.contains(&0) {
-        return None;
-    }
-    if let Err(error) = std::str::from_utf8(head)
-        && error.error_len().is_some()
-    {
+    !head.contains(&0)
+        && std::str::from_utf8(head)
+            .err()
+            .is_none_or(|error| error.error_len().is_none())
+}
+
+/// The first lines of `bytes`, if [`is_text`]. A character cut off at an end is
+/// left out.
+pub fn text_lines(bytes: &[u8]) -> Option<Vec<String>> {
+    if !is_text(bytes) {
         return None;
     }
     let whole = match std::str::from_utf8(bytes) {
