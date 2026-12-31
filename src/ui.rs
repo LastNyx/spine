@@ -1,6 +1,7 @@
 //! The window's views.
 
 mod files;
+mod framing;
 mod grid;
 mod inside_stage;
 mod menu;
@@ -85,6 +86,8 @@ const ROW_TEXT: f32 = 14.0;
 const ROW_LEFT: f32 = 14.0;
 const ROW_RIGHT: f32 = 18.0;
 const ROW_GAP: f32 = 10.0;
+/// Where the name of a row begins.
+const NAME_LEFT: f32 = ROW_LEFT + MINI.0 + ROW_GAP;
 const SIZE_COLUMN: f32 = 68.0;
 const DATE_COLUMN: f32 = 82.0;
 /// Where a result is, in place of the date while searching.
@@ -93,6 +96,27 @@ const PLACE_COLUMN: f32 = 170.0;
 /// A decoded picture, and whether it is drawn as it is, pixel for pixel, rather
 /// than over all of its frame.
 type Shown = (Arc<RenderImage>, bool);
+
+/// The name of a row of the list, cut to its column, and the face it is in.
+fn row_name(row: &Row, window: &Window) -> (String, Font) {
+    // A folder has no size, so its name gets that column too.
+    let size = if row.is_dir {
+        0.0
+    } else {
+        ROW_GAP + SIZE_COLUMN
+    };
+    let room = COLUMN - NAME_LEFT - ROW_RIGHT - size - ROW_GAP - DATE_COLUMN;
+    let face = if row.is_dir {
+        font("Spine Text").bold()
+    } else {
+        font("Spine Text")
+    };
+    let name = row.name.replace(char::is_control, " ");
+    let shown = listing::cut_tail(&name, room, |text| {
+        line_width(window, &face, ROW_TEXT, text)
+    });
+    (shown, face)
+}
 
 fn picture_view((image, as_is): &Shown, scale: f32) -> gpui::Div {
     let frame = div().size_full();
@@ -633,6 +657,8 @@ pub struct Shell {
     title_cache: Rc<RefCell<title::Cache>>,
     /// Tiles instead of rows.
     grid: grid::Grid,
+    /// The frame being drawn over the list.
+    framing: framing::Framing,
     sizes: sizes::Sizes,
     /// The handle of the list on screen.
     scroll: UniformListScrollHandle,
@@ -822,6 +848,7 @@ impl Shell {
             title_cache: Rc::default(),
             sizes: sizes::Sizes::default(),
             grid: grid::Grid::new(store, views),
+            framing: framing::Framing::default(),
             scroll: UniformListScrollHandle::new(),
             handle_of: None,
             shown: None,
@@ -944,6 +971,7 @@ impl Shell {
                 this.check_pins(cx);
             } else {
                 this.close_menu(cx);
+                this.cancel_frame(cx);
                 this.window_left(window, cx);
             }
         })
@@ -3350,6 +3378,15 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        // While a frame is drawn, Escape ends it and no other key does
+        // anything.
+        if self.framing.select.dragging() {
+            if key == "escape" {
+                self.cancel_frame(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         // Before every other key: nothing behind the question may take one.
         if self.question_key(key, held, event.is_held, window, cx) {
             cx.stop_propagation();
@@ -3589,18 +3626,8 @@ impl Shell {
             .and_then(Date::local)
             .zip(now)
             .map_or_else(String::new, |(then, now)| listing::format_date(then, now));
-        let taken = size.as_ref().map_or(0.0, |_| ROW_GAP + SIZE_COLUMN) + ROW_GAP + DATE_COLUMN;
-        let room = COLUMN - ROW_LEFT - ROW_RIGHT - MINI.0 - ROW_GAP - taken;
         let id = row.id;
-        let face = if row.is_dir {
-            font("Spine Text").bold()
-        } else {
-            font("Spine Text")
-        };
-        let name = row.name.replace(char::is_control, " ");
-        let shown = listing::cut_tail(&name, room, |text| {
-            line_width(window, &face, ROW_TEXT, text)
-        });
+        let (shown, _) = row_name(row, window);
         let path = self.tabs.active().path().join(row.file_name());
         let field = self.rename_field(row.file_name());
         let (_, mini_fade) = cut_fade(self.files.shelf.is_cut(&path), picked);
@@ -3844,9 +3871,10 @@ impl Shell {
             Some(Ok(rows)) => {
                 let rows = rows.shown.clone();
                 if self.gridded() {
-                    return self.tile_list(rows, cx);
+                    let tiles = self.tile_list(rows, cx);
+                    return self.framed(tiles, cx);
                 }
-                uniform_list(
+                let list = uniform_list(
                     "rows",
                     rows.len(),
                     cx.processor(
@@ -3868,7 +3896,8 @@ impl Shell {
                 )
                 .track_scroll(&self.scroll)
                 .size_full()
-                .into_any_element()
+                .into_any_element();
+                self.framed(list, cx)
             }
         }
     }
@@ -4076,11 +4105,16 @@ impl Render for Shell {
         self.sync_sizes(window, cx);
         self.restore_scroll();
         self.bring_selection();
+        self.sync_frame(window);
+        // The stage waits until the frame is let go.
+        let framing = self.framing.select.dragging();
         self.sync_files(window, cx);
         self.sync_looks(window, cx);
         self.sync_menu();
         self.sync_settings(window, cx);
-        self.sync_properties(cx);
+        if !framing {
+            self.sync_properties(cx);
+        }
         self.sync_pack(cx);
         self.sync_rename_many(cx);
         self.sync_rebuilt(cx);
@@ -4090,7 +4124,7 @@ impl Render for Shell {
         let full = self.stage_hidden();
         if full {
             self.unload_stage(window, cx);
-        } else {
+        } else if !framing {
             self.sync_stage(window, cx);
             self.wait_on_video(cx);
             self.sync_mosaic(window, cx);

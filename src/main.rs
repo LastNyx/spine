@@ -6,6 +6,7 @@ mod default_app;
 mod dnd;
 mod doomed;
 mod frame;
+mod frame_select;
 mod grid;
 mod history;
 mod index;

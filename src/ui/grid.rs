@@ -808,7 +808,9 @@ fn ctrl_wheel(cx: &mut Context<Shell>) -> impl IntoElement + use<> {
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                // Ctrl held for a frame adds to the selection: it scrolls.
                 if phase != DispatchPhase::Capture
+                    || shell.read(cx).framing.select.dragging()
                     || !event.modifiers.control
                     || !hitbox.should_handle_scroll(window)
                 {

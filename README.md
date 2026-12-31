@@ -82,6 +82,10 @@ While a search is on, **Names** and **Inside files** above the title choose what
 
 The preview of a file found this way shows where your words are. A line at its top says **Match 2 of 5**, with **Previous** and **Next**; F3 and Shift+F3 do the same and go round at the ends. Text is shown from 200 lines before the match to 200 lines after it, every match marked and the current one in the accent colour, with long lines cut around the word. A PDF shows the page with the match and a frame around each word found; a word split over two lines may have none. Once you have picked a result, Space shows it over the whole window, and Space or Escape brings the list back.
 
+## Select with a frame
+
+Press on empty space in a folder and drag: a frame is drawn, and everything it touches is selected. In the grid that is anywhere outside the tiles; in the list, right of a name's text and below the last row. A drag from a name, a small picture or a tile still drags the file. With Ctrl or Shift held at the press the frame adds to the selection, else it replaces it. Near the top or bottom edge the list scrolls, faster the farther you go, and the wheel works too. Escape, or leaving the window, brings the old selection back. A label at the pointer says how many are selected and how large they are. It works in folders, not in Sizes, search results, the Trash or archives.
+
 ## Moving files
 
 <table>
@@ -198,6 +202,7 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Space, Escape | the stage fills the window, and back |
 | Backspace, Alt+Up | parent folder |
 | Alt+Left, Alt+Right, mouse side buttons | back, forward |
+| Drag on empty space, with Ctrl or Shift to add, Escape to undo | select with a frame |
 | Ctrl+T, Ctrl+W, Ctrl+Tab | new tab, close, switch |
 | Ctrl+Shift+T | open the tab closed last again, at its place, up to 20 back |
 | Middle click on a folder | open in a new tab |
