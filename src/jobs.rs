@@ -23,6 +23,7 @@ use crate::ops::trash::{Item, Trash};
 use crate::ops::undo::{History, Left, Undone, Why};
 use crate::ops::unpack;
 use crate::ops::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind, Progress};
+use crate::same::Spares;
 use crate::sizes::{self, Rebuilt};
 
 /// Where a running step is, for the line that shows it.
@@ -316,6 +317,7 @@ fn trouble(problem: &Problem) -> String {
         ProblemKind::ModeKept(why) => format!("keeps its permissions: {why}"),
         ProblemKind::LeftOut(what) => what.clone(),
         ProblemKind::NotRenamed(why) => format!("was not renamed: {why}"),
+        ProblemKind::Stays(why) => format!("stays: {why}"),
     };
     format!("{} {what}", name_of(&problem.path))
 }
@@ -1001,6 +1003,36 @@ pub fn trash(
         said: said(&out, Vec::new()),
         touched: touched(&out.changes),
         gone: gone_from(paths),
+        ..Done::default()
+    }
+}
+
+/// Moves the spare copies of `groups` to the Trash, as one step. Each is
+/// looked at and compared with the kept copy right before it goes; one that
+/// may not go stays, and is said.
+// The screen that presses it comes in its own change.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn trash_spares(
+    history: &Mutex<History>,
+    groups: &[Spares],
+    trash: &Trash,
+    control: &Control,
+) -> Done {
+    let paths: Vec<PathBuf> = groups
+        .iter()
+        .flat_map(|group| &group.spares)
+        .map(|spare| spare.path.clone())
+        .collect();
+    let mut step = Logged::start("trash", paths.len(), None, None);
+    let out = step.held(history, |history| {
+        history.trash_spares(groups.to_vec(), trash, control)
+    });
+    step.outcome(&out);
+    step.end();
+    Done {
+        said: said(&out, Vec::new()),
+        touched: touched(&out.changes),
+        gone: gone_from(&paths),
         ..Done::default()
     }
 }

@@ -797,7 +797,7 @@ fn only_ops_the_caches_and_tests_change_files() {
     ];
     // Spine's own files.
     const CACHES: [&str; 3] = ["preview_cache.rs", "index/store.rs", "log_file.rs"];
-    const ALLOWED: [(&str, &str); 37] = [
+    const ALLOWED: [(&str, &str); 38] = [
         // Spine's own program, the one kept before it, the folder beside them
         // in which a new one is checked, and the updater's state files.
         ("update.rs", "DirBuilder::"),
@@ -846,6 +846,7 @@ fn only_ops_the_caches_and_tests_change_files() {
         // Opened for reading only, which is checked below.
         ("open.rs", "OpenOptions"),
         ("preview.rs", "OpenOptions"),
+        ("same.rs", "OpenOptions"),
     ];
     fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in fs::read_dir(dir).unwrap() {

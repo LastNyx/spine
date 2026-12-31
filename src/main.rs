@@ -28,6 +28,9 @@ mod preview_cache;
 mod props;
 mod reader;
 mod rename_many;
+// The screen that searches comes in its own change.
+#[allow(dead_code)]
+mod same;
 mod sandbox;
 mod search;
 mod selection;
