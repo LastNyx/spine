@@ -20,7 +20,7 @@ use crate::ops::pack;
 use crate::ops::plan::Mode;
 use crate::ops::trash::Item as Trashed;
 use crate::shelf::Item as Held;
-use crate::tabs::{ROW_HEIGHT, Tabs};
+use crate::tabs::Tabs;
 use crate::{archive, frame, listing, pins, theme};
 
 const WIDTH: f32 = 250.0;
@@ -856,7 +856,11 @@ impl Shell {
                 let Some(path) = self.search.selected().map(|hit| hit.path.clone()) else {
                     return;
                 };
-                let at = row_point(&self.search_scroll, self.search.cursor, ROW_HEIGHT);
+                let at = row_point(
+                    &self.search_scroll,
+                    self.search.cursor,
+                    self.result_height(),
+                );
                 self.menu_on_result(&path, at, cx);
             }
             Place::Folder => {

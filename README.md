@@ -78,6 +78,8 @@ The big folder name is also the search field. Start typing anywhere and it searc
 
 The insides of hidden folders, `node_modules`, `.git`, caches, build folders and virtual environments are skipped. When nothing matches, one button searches them too.
 
+While a search is on, **Names** and **Inside files** above the title choose what is searched, and Ctrl+F switches between them. Inside files looks for your words in the text, code, Markdown and PDF files of the folder that was on show and of the folders below it, and **Search all of Home** widens it. It starts from two letters on. A file is listed when it has all the words, with the first line found and how often they are in it; the files with the most come first. It keeps no index, so it reads the files each time. Files over 20 MB are not read, at most 2,000 files are shown, and PDFs need `pdftotext`. Alt+Left, right after you leave such a search for a folder, brings it back.
+
 ## Moving files
 
 <table>

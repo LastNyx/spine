@@ -739,6 +739,15 @@ pub struct Shell {
     search: Search,
     engine: Arc<Engine>,
     search_scroll: UniformListScrollHandle,
+    /// Held while files are looked into; dropping it stops that.
+    inside_ticket: Option<crate::sandbox::Ticket>,
+    /// The search inside files that the folder on show was reached from, or
+    /// left, and the folder it was in.
+    behind: Option<(PathBuf, search::Kept)>,
+    /// "Names" and "Inside files", reached with Tab.
+    switch_focus: [FocusHandle; 2],
+    /// "Search all of Home", reached with Tab.
+    all_home_focus: FocusHandle,
     /// Stops the walk of the skipped folders that is running.
     live: Option<Arc<AtomicBool>>,
     /// The results come from such a walk, which has ended.
@@ -866,6 +875,10 @@ impl Shell {
             search: Search::default(),
             engine: Arc::default(),
             search_scroll: UniformListScrollHandle::new(),
+            inside_ticket: None,
+            behind: None,
+            switch_focus: [(); 2].map(|()| cx.focus_handle().tab_index(0).tab_stop(true)),
+            all_home_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             live: None,
             walked: false,
             moved: false,
@@ -3059,6 +3072,7 @@ impl Shell {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Tabs),
     ) {
+        self.behind = self.search_to_keep();
         self.leave_search();
         self.leave_trash();
         self.end_rename(window, cx);
@@ -3229,9 +3243,17 @@ impl Shell {
             }
             Command::Open => self.open_selected(window, cx),
             Command::Parent => self.change(window, cx, Tabs::up),
-            Command::Back => self.change(window, cx, |tabs| {
-                tabs.back();
-            }),
+            Command::Back => {
+                let behind = self.behind.take();
+                let mut moved = false;
+                self.change(window, cx, |tabs| moved = tabs.back());
+                if let Some((folder, kept)) = behind
+                    && moved
+                    && self.tabs.active().path() == folder
+                {
+                    self.search_again(kept, window, cx);
+                }
+            }
             Command::Forward => self.change(window, cx, |tabs| {
                 tabs.forward();
             }),
@@ -3255,7 +3277,12 @@ impl Shell {
             }
             Command::Search => {
                 self.leave_trash();
-                self.open_search(cx);
+                // In a search it switches what is searched.
+                if self.searching && !search::is_path(self.search.line.text()) {
+                    self.switch_searched(window, cx);
+                } else {
+                    self.open_search(cx);
+                }
             }
             Command::Copy => self.pick_up(Mode::Copy, cx),
             Command::Cut => self.pick_up(Mode::Move, cx),
@@ -3318,6 +3345,14 @@ impl Shell {
             if self.rename_many_key(key, held, event.is_held, window, cx) {
                 cx.stop_propagation();
             }
+            return;
+        }
+        // In a search Tab goes to the switch and "Search all of Home".
+        if self.searching
+            && self.files.rename.is_none()
+            && self.search_button_key(key, held, event.is_held, window, cx)
+        {
+            cx.stop_propagation();
             return;
         }
         // Tab reaches the Extract button of an archive, and Space or Enter
@@ -4019,6 +4054,7 @@ impl Render for Shell {
             self.sync_archive(window);
         }
         self.sync_extract_focus(window, cx);
+        self.sync_search_focus(window, cx);
         let rows = self.tabs.active().rows();
         self.painted = rows.and_then(|rows| {
             let rows = rows.as_ref().ok()?;
@@ -4048,7 +4084,7 @@ impl Render for Shell {
         self.answered_drawn = (results && self.search.ready()).then(|| self.search.asked());
         let (crumbs, columns, list) = if results {
             (
-                self.search_crumbs().into_any_element(),
+                self.search_crumbs(cx).into_any_element(),
                 self.search_columns().into_any_element(),
                 self.results(cx),
             )
@@ -4191,6 +4227,7 @@ impl Render for Shell {
                                                 .pt(px(20.))
                                                 .pl(px(ROW_LEFT))
                                                 .pr(px(ROW_RIGHT))
+                                                .children(self.search_switch(cx))
                                                 .child(crumbs)
                                                 .child(title),
                                         )
