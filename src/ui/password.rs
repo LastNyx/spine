@@ -322,9 +322,10 @@ impl Shell {
         self.password.is_some() && self.password_focus.is_focused(window)
     }
 
-    /// What Tab goes through on the stage.
+    /// What Tab goes through: the buttons above the map in Sizes, then those on
+    /// the stage.
     pub(super) fn stage_stops(&self) -> Vec<gpui::FocusHandle> {
-        if self.field_shown() {
+        let stage = if self.field_shown() {
             let mut stops = vec![self.password_focus.clone(), self.show_focus.clone()];
             if self.password.as_ref().is_some_and(Field::ready) {
                 stops.push(self.extract_focus.clone());
@@ -334,7 +335,8 @@ impl Shell {
             vec![self.extract_focus.clone()]
         } else {
             Vec::new()
-        }
+        };
+        self.with_line_stops(stage)
     }
 
     /// The file the selection or the search results are on.

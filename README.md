@@ -55,7 +55,7 @@ The grid takes the preview's place. Space shows the selected file over the whole
 
 ## Sizes
 
-**Sizes**, right of List and Grid, or Ctrl+3, draws the folder as a map: the area of a tile is the room it takes on disk. Folders are framed around what is in them, up to four levels. What would be under 26 px goes into one **+N smaller** tile, which opens the list sorted by size; if that would be too small as well, the line above says how many items are too small to draw. It also says how much is here, how much of the drive is free and how many folders could not be read.
+**Sizes**, right of List and Grid, or Ctrl+3, draws the folder as a map: the area of a tile is the room it takes on disk. Folders are framed around what is in them, up to four levels. What would be under 26 px goes into one **+N smaller** tile, which opens the list sorted by size; if that would be too small as well, the line above says how many items are too small to draw. It also says how much is here, how much of the drive is free and how many folders could not be read. Tab and Shift+Tab reach **… can be rebuilt…** and **Find duplicates…** on that line, and Space or Enter presses them.
 
 The tiles of the folder itself work like rows: click, Ctrl+click, double click or Enter to go in, Backspace out, the menu, Delete and dragging. The arrows go to the next tile in that direction, and Shift adds it to the selection. Hidden files are shown and counted, whatever the setting.
 

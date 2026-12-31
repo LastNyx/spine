@@ -790,6 +790,8 @@ pub struct Shell {
     switch_focus: [FocusHandle; 2],
     /// "Search all of Home", reached with Tab.
     all_home_focus: FocusHandle,
+    /// "… can be rebuilt…" and "Find duplicates…" above the map.
+    sizes_focus: [FocusHandle; 2],
     /// Stops the walk of the skipped folders that is running.
     live: Option<Arc<AtomicBool>>,
     /// The results come from such a walk, which has ended.
@@ -929,6 +931,7 @@ impl Shell {
             behind: None,
             switch_focus: [(); 2].map(|()| cx.focus_handle().tab_index(0).tab_stop(true)),
             all_home_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            sizes_focus: [(); 2].map(|()| cx.focus_handle().tab_index(0).tab_stop(true)),
             live: None,
             walked: false,
             moved: false,
@@ -3588,7 +3591,8 @@ impl Shell {
         cx.stop_propagation();
     }
 
-    /// True for a key that the stage's Extract button has taken.
+    /// True for a key that a stop of Tab has taken: the stage's Extract button
+    /// or a button above the map in Sizes.
     fn stage_key_taken(
         &mut self,
         key: &str,
@@ -3597,7 +3601,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let on_button = self.extract_focus.is_focused(window) || self.show_focus.is_focused(window);
+        let above = self.line_button_focused(window);
+        if above && key == "escape" {
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return true;
+        }
+        let on_button =
+            above || self.extract_focus.is_focused(window) || self.show_focus.is_focused(window);
         let open = !self.stage_stops().is_empty();
         match stage_key(
             key,
@@ -4197,6 +4208,7 @@ impl Render for Shell {
         }
         self.sync_extract_focus(window, cx);
         self.sync_search_focus(window, cx);
+        self.sync_line_focus(window, cx);
         let rows = self.tabs.active().rows();
         self.painted = rows.and_then(|rows| {
             let rows = rows.as_ref().ok()?;
@@ -4307,7 +4319,9 @@ impl Render for Shell {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
                     let on_stage = [&this.extract_focus, &this.password_focus, &this.show_focus];
-                    if on_stage.iter().any(|focus| focus.is_focused(window)) {
+                    if on_stage.iter().any(|focus| focus.is_focused(window))
+                        || this.line_button_focused(window)
+                    {
                         window.focus(&this.focus, cx);
                     }
                 }),
