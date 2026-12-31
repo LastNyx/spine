@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui::{
     ClickEvent, ClipboardItem, Context, ElementInputHandler, FontWeight, Modifiers, MouseButton,
-    MouseDownEvent, Window, canvas, div, prelude::*, px, rgb,
+    MouseDownEvent, Task, Window, canvas, div, prelude::*, px, rgb,
 };
 
 use super::{Shell, files, folder_name};
@@ -225,6 +225,66 @@ fn outcome(said: &mut Option<String>, made: bool, several: bool) -> Outcome {
     }
 }
 
+/// Who a key is for, as far as the password field goes.
+#[derive(Debug, PartialEq)]
+pub(super) enum FieldKey {
+    Field,
+    /// Back to the list.
+    Back,
+    /// No one's.
+    Nothing,
+    /// The field has not got the keyboard.
+    Elsewhere,
+}
+
+/// While a new listing has the field off the stage (`relisted`), the keyboard
+/// is still with it: no key may reach the list or the files.
+pub(super) fn field_key(key: &str, focused: bool, shown: bool, relisted: bool) -> FieldKey {
+    match () {
+        _ if !focused => FieldKey::Elsewhere,
+        _ if shown => FieldKey::Field,
+        _ if !relisted => FieldKey::Elsewhere,
+        _ if key == "escape" => FieldKey::Back,
+        _ => FieldKey::Nothing,
+    }
+}
+
+/// What Enter does with an archive while the stage is hidden.
+#[derive(Debug, PartialEq)]
+enum Entered {
+    /// To the password field.
+    Field,
+    /// In the other program, as any file.
+    Open,
+    Nothing,
+}
+
+/// `moved` if the folder or the selection changed while the lock was looked up.
+fn entered(locked: bool, moved: bool) -> Entered {
+    match (moved, locked) {
+        (true, _) => Entered::Nothing,
+        (false, true) => Entered::Field,
+        (false, false) => Entered::Open,
+    }
+}
+
+/// The first locked ZIP among `paths` and its size, looked up off the UI thread.
+fn find_locked(paths: Vec<PathBuf>, cx: &Context<Shell>) -> Task<Option<(PathBuf, u64)>> {
+    cx.background_spawn(async move {
+        let cancel = Cancel::default();
+        paths
+            .into_iter()
+            // A 7z or RAR is not tried here: unpacking says why it stays.
+            .find(|path| {
+                Lock::foreign(path).is_none() && unpack::lock_of(path, &cancel) == Some(Lock::Zip)
+            })
+            .map(|locked| {
+                let len = std::fs::metadata(&locked).map_or(0, |meta| meta.len());
+                (locked, len)
+            })
+    })
+}
+
 /// How high the header of an archive on the stage is.
 pub(super) fn head_height(field: Option<&Field>, lock: Option<Lock>, names_locked: bool) -> f32 {
     match (lock, field) {
@@ -320,18 +380,25 @@ impl Shell {
             window.focus(&self.password_focus, cx);
         }
         let held = self.password_focus.is_focused(window) || self.show_focus.is_focused(window);
-        // A new listing of the same archive takes the field off the stage for
-        // a moment; the keyboard stays with it.
-        let relisted = self.password.as_ref().is_some_and(|field| {
-            self.stage_free() && !field.several() && self.stage.awaits(&field.path)
-        });
-        if !shown && !relisted && held {
+        if !shown && !self.field_relisted() && held {
             window.focus(&self.focus, cx);
         }
     }
 
+    /// A new listing of the same archive takes the field off the stage for a
+    /// moment; the keyboard stays with it.
+    pub(super) fn field_relisted(&self) -> bool {
+        self.password.as_ref().is_some_and(|field| {
+            self.stage_free() && !field.several() && self.stage.awaits(&field.path)
+        })
+    }
+
     /// Enter on a locked ZIP that is on the stage goes to its field.
     pub(super) fn enter_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // The grid and Sizes may have the stage's place.
+        if !self.searching && self.stage_hidden() {
+            return self.enter_hidden(window, cx);
+        }
         // Nothing yet while the listing is on its way: whether it is locked is
         // not known, and another program would ask for the password itself.
         let coming = self.stage_free()
@@ -367,21 +434,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let visit = self.tabs.active().visit();
-        let asked = paths.clone();
-        let look = cx.background_spawn(async move {
-            let cancel = Cancel::default();
-            asked
-                .into_iter()
-                // A 7z or RAR is not tried here: unpacking says why it stays.
-                .find(|path| {
-                    Lock::foreign(path).is_none()
-                        && unpack::lock_of(path, &cancel) == Some(Lock::Zip)
-                })
-                .map(|locked| {
-                    let len = std::fs::metadata(&locked).map_or(0, |meta| meta.len());
-                    (locked, len)
-                })
-        });
+        let look = find_locked(paths.clone(), cx);
         cx.spawn_in(window, async move |this, cx| {
             let locked = look.await;
             this.update_in(cx, |this, window, cx| {
@@ -391,26 +444,69 @@ impl Shell {
                 let Some((path, len)) = locked else {
                     return this.unpack_paths(&paths, window, cx);
                 };
-                this.close_settings(cx);
-                // The grid may have the stage's place.
-                if this.stage_hidden() {
-                    this.switch_wide(cx);
-                }
-                // What was typed for the same picks stays.
-                let same = this
-                    .password
-                    .as_ref()
-                    .is_some_and(|field| field.picks == paths);
-                if !same {
-                    this.password = Some(Field::new(visit, paths, path, len));
-                }
-                if let Some(field) = &mut this.password {
-                    field.wants_keys = true;
-                }
-                cx.notify();
+                this.ask_password(paths, path, len, cx);
             })
         })
         .detach();
+    }
+
+    /// Widens the stage if it is hidden and puts the keyboard in the field for
+    /// `path`, the locked one of `picks`.
+    fn ask_password(
+        &mut self,
+        picks: Vec<PathBuf>,
+        path: PathBuf,
+        len: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_settings(cx);
+        // The grid may have the stage's place.
+        if self.stage_hidden() {
+            self.switch_wide(cx);
+        }
+        // What was typed for the same picks stays.
+        let same = self
+            .password
+            .as_ref()
+            .is_some_and(|field| field.picks == picks);
+        if !same {
+            let visit = self.tabs.active().visit();
+            self.password = Some(Field::new(visit, picks, path, len));
+        }
+        if let Some(field) = &mut self.password {
+            field.wants_keys = true;
+        }
+        cx.notify();
+    }
+
+    /// Enter on one archive while the stage is hidden: a locked ZIP asks for
+    /// its password, any other opens as ever. False if it is no archive.
+    fn enter_hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.picked_one().filter(|path| {
+            matches!(&self.selected_files()[..], [item] if !item.is_dir && item.path == *path)
+                && archive::is_archive(path)
+        }) else {
+            return false;
+        };
+        let visit = self.tabs.active().visit();
+        let look = find_locked(vec![path.clone()], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let locked = look.await;
+            this.update_in(cx, |this, window, cx| {
+                let moved = this.tabs.active().visit() != visit
+                    || this.picked_one().as_ref() != Some(&path)
+                    || this.selected_files().len() != 1;
+                match (entered(locked.is_some(), moved), locked) {
+                    (Entered::Field, Some((path, len))) => {
+                        this.ask_password(vec![path.clone()], path, len, cx);
+                    }
+                    (Entered::Open, _) => this.open_cursor(window, cx),
+                    _ => {}
+                }
+            })
+        })
+        .detach();
+        true
     }
 
     pub(super) fn edit_password(
@@ -783,6 +879,27 @@ mod tests {
         field.edit(|line| line.insert("x"));
         assert_eq!(field.wrong, None);
         assert_eq!(field.line.text(), "x");
+    }
+
+    #[test]
+    fn password_keys_wait_while_the_archive_is_listed_anew() {
+        for key in ["a", "delete", "enter", "backspace", "x", "tab", "f2"] {
+            assert_eq!(field_key(key, true, false, true), FieldKey::Nothing);
+            assert_eq!(field_key(key, true, true, false), FieldKey::Field);
+            // Without the keyboard in it, the list has its keys.
+            assert_eq!(field_key(key, false, false, true), FieldKey::Elsewhere);
+            assert_eq!(field_key(key, true, false, false), FieldKey::Elsewhere);
+        }
+        assert_eq!(field_key("escape", true, false, true), FieldKey::Back);
+    }
+
+    #[test]
+    fn password_enter_on_a_hidden_stage() {
+        assert_eq!(entered(true, false), Entered::Field);
+        assert_eq!(entered(false, false), Entered::Open);
+        // Another folder or selection by the time the answer comes.
+        assert_eq!(entered(true, true), Entered::Nothing);
+        assert_eq!(entered(false, true), Entered::Nothing);
     }
 
     #[test]

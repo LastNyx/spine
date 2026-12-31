@@ -57,6 +57,7 @@ use crate::{
 };
 use files::{Files, RowDrag};
 use panels::Panels;
+use password::FieldKey;
 use search_view::How;
 use settings::Settings;
 
@@ -3291,6 +3292,11 @@ impl Shell {
         if self.enter_field(window, cx) {
             return;
         }
+        self.open_cursor(window, cx);
+    }
+
+    /// What `open_selected` does where there is no password to ask for.
+    fn open_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut file = None;
         self.change(window, cx, |tabs| file = tabs.open_selected());
         // Made-up rows have no files behind them.
@@ -3431,12 +3437,26 @@ impl Shell {
         }
         // In the password field every key is its own: no search, nothing done
         // to files.
-        if self.field_focused(window) && self.field_shown() {
-            let typed = event.keystroke.key_char.is_some();
-            if self.password_key(key, typed, held, event.is_held, window, cx) {
-                cx.stop_propagation();
+        let focused = self.field_focused(window);
+        match password::field_key(key, focused, self.field_shown(), self.field_relisted()) {
+            FieldKey::Field => {
+                let typed = event.keystroke.key_char.is_some();
+                if self.password_key(key, typed, held, event.is_held, window, cx) {
+                    cx.stop_propagation();
+                }
+                return;
             }
-            return;
+            FieldKey::Back => {
+                window.focus(&self.focus, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            FieldKey::Nothing => {
+                cx.stop_propagation();
+                return;
+            }
+            FieldKey::Elsewhere => {}
         }
         // Ctrl+comma, and the keys of the Settings panel while it is open.
         if self.settings_key(key, held, event.is_held, window, cx) {

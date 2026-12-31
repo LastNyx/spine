@@ -684,6 +684,14 @@ pub enum Action {
     },
 }
 
+/// Why a redo of an extraction with a password does nothing. It may be read
+/// while another file is picked, so it names the archive.
+fn locked_again(archive: &Path) -> String {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.replace(char::is_control, " ");
+    format!("Extract {name} again: Spine does not keep the password.")
+}
+
 impl Action {
     /// The folder the step works in, as its journal tells it.
     fn folder(&self) -> Option<&Path> {
@@ -1129,9 +1137,10 @@ impl History {
                 })
             }
             Action::Rename { from, to } => move_into(from, to, control, &mut out),
-            Action::Unpack { locked: true, .. } => Err(Error::Unpack(
-                "Extract it again: Spine does not keep the password.".into(),
-            )),
+            Action::Unpack {
+                archive,
+                locked: true,
+            } => Err(Error::Unpack(locked_again(archive))),
             Action::Unpack { archive, .. } => {
                 unpack_into(archive, None, &mut false, control, &mut out)
             }

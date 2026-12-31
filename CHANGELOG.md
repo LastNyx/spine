@@ -13,6 +13,7 @@
 **Changed**
 
 - A drag now follows Alt+Tab into the other window.
+- PDFs that use the system's fonts are drawn much faster.
 
 ## 0.1.4
 

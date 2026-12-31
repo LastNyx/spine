@@ -717,7 +717,7 @@ fn unpack_locked_redo_is_refused() {
     let report = history.redo(redo, &world.trash, &control).unwrap();
     assert_eq!(
         report.outcome.error.map(|error| error.to_string()),
-        Some("Extract it again: Spine does not keep the password.".into())
+        Some("Extract two.zip again: Spine does not keep the password.".into())
     );
     assert!(report.outcome.changes.is_empty());
     assert_eq!(history.position(), 0);

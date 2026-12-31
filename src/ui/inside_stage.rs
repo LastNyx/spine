@@ -8,14 +8,14 @@ use std::sync::Arc;
 
 use gpui::{
     Context, FontWeight, HighlightStyle, RenderImage, ScrollStrategy, Stateful, StyledText, Window,
-    div, img, prelude::*, px, relative, rgb, uniform_list,
+    div, img, prelude::*, px, rgb, uniform_list,
 };
 use image::Frame;
 
 use super::{ROW_GAP, SHEET_MARGIN, Shell};
 use crate::inside::{self, Matches, Piece};
 use crate::sandbox::{Cancel, Ticket};
-use crate::{listing, pdf, preview, theme};
+use crate::{listing, pdf, preview, stage, theme};
 
 /// Height of the line at the top.
 const HEAD: f32 = 44.0;
@@ -23,6 +23,23 @@ const HEAD: f32 = 44.0;
 const LETTER: f32 = 8.5;
 /// Left and right of the text, as in the text preview.
 const SIDE: f32 = 32.0;
+
+/// Free between a word and the inner edge of its frame.
+const AIR: f32 = 2.0;
+const DRAWING: &str = "Drawing the page…";
+
+/// Left, top, width and height of the frame around a word at `rect`, shares of
+/// a `sheet` of that size: its `border` lies wholly outside the word.
+fn frame_place(rect: [f32; 4], sheet: (f32, f32), border: f32) -> [f32; 4] {
+    let [left, top, right, bottom] = rect;
+    let out = AIR + border;
+    [
+        left * sheet.0 - out,
+        top * sheet.1 - out,
+        (right - left) * sheet.0 + 2.0 * out,
+        (bottom - top) * sheet.1 + 2.0 * out,
+    ]
+}
 
 /// A PDF page with its matches.
 struct Page {
@@ -35,8 +52,8 @@ struct Page {
     frames: Vec<inside::Frame>,
 }
 
-/// What a page is drawn into, and how many pages there are.
-type Drawn = Result<(Page, u32), String>;
+/// A page as drawn, how many pages there are and its size in points.
+type Drawn = Result<(Page, u32, (f32, f32)), String>;
 
 pub(super) struct InsideStage {
     /// Tells late answers from wanted ones.
@@ -64,21 +81,32 @@ pub(super) struct InsideStage {
     refused: Option<String>,
 }
 
-fn draw(path: &Path, words: &str, number: u32, room: (u32, u32), cancel: &Cancel) -> Drawn {
+fn draw(path: &Path, number: u32, room: (u32, u32), cancel: &Cancel) -> Drawn {
     let info = pdf::info(path, number, cancel)?;
     let picture = pdf::render(path, number, &info, room, cancel)?;
     let pixels = preview::bgra(picture);
     let size = pixels.dimensions();
-    // With no places, the page is shown without marks.
-    let found = pdf::words(path, number, cancel).unwrap_or_default();
     let page = Page {
         number,
         room,
         size,
         image: Arc::new(RenderImage::new(vec![Frame::new(pixels)])),
-        frames: inside::frames(&found, words, info.size),
+        frames: Vec::new(),
     };
-    Ok((page, info.pages))
+    Ok((page, info.pages, info.size))
+}
+
+/// The places of the words on a page, which take longer than its picture.
+fn places(
+    path: &Path,
+    words: &str,
+    number: u32,
+    size: (f32, f32),
+    cancel: &Cancel,
+) -> Vec<inside::Frame> {
+    // With no places, the page is shown without marks.
+    let found = pdf::words(path, number, cancel).unwrap_or_default();
+    inside::frames(&found, words, size)
 }
 
 impl Shell {
@@ -216,14 +244,42 @@ impl Shell {
         shown.drawing = Ticket::default();
         let cancel = shown.drawing.watch();
         let (serial, path, words) = (shown.serial, shown.path.clone(), shown.words.clone());
-        let drawn = cx.background_spawn(async move { draw(&path, &words, number, room, &cancel) });
+        let (file, stop) = (path.clone(), cancel.clone());
+        let drawn = cx.background_spawn(async move { draw(&file, number, room, &stop) });
         cx.spawn_in(window, async move |this, cx| {
             let drawn = drawn.await;
+            let size = drawn.as_ref().ok().map(|&(_, _, size)| size);
             this.update_in(cx, |this, window, cx| {
                 this.take_page(serial, (number, room), drawn, window, cx);
+            })?;
+            let Some(size) = size else {
+                return Ok(());
+            };
+            let found = cx
+                .background_spawn(async move { places(&path, &words, number, size, &cancel) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.take_frames(serial, (number, room), found, cx);
             })
         })
         .detach();
+    }
+
+    fn take_frames(
+        &mut self,
+        serial: u64,
+        asked: (u32, (u32, u32)),
+        frames: Vec<inside::Frame>,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = self.inside_stage.as_mut();
+        let shown = shown.filter(|shown| shown.serial == serial && shown.asked == Some(asked));
+        if let Some(page) = shown.and_then(|shown| shown.page.as_mut())
+            && (page.number, page.room) == asked
+        {
+            page.frames = frames;
+            cx.notify();
+        }
     }
 
     fn take_page(
@@ -241,7 +297,7 @@ impl Shell {
             return;
         };
         let old = match drawn {
-            Ok((page, pages)) => {
+            Ok((page, pages, _)) => {
                 shown.pages = Some(pages);
                 shown.page.replace(page)
             }
@@ -414,15 +470,18 @@ impl Shell {
                     let (key, ordinal) = (found.key(shown.at), found.ordinal(shown.at));
                     inside::current_frame(&page.frames, &key, ordinal)
                 });
+            let sheet_size = (page.size.0 as f32 / scale, page.size.1 as f32 / scale);
             let mark = |ix: usize, rect: [f32; 4]| {
-                let [left, top, right, bottom] = rect;
+                let on = current == Some(ix);
+                let border = if on { 2.0 } else { 1.0 };
+                let [left, top, width, height] = frame_place(rect, sheet_size, border);
                 let mark = div()
                     .absolute()
-                    .left(relative(left))
-                    .top(relative(top))
-                    .w(relative(right - left))
-                    .h(relative(bottom - top));
-                if current == Some(ix) {
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(width))
+                    .h(px(height));
+                if on {
                     mark.border_2().border_color(rgb(theme::now().accent))
                 } else {
                     mark.border_1().border_color(rgb(theme::now().selected))
@@ -436,20 +495,22 @@ impl Shell {
             let sheet = div()
                 .relative()
                 .flex_shrink_0()
-                .w(px(page.size.0 as f32 / scale))
-                .h(px(page.size.1 as f32 / scale))
+                .w(px(sheet_size.0))
+                .h(px(sheet_size.1))
                 .child(img(page.image.clone()).size_full())
                 .children(marks);
             return Some(body.child(content.flex().items_center().justify_center().child(sheet)));
         }
-        let refused = shown.refused.clone().map(|why| {
+        // Also while a PDF is still searched for its matches.
+        let drawing = stage::is_pdf(&shown.path).then(|| DRAWING.to_string());
+        let said = shown.refused.clone().or(drawing).map(|line| {
             div()
                 .flex()
                 .justify_center()
                 .text_color(rgb(theme::now().dim))
-                .child(why)
+                .child(line)
         });
-        Some(body.child(content.flex().flex_col().justify_center().children(refused)))
+        Some(body.child(content.flex().flex_col().justify_center().children(said)))
     }
 
     /// The lines around the match, with the look of the text preview.
@@ -492,5 +553,24 @@ impl Shell {
             .font_family(self.mono.clone())
             .text_size(px(14.))
             .child(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_lies_outside_its_word_and_touches_no_letter() {
+        // A word from 100 to 150 and from 40 to 60 on the sheet.
+        let rect = [0.25, 0.25, 0.375, 0.375];
+        for border in [1.0, 2.0] {
+            let [left, top, width, height] = frame_place(rect, (400.0, 200.0), border);
+            // The inner edge is 2 px away on each side.
+            assert_eq!(left + border, 98.0);
+            assert_eq!(top + border, 48.0);
+            assert_eq!(left + width - border, 152.0);
+            assert_eq!(top + height - border, 77.0);
+        }
     }
 }

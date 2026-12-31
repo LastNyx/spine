@@ -236,6 +236,12 @@ fn boxed<A: AsRef<OsStr>>(
         .args(["--setenv", "HOME", "/tmp"])
         .args(["--ro-bind", "/usr", "/usr"])
         .args(["--ro-bind-try", "/etc/fonts", "/etc/fonts"])
+        // Without it, fontconfig reads every font of the system anew each time.
+        .args([
+            "--ro-bind-try",
+            "/var/cache/fontconfig",
+            "/var/cache/fontconfig",
+        ])
         // Where Debian and Ubuntu point some libraries through.
         .args(["--ro-bind-try", "/etc/alternatives", "/etc/alternatives"])
         .args(["--symlink", "usr/lib", "/lib"])
@@ -581,6 +587,27 @@ mod tests {
             let seen = String::from_utf8(list("/etc/alternatives")).unwrap();
             assert_eq!(seen.lines().count(), links.count());
         }
+    }
+
+    #[test]
+    fn the_font_cache_can_be_read_and_not_written() {
+        let folder = "/var/cache/fontconfig";
+        let Ok(files) = fs::read_dir(folder) else {
+            eprintln!("skipped: there is no {folder} on this system");
+            return;
+        };
+        let (_temp, input) = sample();
+        let read = |program, args: &[&str]| {
+            String::from_utf8(call(program, args, &input, Limits::default()).unwrap()).unwrap()
+        };
+        assert_eq!(read("ls", &["-A", folder]).lines().count(), files.count());
+        // Bound for reading only, whoever owns it.
+        let mounts = read("cat", &["/proc/self/mountinfo"]);
+        let options = mounts.lines().find_map(|line| {
+            let mut fields = line.split(' ').skip(4);
+            (fields.next() == Some(folder)).then(|| fields.next())?
+        });
+        assert!(options.is_some_and(|options| options.split(',').any(|o| o == "ro")));
     }
 
     #[test]
