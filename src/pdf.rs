@@ -69,6 +69,96 @@ pub fn info(path: &Path, page: u32, cancel: &Cancel) -> Result<Info, String> {
     parse(&String::from_utf8_lossy(&said), page).ok_or_else(|| "not a readable PDF".into())
 }
 
+/// Bytes of text taken from one PDF. A `Vec` that grows by doubling ends at
+/// this, not past it.
+const TEXT: usize = 16 << 20;
+
+/// Whether `text` has what it needs to run.
+pub fn has_text_tool() -> bool {
+    Path::new("/usr/bin/pdftotext").exists() && Path::new(sandbox::BWRAP).exists()
+}
+
+/// The text of all pages, in UTF-8, as a run in the background. What was read
+/// before an error comes too.
+pub fn text(path: &Path, cancel: &Cancel) -> (Vec<u8>, Result<(), Error>) {
+    sandbox::run_spare("pdftotext", &TEXT_ARGS, path, text_limits(), cancel)
+}
+
+/// `text` for the file on show, which does not wait behind the background run.
+pub fn text_on_show(path: &Path, cancel: &Cancel) -> (Vec<u8>, Result<(), Error>) {
+    sandbox::run_partial("pdftotext", &TEXT_ARGS, path, text_limits(), cancel)
+}
+
+const TEXT_ARGS: [&str; 4] = ["-enc", "UTF-8", sandbox::INPUT, "-"];
+
+fn text_limits() -> Limits {
+    Limits {
+        output: TEXT,
+        ..Limits::default()
+    }
+}
+
+/// A word on a page and the box around it, in points from the upper left of the
+/// page as it is shown.
+#[derive(Debug, PartialEq)]
+pub struct Word {
+    pub text: String,
+    /// Left, top, right, bottom.
+    pub frame: [f32; 4],
+}
+
+/// The words of `page`, counted from 1, and where they are.
+pub fn words(path: &Path, page: u32, cancel: &Cancel) -> Result<Vec<Word>, Error> {
+    let number = page.to_string();
+    // `-cropbox` as `render` draws it, so that the places fit the picture.
+    let args = [
+        "-f",
+        &number,
+        "-l",
+        &number,
+        "-cropbox",
+        "-bbox",
+        "-enc",
+        "UTF-8",
+        sandbox::INPUT,
+        "-",
+    ];
+    let said = sandbox::run("pdftotext", &args, path, Limits::default(), cancel)?;
+    Ok(parse_words(&String::from_utf8_lossy(&said)))
+}
+
+/// The `<word>` lines of what `pdftotext -bbox` printed. Its boxes are of the
+/// turned page, though the size it gives for the page is not.
+pub fn parse_words(said: &str) -> Vec<Word> {
+    said.lines().filter_map(parse_word).collect()
+}
+
+fn parse_word(line: &str) -> Option<Word> {
+    let rest = line.trim().strip_prefix("<word ")?;
+    let (attributes, rest) = rest.split_once('>')?;
+    let (text, _) = rest.rsplit_once("</word>")?;
+    let number = |name: &str| -> Option<f32> {
+        let (_, after) = attributes.split_once(name)?;
+        let (value, _) = after.strip_prefix("=\"")?.split_once('"')?;
+        value.parse().ok()
+    };
+    Some(Word {
+        // `&amp;` last, so that `&amp;lt;` stays `&lt;`.
+        text: text
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
+        frame: [
+            number("xMin")?,
+            number("yMin")?,
+            number("xMax")?,
+            number("yMax")?,
+        ],
+    })
+}
+
 /// The size a page of `page` points has when it fits whole into `room` pixels.
 fn fitted(page: (f32, f32), room: (u32, u32)) -> (u32, u32) {
     let scale = (room.0 as f32 / page.0).min(room.1 as f32 / page.1);

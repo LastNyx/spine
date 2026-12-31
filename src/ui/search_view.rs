@@ -5,13 +5,15 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, HighlightStyle,
-    Modifiers, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString,
-    StyledText, UTF16Selection, UnderlineStyle, Window, canvas, div, font, prelude::*, px, rgb,
-    uniform_list,
+    Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
+    HighlightStyle, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy,
+    SharedString, Stateful, StyledText, UTF16Selection, UnderlineStyle, Window, canvas, div, font,
+    prelude::*, px, rgb, transparent_black, uniform_list,
 };
 
 use super::{
@@ -22,9 +24,16 @@ use crate::bench::Answered;
 use crate::index::library::{self, Library};
 use crate::listing::{self, Date, Stat};
 use crate::mosaic::{self, Content, Wanted};
-use crate::search::{self, Found, Hit, Line, Live};
+use crate::search::{self, Found, Hit, InsideLine, Kept, Line, Live, Searched};
 use crate::tabs::ROW_HEIGHT;
-use crate::{open, reader, theme, title};
+use crate::{inside, open, reader, sandbox, theme, title};
+
+/// How long after the last letter the files are looked into.
+const PAUSE: Duration = Duration::from_millis(250);
+/// How often what a search inside files has found is taken.
+const TAKE: Duration = Duration::from_millis(100);
+/// Height of a result that shows the line found.
+const INSIDE_ROW: f32 = 50.0;
 
 /// How often the results are asked for again while the index is being built.
 const AGAIN: Duration = Duration::from_secs(1);
@@ -67,6 +76,8 @@ impl Shell {
     pub(super) fn open_search(&mut self, cx: &mut Context<Self>) {
         if self.searching {
             self.search.line.select_all();
+        } else {
+            self.behind = None;
         }
         self.searching = true;
         self.leave_wide(cx);
@@ -89,10 +100,384 @@ impl Shell {
         self.search.clear();
         self.engine.begin();
         self.stop_live();
+        self.stop_inside();
         self.walked = false;
         self.moved = false;
         self.held = None;
         self.indexing = None;
+    }
+
+    fn stop_inside(&mut self) {
+        // A dropped ticket cancels its search.
+        self.inside_ticket = None;
+    }
+
+    /// The folder that "Inside files" searches, with all below it.
+    fn inside_scope(&self) -> PathBuf {
+        if self.search.all_home {
+            home()
+        } else {
+            self.tabs.active().path().to_path_buf()
+        }
+    }
+
+    /// Looks into the files for the text as it is, once typing has paused.
+    fn search_inside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_inside();
+        self.stop_live();
+        self.engine.begin();
+        (self.walked, self.indexing) = (false, None);
+        let asked = self.search.asked();
+        let words = self.search.line.text().to_string();
+        if !search::enough(&words) {
+            self.search.forget_hits();
+            return;
+        }
+        let ticket = sandbox::Ticket::default();
+        let cancel = ticket.watch();
+        self.inside_ticket = Some(ticket);
+        let folder = self.inside_scope();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            let begun = this.update(cx, |this, cx| {
+                cx.notify();
+                this.search.begin_inside(asked)
+            });
+            if cancel.is_cancelled() || !matches!(begun, Ok(true)) {
+                return;
+            }
+            let (send, receive) = mpsc::channel();
+            // A thread of its own: it may run long.
+            thread::spawn(move || {
+                let ended = inside::search(&folder, &words, &cancel, &mut |batch| {
+                    let _ = send.send(batch);
+                });
+                if ended.is_err() {
+                    let _ = send.send(inside::Batch {
+                        unread: 1,
+                        ..inside::Batch::default()
+                    });
+                }
+            });
+            loop {
+                cx.background_executor().timer(TAKE).await;
+                let mut batches = Vec::new();
+                let over = loop {
+                    match receive.try_recv() {
+                        Ok(batch) => batches.push(batch),
+                        Err(TryRecvError::Empty) => break false,
+                        Err(TryRecvError::Disconnected) => break true,
+                    }
+                };
+                let taken = this.update_in(cx, |this, window, cx| {
+                    this.take_inside(asked, batches, over, window, cx)
+                });
+                if over || !matches!(taken, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Shows what search number `asked` has found. False once it is an old one.
+    fn take_inside(
+        &mut self,
+        asked: u64,
+        batches: Vec<inside::Batch>,
+        over: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if asked != self.search.asked() || !self.search.inside() {
+            return false;
+        }
+        let none = self.search.hits().is_empty();
+        let mut changed = over;
+        for batch in batches {
+            changed |= self.search.found_inside(asked, batch);
+        }
+        if !changed {
+            return true;
+        }
+        if none {
+            self.search_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        if over && self.search.inside_over(asked) {
+            self.search_scroll
+                .scroll_to_item(self.search.cursor, ScrollStrategy::Nearest);
+        }
+        self.read_stats(cx);
+        if self.search.ready()
+            && let Some(how) = self.held.take()
+        {
+            self.act(how, window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Ctrl+F while a search is on, and the words of the switch.
+    pub(super) fn switch_searched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_wide(cx);
+        self.close_settings(cx);
+        if !self.search.toggle_searched() {
+            return;
+        }
+        self.search.ask();
+        (self.moved, self.held) = (false, None);
+        self.ask_anew(window, cx);
+        cx.notify();
+    }
+
+    /// Runs the search that the switch says, for the text as it is.
+    fn ask_anew(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_live();
+        self.stop_inside();
+        self.walked = false;
+        if self.search.inside() {
+            self.search_inside(window, cx);
+        } else if self.showing_results() {
+            self.query(window, cx);
+        }
+    }
+
+    fn search_all_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.all_home = true;
+        self.search.ask();
+        self.search.forget_hits();
+        (self.moved, self.held) = (false, None);
+        self.ask_anew(window, cx);
+        cx.notify();
+    }
+
+    /// The search inside files that a change of folder is about to leave.
+    pub(super) fn search_to_keep(&self) -> Option<(PathBuf, Kept)> {
+        (self.showing_results() && self.search.inside())
+            .then(|| (self.tabs.active().path().to_path_buf(), self.search.keep()))
+    }
+
+    /// Back has arrived where a search inside files was left: shows it again.
+    pub(super) fn search_again(&mut self, kept: Kept, window: &mut Window, cx: &mut Context<Self>) {
+        self.searching = true;
+        self.leave_wide(cx);
+        self.close_settings(cx);
+        if self.search.restore(kept) {
+            self.search_scroll
+                .scroll_to_item(self.search.cursor, ScrollStrategy::Center);
+            self.read_stats(cx);
+        } else {
+            self.search_inside(window, cx);
+        }
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    /// The buttons of an open search, in the order Tab takes them.
+    /// Each with the number `press_search_button` knows it by.
+    fn search_buttons(&self) -> Vec<(usize, FocusHandle)> {
+        let mut buttons = Vec::new();
+        // A wide stage hides the list and what is over it.
+        if !self.wide.on() {
+            buttons.extend(self.switch_focus.iter().cloned().enumerate());
+            // Over the folder's own list there is no such button.
+            if self.showing_results()
+                && self.search.inside()
+                && search::offers_all_home(&self.inside_scope(), &home())
+            {
+                buttons.push((2, self.all_home_focus.clone()));
+            }
+        }
+        if self.inside_line_shown() {
+            buttons.extend((3..).zip(self.step_focus.iter().cloned()));
+        }
+        buttons
+    }
+
+    pub(super) fn search_button_focused(&self, window: &Window) -> bool {
+        let buttons = self.search_buttons();
+        buttons.iter().any(|(_, button)| button.is_focused(window))
+    }
+
+    /// Returns the keyboard to the list when the buttons are gone.
+    pub(super) fn sync_search_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut buttons = self.switch_focus.iter().chain([&self.all_home_focus]);
+        let left = !self.searching && buttons.any(|button| button.is_focused(window));
+        let mut steps = self.step_focus.iter();
+        if left || !self.inside_line_shown() && steps.any(|button| button.is_focused(window)) {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// Tab, and Enter or Space on a button of an open search. Returns false for
+    /// every other key, after giving the list the keyboard back.
+    pub(super) fn search_button_key(
+        &mut self,
+        key: &str,
+        held: Modifiers,
+        repeated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.path_typed() {
+            return false;
+        }
+        let mut buttons = self.search_buttons();
+        let own = buttons.len();
+        buttons.extend(
+            self.stage_stops()
+                .into_iter()
+                .map(|stop| (usize::MAX, stop)),
+        );
+        let on = buttons
+            .iter()
+            .position(|(_, button)| button.is_focused(window));
+        let plain = !(held.control || held.alt || held.platform);
+        let pressed = on.filter(|&on| on < own);
+        match key {
+            "tab" if plain => {
+                if !repeated {
+                    let next = search::next_button(on, buttons.len(), held.shift);
+                    let next = next.map_or(&self.focus, |next| &buttons[next].1);
+                    window.focus(next, cx);
+                }
+                true
+            }
+            "enter" | "space" if plain && !held.shift && pressed.is_some() => {
+                if !repeated {
+                    let ix = pressed.map_or(0, |on| buttons[on].0);
+                    self.press_search_button(ix, window, cx);
+                }
+                true
+            }
+            _ => {
+                if pressed.is_some() {
+                    window.focus(&self.focus, cx);
+                }
+                false
+            }
+        }
+    }
+
+    /// "Names", "Inside files", "Search all of Home", "Previous" or "Next".
+    /// The keyboard goes back to the list, so that typing goes on in the title.
+    fn press_search_button(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        match ix {
+            0 | 1 => {
+                let wanted = [Searched::Names, Searched::Inside][ix];
+                if self.search.searched != wanted {
+                    self.switch_searched(window, cx);
+                }
+            }
+            2 => self.search_all_home(window, cx),
+            _ => {
+                self.inside_step(if ix == 3 { -1 } else { 1 }, window, cx);
+            }
+        }
+    }
+
+    /// Makes `button` press number `ix`, by the pointer and with Tab.
+    pub(super) fn search_button(
+        &self,
+        button: Stateful<gpui::Div>,
+        ix: usize,
+        focus: &FocusHandle,
+        cx: &Context<Self>,
+    ) -> Stateful<gpui::Div> {
+        button
+            .cursor_pointer()
+            .border_2()
+            .border_color(transparent_black())
+            .track_focus(focus)
+            .focus_visible(|style| style.border_color(rgb(theme::now().text)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    // The button is not to keep the keyboard.
+                    window.prevent_default();
+                    this.press_search_button(ix, window, cx);
+                }),
+            )
+    }
+
+    /// "Names" and "Inside files", over the breadcrumb line. A typed path has
+    /// no switch.
+    pub(super) fn search_switch(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if !self.searching || self.path_typed() {
+            return None;
+        }
+        let words = [
+            ("names", "Names", Searched::Names),
+            ("inside", "Inside files", Searched::Inside),
+        ];
+        let words = words.into_iter().enumerate().map(|(ix, (id, label, is))| {
+            let current = self.search.searched == is;
+            let word = div()
+                .id(id)
+                .text_color(rgb(if current {
+                    theme::now().text
+                } else {
+                    theme::now().dim
+                }))
+                .when(current, |d| d.font_weight(gpui::FontWeight::BOLD))
+                .hover(|d| d.text_color(rgb(theme::now().text)))
+                .child(label);
+            self.search_button(word, ix, &self.switch_focus[ix], cx)
+        });
+        Some(
+            div()
+                .flex()
+                .gap(px(ROW_GAP))
+                .text_size(px(13.))
+                .children(words),
+        )
+    }
+
+    fn all_home_button(&self, cx: &mut Context<Self>) -> Option<Stateful<gpui::Div>> {
+        search::offers_all_home(&self.inside_scope(), &home()).then(|| {
+            let button = div()
+                .id("all-home")
+                .flex_shrink_0()
+                .px(px(8.))
+                .bg(rgb(theme::now().text))
+                .text_color(rgb(theme::now().background))
+                .hover(|d| {
+                    d.bg(rgb(theme::now().accent))
+                        .text_color(rgb(theme::now().on_accent))
+                })
+                .child("Search all of Home");
+            self.search_button(button, 2, &self.all_home_focus, cx)
+        })
+    }
+
+    /// Whether "Inside files" is over and has found nothing.
+    fn inside_found_nothing(&self) -> bool {
+        self.search.ready() && !self.search.looked.running && self.search.hits().is_empty()
+    }
+
+    /// The line over the results of "Inside files", and what it left out.
+    fn inside_columns(&self) -> gpui::Div {
+        let looked = self.search.looked;
+        let files = self.search.hits().len();
+        let line = search::inside_line(looked, self.search.matches(), files);
+        let note = |text: String| div().px(px(ROW_LEFT)).truncate().child(text);
+        div()
+            .flex_shrink_0()
+            .text_size(px(13.))
+            .text_color(rgb(theme::now().dim))
+            .children(line.map(|line| note(line).text_color(rgb(theme::now().text))))
+            .children(search::inside_notes(looked).into_iter().map(note))
+    }
+
+    /// How high the rows of the results on show are.
+    pub(super) fn result_height(&self) -> f32 {
+        let inside = self.search.hits().first();
+        if inside.is_some_and(|hit| hit.inside.is_some()) {
+            INSIDE_ROW
+        } else {
+            ROW_HEIGHT
+        }
     }
 
     /// How many entries the index holds, once it is loaded; for
@@ -137,6 +522,7 @@ impl Shell {
                 return;
             }
             self.searching = true;
+            self.behind = None;
             // The results need the list.
             self.leave_wide(cx);
             self.close_settings(cx);
@@ -150,7 +536,14 @@ impl Shell {
                 self.held = None;
                 self.stop_live();
                 self.search.ask();
-                self.query(window, cx);
+                self.stop_inside();
+                // The results need the list.
+                self.leave_wide(cx);
+                if self.search.inside() {
+                    self.search_inside(window, cx);
+                } else {
+                    self.query(window, cx);
+                }
             }
         }
         window.notify_text_input_changed(&self.focus);
@@ -238,7 +631,11 @@ impl Shell {
             cx.background_executor().timer(AGAIN).await;
             this.update_in(cx, |this, window, cx| {
                 this.waiting = false;
-                if this.showing_results() && this.indexing.is_some() && !this.path_typed() {
+                if this.showing_results()
+                    && this.indexing.is_some()
+                    && !this.path_typed()
+                    && !this.search.inside()
+                {
                     this.query(window, cx);
                 }
             })
@@ -339,6 +736,9 @@ impl Shell {
 
     /// Opens what Enter was pressed on.
     pub(super) fn act(&mut self, how: How, window: &mut Window, cx: &mut Context<Self>) {
+        if how == How::Open && !self.path_typed() && self.enter_field(window, cx) {
+            return;
+        }
         // What is shown may still answer an older text.
         if !self.search.ready() {
             self.held = Some(how);
@@ -508,7 +908,8 @@ impl Shell {
             (false, "down") if results => self.move_results(1, cx),
             (false, "pageup" | "pagedown") if results => {
                 let height = self.search_scroll.0.borrow().base_handle.bounds();
-                let page = ((f32::from(height.size.height) / ROW_HEIGHT) as isize - 1).max(1);
+                let row = self.result_height();
+                let page = ((f32::from(height.size.height) / row) as isize - 1).max(1);
                 self.move_results(if key == "pageup" { -page } else { page }, cx);
             }
             (false, "enter") if results => self.act(How::Open, window, cx),
@@ -588,7 +989,29 @@ impl Shell {
     }
 
     /// What stands where the breadcrumbs are while results show.
-    pub(super) fn search_crumbs(&self) -> gpui::Div {
+    pub(super) fn search_crumbs(&self, cx: &mut Context<Self>) -> gpui::Div {
+        if self.search.inside() {
+            let folder = search::told_folder(&self.inside_scope(), &home());
+            // With nothing found the button stands under the words for that.
+            let button = (!self.inside_found_nothing())
+                .then(|| self.all_home_button(cx))
+                .flatten();
+            return div()
+                .min_h(px(20.))
+                .flex()
+                .items_center()
+                .gap(px(ROW_GAP))
+                .text_size(px(13.))
+                .text_color(rgb(theme::now().dim))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("Inside files in {folder}")),
+                )
+                .children(button);
+        }
         let path = self.path_typed();
         let count = self
             .search
@@ -618,6 +1041,9 @@ impl Shell {
 
     /// The column names over the results, and what there is to know of them.
     pub(super) fn search_columns(&self) -> gpui::Div {
+        if self.search.inside() {
+            return self.inside_columns();
+        }
         let guess = self.search.guess.as_ref().map(|guess| {
             format!(
                 "Showing results for {}",
@@ -668,6 +1094,14 @@ impl Shell {
             .items_start()
             .gap(px(12.))
             .text_color(rgb(theme::now().dim));
+        if self.search.inside() {
+            if !self.inside_found_nothing() {
+                return note;
+            }
+            return note
+                .child("No file here has that text.")
+                .children(self.all_home_button(cx));
+        }
         if !self.search.ready() || self.live.is_some() {
             return note;
         }
@@ -718,7 +1152,14 @@ impl Shell {
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
                 let now = now.and_then(|now| Date::local(now.as_secs() as i64));
                 range
-                    .map(|ix| this.result(ix, &hits[ix], now, window, cx))
+                    .map(|ix| match &hits[ix].inside {
+                        Some(found) => this
+                            .inside_result(ix, &hits[ix], found, window, cx)
+                            .into_any_element(),
+                        None => this
+                            .result(ix, &hits[ix], now, window, cx)
+                            .into_any_element(),
+                    })
                     .collect::<Vec<_>>()
             }),
         )
@@ -827,50 +1268,8 @@ impl Shell {
             line_width(window, &plain, PLACE_TEXT, &text)
         });
         let place = place.replace(char::is_control, " ");
-        let (click, behind) = (hit.path.clone(), hit.path.clone());
-        let menu = hit.path.clone();
-        div()
-            .id(("hit", row.id as usize))
-            .w_full()
-            .h(px(ROW_HEIGHT))
-            .pl(px(ROW_LEFT))
-            .pr(px(ROW_RIGHT))
-            .flex()
+        result_row(hit, selected, ROW_HEIGHT, cx)
             .items_center()
-            .gap(px(ROW_GAP))
-            .when(selected, |d| {
-                d.bg(rgb(theme::now().accent))
-                    .text_color(rgb(theme::now().on_accent))
-            })
-            .when(!selected, |d| d.hover(|d| d.bg(rgb(theme::now().raised))))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    // The results may have changed since this row was drawn.
-                    let hits = this.search.hits();
-                    let Some(ix) = hits.iter().position(|hit| hit.path == click) else {
-                        return;
-                    };
-                    this.close_settings(cx);
-                    this.search.cursor = ix;
-                    this.moved = true;
-                    if event.click_count == 2 {
-                        this.open_result(None, Some(click.clone()), How::Open, window, cx);
-                    }
-                    cx.notify();
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(move |this, _, window, cx| this.open_behind(&behind, window, cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let at = event.position;
-                    this.menu_on_result(&menu, (f32::from(at.x), f32::from(at.y)), cx);
-                }),
-            )
             .child(mini)
             .child(
                 div()
@@ -894,6 +1293,79 @@ impl Shell {
                     .tooltip(move |_, cx| cx.new(|_| DragName(full.clone())).into())
                     .child(place),
             )
+    }
+
+    /// A result of "Inside files": its name, its folder, the line found with
+    /// the words marked, and how many places it has.
+    fn inside_result(
+        &self,
+        ix: usize,
+        hit: &Hit,
+        found: &InsideLine,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        /// The widest a name is beside its folder.
+        const NAME: f32 = 250.0;
+        let row = &hit.row;
+        let selected = ix == self.search.cursor;
+        let kind = Mini::of(row);
+        let preview = Mini::has_miniature(row)
+            .then(|| self.row_previews.get(&hit.path))
+            .flatten();
+        let mini = match preview {
+            Some(Content::Picture(picture)) => kind.view(Some(picture), selected),
+            _ => kind.view(None, selected),
+        };
+        let face = font("Spine Text").bold();
+        let name = row.name.replace(char::is_control, " ");
+        let (name, _) = listing::cut_name(&name, &[], NAME, |text| {
+            line_width(window, &face, ROW_TEXT, text)
+        });
+        let folder = hit.path.parent().unwrap_or(Path::new("/"));
+        let folder = search::told_folder(folder, &home());
+        let (line, marks) = search::shown_line(&found.text, &found.marks);
+        let marked = HighlightStyle {
+            background_color: Some(rgb(theme::now().selected).into()),
+            color: Some(rgb(theme::now().text).into()),
+            ..Default::default()
+        };
+        let marks = marks.into_iter().map(|range| (range, marked));
+        let dim = |d: gpui::Div| d.when(!selected, |d| d.text_color(rgb(theme::now().dim)));
+        result_row(hit, selected, INSIDE_ROW, cx)
+            .items_center()
+            .child(mini)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(ROW_GAP))
+                            .whitespace_nowrap()
+                            .child(div().font_weight(gpui::FontWeight::BOLD).child(name))
+                            .child(
+                                dim(div())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(PLACE_TEXT))
+                                    .child(folder),
+                            ),
+                    )
+                    .child(
+                        dim(div())
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(StyledText::new(line).with_highlights(marks)),
+                    ),
+            )
+            .child(div().flex_shrink_0().child(listing::group(found.count)))
     }
 
     /// Where the mosaic is to show the selected result, a folder.
@@ -951,14 +1423,70 @@ impl Shell {
     }
 }
 
+/// The row of a result, with what its presses do.
+fn result_row(
+    hit: &Hit,
+    selected: bool,
+    height: f32,
+    cx: &mut Context<Shell>,
+) -> Stateful<gpui::Div> {
+    let (click, behind) = (hit.path.clone(), hit.path.clone());
+    let menu = hit.path.clone();
+    div()
+        .id(("hit", hit.row.id as usize))
+        .w_full()
+        .h(px(height))
+        .pl(px(ROW_LEFT))
+        .pr(px(ROW_RIGHT))
+        .flex()
+        .gap(px(ROW_GAP))
+        .when(selected, |d| {
+            d.bg(rgb(theme::now().accent))
+                .text_color(rgb(theme::now().on_accent))
+        })
+        .when(!selected, |d| d.hover(|d| d.bg(rgb(theme::now().raised))))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                // The results may have changed since this row was drawn.
+                let hits = this.search.hits();
+                let Some(ix) = hits.iter().position(|hit| hit.path == click) else {
+                    return;
+                };
+                this.close_settings(cx);
+                this.search.cursor = ix;
+                this.moved = true;
+                if event.click_count == 2 {
+                    this.open_result(None, Some(click.clone()), How::Open, window, cx);
+                }
+                cx.notify();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |this, _, window, cx| this.open_behind(&behind, window, cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                let at = event.position;
+                this.menu_on_result(&menu, (f32::from(at.x), f32::from(at.y)), cx);
+            }),
+        )
+}
+
 impl EntityInputHandler for Shell {
     fn text_for_range(
         &mut self,
         range: Range<usize>,
         adjusted: &mut Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
+        // A password is never read back.
+        if self.field_focused(window) {
+            return None;
+        }
         let line = self.typed();
         let range = line.byte_range(range);
         adjusted.replace(line.to_utf16(range.clone()));
@@ -968,9 +1496,12 @@ impl EntityInputHandler for Shell {
     fn selected_text_range(
         &mut self,
         _: bool,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.field_focused(window) {
+            return None;
+        }
         let line = self.typed();
         let selection = line.selection();
         Some(UTF16Selection {
@@ -985,6 +1516,9 @@ impl EntityInputHandler for Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.field_focused(window) {
+            return;
+        }
         if self.renaming() {
             self.edit_rename_many(window, cx, |line| line.select(range));
         } else if self.packing() {
@@ -999,12 +1533,22 @@ impl EntityInputHandler for Shell {
         cx.notify();
     }
 
-    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+    fn marked_text_range(
+        &self,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        if self.field_focused(window) {
+            return None;
+        }
         let line = self.typed();
         line.marked().map(|marked| line.to_utf16(marked))
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.field_focused(window) {
+            return self.edit_password(window, cx, Line::unmark);
+        }
         if self.renaming() {
             return self.edit_rename_many(window, cx, Line::unmark);
         }
@@ -1029,6 +1573,9 @@ impl EntityInputHandler for Shell {
         if self.choosing() || self.in_trash() || self.menu.is_some() {
             return;
         }
+        if self.field_focused(window) {
+            return self.edit_password(window, cx, |line| line.replace(range, text));
+        }
         if self.renaming() {
             return self.edit_rename_many(window, cx, |line| line.replace(range, text));
         }
@@ -1052,6 +1599,9 @@ impl EntityInputHandler for Shell {
         if self.choosing() || self.in_trash() || self.menu.is_some() {
             return;
         }
+        if self.field_focused(window) {
+            return self.edit_password(window, cx, |line| line.mark(range, text, selected));
+        }
         if self.renaming() {
             return self.edit_rename_many(window, cx, |line| line.mark(range, text, selected));
         }
@@ -1062,6 +1612,12 @@ impl EntityInputHandler for Shell {
             return self.edit_name(window, cx, |line| line.mark(range, text, selected));
         }
         self.type_into(window, cx, |line| line.mark(range, text, selected));
+    }
+
+    // Off in the password field: on Wayland no input method then takes part,
+    // so none remembers it. Typed keys still arrive.
+    fn accepts_text_input(&self, window: &mut Window, _: &mut Context<Self>) -> bool {
+        !self.field_focused(window)
     }
 
     fn bounds_for_range(

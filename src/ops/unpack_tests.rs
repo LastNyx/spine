@@ -1,12 +1,14 @@
 //! "Extract here", with archives made by the tests, in folders of their own.
 
 use std::cell::Cell;
-use std::fs::{self, Permissions};
+use std::fs::{self, File, Permissions};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rustix::io::Errno;
 
@@ -15,9 +17,12 @@ use super::journal;
 use super::tests::{Temp, tree};
 use super::trash::Trash;
 use super::undo::{History, Why};
+use super::unpack::{Lock, Secret, lock_of, zip_locked};
 use super::*;
 use crate::history::label;
 use crate::jobs::{self, Done};
+use crate::log_file::tests::{Temp as LogTemp, child, child_task};
+use crate::sandbox::Cancel;
 
 struct World {
     temp: Temp,
@@ -501,4 +506,518 @@ fn unpack_crash_before_the_rename_leaves_the_archive_and_a_listed_folder() {
     let lines = cut[0].lines();
     assert!(lines[0].starts_with("Extract into "), "{lines:?}");
     fs::set_permissions(&left[0], Permissions::from_mode(0o700)).unwrap();
+}
+
+const WRONG: &str = "That password does not open it.";
+const DAMAGED: &str = "That password does not open it, or the archive is damaged.";
+const SEVEN: &str = "Spine can't open locked 7z archives yet.";
+/// Both ways a ZIP is locked.
+const METHODS: [&str; 2] = ["zipcrypt", "aes256"];
+
+/// `7z a -psesame data.7z a`, `a` being "hi": the names can be read.
+const DATA_7Z: &[u8] = &[
+    0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04, 0x40, 0x0d, 0x9b, 0xcd, 0x10, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x5a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xca, 0xa4, 0xaf, 0x14,
+    0xd8, 0x0f, 0xbd, 0x6f, 0x31, 0x05, 0x70, 0x1c, 0x17, 0x01, 0x97, 0xcc, 0x99, 0x0c, 0xcf, 0x03,
+    0x01, 0x04, 0x06, 0x00, 0x01, 0x09, 0x10, 0x00, 0x07, 0x0b, 0x01, 0x00, 0x02, 0x24, 0x06, 0xf1,
+    0x07, 0x01, 0x12, 0x53, 0x0f, 0x69, 0xaa, 0xc0, 0x31, 0x4c, 0xf7, 0xb6, 0x2c, 0x7a, 0x80, 0x6f,
+    0xe2, 0x4f, 0x76, 0x25, 0xd1, 0x21, 0x21, 0x01, 0x00, 0x01, 0x00, 0x0c, 0x07, 0x03, 0x00, 0x08,
+    0x0a, 0x01, 0x7a, 0x7a, 0x6f, 0xed, 0x00, 0x00, 0x05, 0x01, 0x19, 0x01, 0x00, 0x11, 0x05, 0x00,
+    0x61, 0x00, 0x00, 0x00, 0x14, 0x0a, 0x01, 0x00, 0x5e, 0x0d, 0x77, 0x8e, 0x02, 0x99, 0xdd, 0x01,
+    0x15, 0x06, 0x01, 0x00, 0x20, 0x80, 0xa4, 0x81, 0x00, 0x00,
+];
+
+/// The same with `-mhe=on`: the names are locked too.
+const NAMES_7Z: &[u8] = &[
+    0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04, 0x3b, 0x38, 0xf7, 0xb4, 0x70, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1b, 0xcb, 0xf0, 0x5a,
+    0xc0, 0x16, 0x42, 0x82, 0x7f, 0xe3, 0xb0, 0xc2, 0x47, 0x65, 0x6c, 0x39, 0x30, 0xe0, 0x58, 0x56,
+    0x97, 0x36, 0x19, 0x30, 0x2e, 0xe9, 0x87, 0xa0, 0xef, 0x08, 0x94, 0x4e, 0xe8, 0xd2, 0xe1, 0x44,
+    0x1d, 0x40, 0x7a, 0x45, 0x71, 0x32, 0x28, 0x79, 0x8f, 0xf8, 0x50, 0x94, 0xd1, 0x37, 0x1e, 0x56,
+    0x01, 0x68, 0xdf, 0xec, 0x01, 0x25, 0x31, 0x10, 0x21, 0x6a, 0xa1, 0xf8, 0xf3, 0x29, 0xa3, 0x0f,
+    0xb7, 0x81, 0xac, 0xe8, 0x21, 0xb4, 0x57, 0xa6, 0x49, 0x3f, 0x65, 0xab, 0x0f, 0x19, 0xeb, 0xee,
+    0x44, 0xa0, 0x44, 0xb3, 0x57, 0x3c, 0xee, 0x49, 0x4b, 0x17, 0x2f, 0xc8, 0x09, 0x9b, 0xfd, 0x8e,
+    0x91, 0x35, 0x75, 0x75, 0xcc, 0x0a, 0x53, 0xe7, 0x6b, 0xa7, 0x22, 0x54, 0xf8, 0x5e, 0xf2, 0xae,
+    0x17, 0x06, 0x10, 0x01, 0x09, 0x60, 0x00, 0x07, 0x0b, 0x01, 0x00, 0x01, 0x24, 0x06, 0xf1, 0x07,
+    0x01, 0x12, 0x53, 0x0f, 0x13, 0x36, 0x4b, 0x44, 0x4c, 0x63, 0x8d, 0xc5, 0xaf, 0xa7, 0x4f, 0x0b,
+    0x0c, 0x1e, 0xf5, 0x51, 0x0c, 0x5a, 0x0a, 0x01, 0xa8, 0xcd, 0x73, 0x64, 0x00, 0x00,
+];
+
+fn secret(typed: &str) -> Secret {
+    Secret::new(typed.into()).unwrap()
+}
+
+impl World {
+    /// A ZIP locked with `typed` of `files`, each with its name as text.
+    /// `more` are further arguments of `bsdtar`.
+    fn locked(
+        &self,
+        name: &str,
+        method: &str,
+        typed: &str,
+        files: &[&str],
+        more: &[&str],
+    ) -> PathBuf {
+        let source = self.temp.at(&format!("source-{name}"));
+        fs::create_dir(&source).unwrap();
+        for file in files {
+            fs::write(source.join(file), file).unwrap();
+        }
+        let archive = self.at(name);
+        let mut command = Command::new("/usr/bin/bsdtar");
+        command.args(["--format", "zip", "--options"]);
+        command.arg(format!("zip:encryption={method}"));
+        command.args(["--passphrase", typed]).args(more);
+        command.arg("-C").arg(&source).arg("-cf").arg(&archive);
+        assert!(command.args(files).status().unwrap().success());
+        archive
+    }
+
+    fn unpack_locked(&self, archive: &Path, typed: &str) -> Done {
+        let control = Control::default();
+        jobs::unpack_locked(&self.history, archive, &secret(typed), false, &control)
+    }
+}
+
+#[test]
+fn unpack_locked_zip_opens_with_its_password() {
+    let odd = [
+        "sesame",
+        " two  spaces ",
+        "Schlüssel-für-Ümläute",
+        "\"double\" 'single' $HOME `x`",
+        "-rf",
+        "--passphrase",
+    ];
+    for method in METHODS {
+        for typed in odd {
+            let world = World::new();
+            let zip = world.locked("two.zip", method, typed, &["a", "b"], &[]);
+            let done = world.unpack_locked(&zip, typed);
+            assert_eq!(done.said, None, "{method} {typed}");
+            assert_eq!(done.made, Some(world.at("two")), "{method} {typed}");
+            assert_eq!(world.names(), ["two", "two.zip"]);
+            assert_eq!(read(world.at("two/a")), "a");
+            assert_eq!(read(world.at("two/b")), "b");
+            let history = world.history.lock().unwrap();
+            assert_eq!(label(&history.steps()[0].action), "Extracted two.zip");
+        }
+    }
+}
+
+#[test]
+fn unpack_locked_zip_keeps_nothing_after_a_wrong_or_empty_password() {
+    for method in METHODS {
+        for typed in ["nope", "", "sesame ", "Sesame"] {
+            let world = World::new();
+            let zip = world.locked("two.zip", method, "sesame", &["a", "b"], &[]);
+            let done = world.unpack_locked(&zip, typed);
+            // A wrong one passes the first check of both entries of a
+            // ZipCrypto archive once in 65536 times.
+            let said = done.said.as_deref().unwrap();
+            assert!(
+                said == WRONG || (method == "zipcrypt" && said == DAMAGED),
+                "{said}"
+            );
+            assert_eq!(world.names(), ["two.zip"], "{method} {typed}");
+            assert_eq!(world.steps(), 0);
+            assert!(done.made.is_none());
+        }
+    }
+}
+
+/// Whether `typed` passes the first check of a ZipCrypto archive of one entry:
+/// `bsdtar` then asks only once and fails on what it read.
+fn passes(zip: &Path, typed: &str) -> bool {
+    // A session of its own: no terminal for `bsdtar` to ask on.
+    let mut child = Command::new("/usr/bin/setsid")
+        .args(["-w", "/usr/bin/bsdtar", "-xOf"])
+        .arg(zip)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{typed}").unwrap();
+    // After a wrong one it asks ten thousand times over, so it is stopped at
+    // the second time: hundreds of passwords are tried here.
+    let mut errors = child.stderr.take().unwrap();
+    let (mut said, mut piece) = (Vec::new(), [0; 256]);
+    let asked = |said: &[u8]| {
+        String::from_utf8_lossy(said)
+            .matches("Enter passphrase:")
+            .count()
+    };
+    while asked(&said) < 2 {
+        match errors.read(&mut piece).unwrap() {
+            0 => break,
+            read => said.extend_from_slice(&piece[..read]),
+        }
+    }
+    if asked(&said) > 1 {
+        child.kill().unwrap();
+    }
+    !child.wait().unwrap().success() && asked(&said) == 1
+}
+
+#[test]
+fn unpack_locked_zipcrypto_wrong_password_past_the_first_check_keeps_nothing() {
+    let world = World::new();
+    let zip = world.locked("one.zip", "zipcrypt", "sesame", &["only"], &[]);
+    // One in 256 does; the header is random, so which one is looked for.
+    let typed = (0..5000)
+        .map(|number| format!("wrong{number}"))
+        .find(|typed| passes(&zip, typed))
+        .expect("no wrong password passed the first check");
+    let done = world.unpack_locked(&zip, &typed);
+    refused(&world, &done, DAMAGED, &["one.zip"]);
+}
+
+#[test]
+fn unpack_locked_secret_with_a_line_break_or_nul_is_refused() {
+    for typed in ["a\nb", "a\n", "\r", "a\0b"] {
+        assert!(Secret::new(typed.into()).is_none(), "{typed:?}");
+    }
+    // More than `bsdtar` reads of an answer.
+    assert!(Secret::new("x".repeat(1024)).is_none());
+    assert!(Secret::new("x".repeat(1023)).is_some());
+    assert!(Secret::new(String::new()).is_some());
+}
+
+#[test]
+fn unpack_locked_zip_leaves_out_a_name_pointing_outside() {
+    for method in METHODS {
+        let world = World::new();
+        let rename = ["-s", ",^x$,../x,"];
+        let zip = world.locked("out.zip", method, "sesame", &["in", "x"], &rename);
+        let done = world.unpack_locked(&zip, "sesame");
+        assert_eq!(
+            done.said.as_deref(),
+            Some(
+                "out.zip was extracted without 1 entry whose name points outside the folder: ../x"
+            ),
+            "{method}"
+        );
+        assert_eq!(world.names(), ["in", "out.zip"]);
+        assert!(!world.temp.at("x").exists());
+    }
+}
+
+#[test]
+fn unpack_locked_redo_is_refused() {
+    let world = World::new();
+    let zip = world.locked("two.zip", "aes256", "sesame", &["a", "b"], &[]);
+    world.unpack_locked(&zip, "sesame");
+    assert!(world.undo().complete());
+    assert_eq!(world.names(), ["two.zip"]);
+
+    let control = Control::default();
+    let mut history = world.history.lock().unwrap();
+    let redo = history.prepare_redo(&control).unwrap().unwrap();
+    let report = history.redo(redo, &world.trash, &control).unwrap();
+    assert_eq!(
+        report.outcome.error.map(|error| error.to_string()),
+        Some("Extract two.zip again: Spine does not keep the password.".into())
+    );
+    assert!(report.outcome.changes.is_empty());
+    assert_eq!(history.position(), 0);
+    assert_eq!(world.names(), ["two.zip"]);
+}
+
+/// One password for several archives, of which one is not locked at all.
+#[test]
+fn unpack_locked_an_archive_that_never_asked_is_redone() {
+    let world = World::new();
+    let zip = world.archive("open.zip", &["a", "b"]);
+    let done = world.unpack_locked(&zip, "sesame");
+    assert_eq!(done.said, None);
+    assert!(world.undo().complete());
+
+    let control = Control::default();
+    let mut history = world.history.lock().unwrap();
+    let redo = history.prepare_redo(&control).unwrap().unwrap();
+    let report = history.redo(redo, &world.trash, &control).unwrap();
+    assert!(report.outcome.error.is_none(), "{:?}", report.outcome);
+    assert_eq!(history.position(), 1);
+}
+
+#[test]
+fn unpack_locked_several_leave_out_and_name_the_one_that_does_not_open() {
+    let world = World::new();
+    let other = world.locked("other.zip", "aes256", "else", &["c", "d"], &[]);
+    let mine = world.locked("mine.zip", "aes256", "sesame", &["a", "b"], &[]);
+    let (typed, control) = (secret("sesame"), Control::default());
+    let first = jobs::unpack_locked(&world.history, &other, &typed, true, &control);
+    assert_eq!(
+        first.said,
+        Some(format!("other.zip: {WRONG}")),
+        "it is named"
+    );
+    let second = jobs::unpack_locked(&world.history, &mine, &typed, true, &control);
+    assert_eq!(second.said, None);
+    assert_eq!(world.names(), ["mine", "mine.zip", "other.zip"]);
+    assert_eq!(world.steps(), 1);
+}
+
+#[test]
+fn unpack_locked_7z_is_refused_in_plain_words() {
+    for bytes in [DATA_7Z, NAMES_7Z] {
+        let world = World::new();
+        let archive = world.at("locked.7z");
+        fs::write(&archive, bytes).unwrap();
+        let done = world.unpack(&archive);
+        refused(&world, &done, SEVEN, &["locked.7z"]);
+        let done = world.unpack_locked(&archive, "sesame");
+        refused(&world, &done, SEVEN, &["locked.7z"]);
+        assert_eq!(lock_of(&archive, &Cancel::default()), Some(Lock::SevenZip));
+    }
+    assert_eq!(Lock::SevenZip.refusal(), Some(SEVEN));
+    assert_eq!(
+        Lock::Rar.refusal(),
+        Some("Spine can't open locked RAR archives yet.")
+    );
+    assert_eq!(Lock::Zip.refusal(), None);
+}
+
+#[test]
+fn unpack_locked_names_of_a_7z_are_told_by_the_listing_too() {
+    let world = World::new();
+    let archive = world.at("locked.7z");
+    fs::write(&archive, NAMES_7Z).unwrap();
+    let listed = crate::archive::list(&archive, &Cancel::default());
+    assert_eq!(listed.err().as_deref(), Some(SEVEN));
+}
+
+#[test]
+fn unpack_locked_is_known_before_pressing() {
+    let world = World::new();
+    let cancel = Cancel::default();
+    for method in METHODS {
+        let zip = world.locked(&format!("{method}.zip"), method, "k", &["a"], &[]);
+        assert_eq!(lock_of(&zip, &cancel), Some(Lock::Zip), "{method}");
+    }
+    for name in ["open.zip", "open.7z", "open.tar.gz"] {
+        let open = world.archive(name, &["a"]);
+        assert_eq!(lock_of(&open, &cancel), None, "{name}");
+    }
+    assert_eq!(lock_of(&world.folder(), &cancel), None);
+    assert_eq!(lock_of(&world.at("gone.zip"), &cancel), None);
+}
+
+#[test]
+fn unpack_locked_broken_and_cut_off_directories_do_not_panic() {
+    let world = World::new();
+    let zip = world.locked("two.zip", "zipcrypt", "k", &["a", "b"], &[]);
+    let whole = fs::read(&zip).unwrap();
+    assert!(zip_locked(&mut Cursor::new(&whole)));
+    for length in 0..whole.len() {
+        zip_locked(&mut Cursor::new(&whole[..length]));
+        zip_locked(&mut Cursor::new(&whole[length..]));
+    }
+    for at in 0..whole.len() {
+        for byte in [0, 1, 0x7f, 0xff] {
+            let mut broken = whole.clone();
+            broken[at] = byte;
+            zip_locked(&mut Cursor::new(&broken));
+        }
+    }
+    assert!(!zip_locked(&mut Cursor::new(b"PK\x05\x06")));
+    // Zip64 marks with nothing they point to.
+    let mut far = b"PK\x05\x06".to_vec();
+    far.resize(22, 0);
+    far[8..20].fill(0xff);
+    assert!(!zip_locked(&mut Cursor::new(&far)));
+}
+
+/// A file of 1 TB: entries that are not locked, one after another, and an end
+/// that claims a directory of 3.75 GB.
+struct Endless {
+    at: u64,
+    read: u64,
+}
+
+const LENGTH: u64 = 1 << 40;
+
+impl Endless {
+    fn byte(at: u64) -> u8 {
+        let mut end = [0u8; 22];
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        end[12..16].copy_from_slice(&0xf000_0000u32.to_le_bytes());
+        match at.checked_sub(LENGTH - 22) {
+            Some(into) => end[into as usize],
+            None => *b"PK\x01\x02".get((at % 46) as usize).unwrap_or(&0),
+        }
+    }
+}
+
+impl Read for Endless {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        let count = (into.len() as u64).min(LENGTH.saturating_sub(self.at)) as usize;
+        for byte in &mut into[..count] {
+            *byte = Endless::byte(self.at);
+            self.at += 1;
+        }
+        self.read += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for Endless {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.at = match to {
+            SeekFrom::Start(at) => at,
+            SeekFrom::End(by) => LENGTH.saturating_add_signed(by),
+            SeekFrom::Current(by) => self.at.saturating_add_signed(by),
+        };
+        Ok(self.at)
+    }
+}
+
+#[test]
+fn unpack_locked_directory_is_read_to_64_mb_at_most() {
+    let mut file = Endless { at: 0, read: 0 };
+    assert!(!zip_locked(&mut file));
+    assert!(file.read > 60 << 20, "{}", file.read);
+    assert!(file.read <= 64 << 20, "{}", file.read);
+}
+
+const SECRET_CHILD: &str = "locked-secret";
+/// Looked for everywhere, so like nothing else.
+const UNIQUE: &str = "Zq7-unlike-anything-else-4kV";
+
+/// Whether `bytes` have the password in them.
+fn told_of(bytes: &[u8]) -> bool {
+    bytes
+        .windows(UNIQUE.len())
+        .any(|part| part == UNIQUE.as_bytes())
+}
+
+/// The processes below `parent`: its children, theirs, and so on.
+fn below(parent: u32) -> Vec<u32> {
+    let mut all = vec![parent];
+    let mut next = 0;
+    while let Some(&pid) = all.get(next) {
+        next += 1;
+        let tasks = fs::read_dir(format!("/proc/{pid}/task"));
+        for task in tasks.into_iter().flatten().flatten() {
+            let children = fs::read_to_string(task.path().join("children")).unwrap_or_default();
+            all.extend(
+                children
+                    .split_whitespace()
+                    .filter_map(|c| c.parse::<u32>().ok()),
+            );
+        }
+    }
+    all.split_off(1)
+}
+
+/// The work of `unpack_locked_password_is_nowhere_to_be_seen`, in a process of
+/// its own so that the log is this run's alone.
+#[test]
+fn unpack_locked_child_process() {
+    let Some((task, folder)) = child_task() else {
+        return;
+    };
+    if task != SECRET_CHILD {
+        return;
+    }
+    crate::log_file::install();
+    crate::log_file::start(Some(folder.join("log")));
+    let world = World::new();
+    // Large, so that the program is still at it when it is looked for.
+    let source = world.temp.at("big");
+    fs::create_dir(&source).unwrap();
+    let big = File::create(source.join("big")).unwrap();
+    big.set_len(128 << 20).unwrap();
+    let zip = world.at("big.zip");
+    let mut command = Command::new("/usr/bin/bsdtar");
+    command.args(["--format", "zip", "--options", "zip:encryption=aes256"]);
+    command.args(["--passphrase", UNIQUE, "-C"]).arg(&source);
+    command.arg("-cf").arg(&zip).arg("big");
+    assert!(command.status().unwrap().success());
+
+    let (seen, told) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(false)));
+    let (saw, found) = (seen.clone(), told.clone());
+    // The free space is looked at while the program runs.
+    let hook = inject::set(move |op, _| {
+        if op != Op::Space {
+            return None;
+        }
+        let look = |process: &Path| {
+            let line = fs::read(process.join("cmdline")).unwrap_or_default();
+            let environment = fs::read(process.join("environ")).unwrap_or_default();
+            if told_of(&line) || told_of(&environment) {
+                *found.lock().unwrap() = true;
+            }
+            line
+        };
+        // A look over all of /proc can take longer than the program runs, so
+        // its own processes are watched until the unpacker is among them.
+        let started = Instant::now();
+        while !*saw.lock().unwrap() && started.elapsed() < Duration::from_secs(5) {
+            let mut running = false;
+            for pid in below(std::process::id()) {
+                let process = Path::new("/proc").join(pid.to_string());
+                let line = look(&process);
+                // Not by its command line, which is empty while it changes
+                // programs: by whether it has ended.
+                let stat = fs::read_to_string(process.join("stat")).unwrap_or_default();
+                running |= stat
+                    .rsplit_once(") ")
+                    .is_some_and(|(_, state)| !state.starts_with('Z'));
+                let program = line.split(|&b| b == 0).next();
+                if program.is_some_and(|program| program.ends_with(b"bsdtar"))
+                    && line.split(|&b| b == 0).any(|a| a == b"-xf")
+                {
+                    *saw.lock().unwrap() = true;
+                }
+            }
+            if !running {
+                break;
+            }
+        }
+        for process in fs::read_dir("/proc").unwrap().flatten() {
+            look(&process.path());
+        }
+        None
+    });
+    let done = world.unpack_locked(&zip, UNIQUE);
+    drop(hook);
+    assert_eq!(done.said, None);
+    assert!(*seen.lock().unwrap(), "the unpacker was never seen");
+    assert!(!*told.lock().unwrap(), "in an argument or the environment");
+    // A step that fails says and logs something.
+    let again = world.locked("other.zip", "aes256", "else", &["a"], &[]);
+    let failed = world.unpack_locked(&again, UNIQUE);
+    assert_eq!(failed.said.as_deref(), Some(WRONG));
+
+    let history = world.history.lock().unwrap();
+    for step in history.steps() {
+        assert!(!told_of(label(&step.action).as_bytes()));
+    }
+    crate::log_file::end();
+    for place in [world.temp.at("journal"), folder.join("log")] {
+        let mut files = 0;
+        for entry in fs::read_dir(&place).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                files += 1;
+                assert!(!told_of(&fs::read(&path).unwrap()), "{}", path.display());
+            }
+        }
+        assert!(files > 0, "nothing to look in: {}", place.display());
+    }
+    fs::write(folder.join("done"), "").unwrap();
+}
+
+#[test]
+fn unpack_locked_password_is_nowhere_to_be_seen() {
+    let temp = LogTemp::new("unpack-locked");
+    let name = "ops::unpack_tests::unpack_locked_child_process";
+    let status = child(name, SECRET_CHILD, &temp.0).status().unwrap();
+    assert!(
+        status.success(),
+        "run the child with --nocapture to see why"
+    );
+    assert!(temp.0.join("done").exists(), "the child did not run");
 }

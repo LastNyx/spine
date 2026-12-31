@@ -68,6 +68,34 @@ impl Selection {
         self.anchor = None;
     }
 
+    /// Picks `name` too; false if it was. The cursor stays.
+    pub fn put(&mut self, name: &OsStr) -> bool {
+        // Only a set that is to change is made new.
+        !self.picked.contains(name) && Arc::make_mut(&mut self.picked).insert(name.to_os_string())
+    }
+
+    /// Unpicks `name`; false if it was not picked. The cursor stays.
+    pub fn take(&mut self, name: &OsStr) -> bool {
+        self.picked.contains(name) && Arc::make_mut(&mut self.picked).remove(name)
+    }
+
+    /// Puts the cursor and the anchor on `name`, without picking it.
+    pub fn point(&mut self, name: &OsStr) {
+        self.cursor = Some(name.to_os_string());
+        self.anchor = Some(name.to_os_string());
+    }
+
+    /// Puts the cursor and the anchor where `other` has them.
+    pub fn point_as(&mut self, other: &Selection) {
+        self.cursor.clone_from(&other.cursor);
+        self.anchor.clone_from(&other.anchor);
+    }
+
+    /// Unpicks every name that is not `there`.
+    pub fn retain(&mut self, there: &HashSet<&OsStr>) {
+        Arc::make_mut(&mut self.picked).retain(|name| there.contains(name.as_os_str()));
+    }
+
     /// The selected names.
     pub fn names(&self) -> &Arc<HashSet<OsString>> {
         &self.picked

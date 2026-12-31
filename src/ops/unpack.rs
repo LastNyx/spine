@@ -5,7 +5,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ use super::trash::{NAME_MAX, numbered};
 use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
 use crate::archive;
 use crate::lock::Locked;
-use crate::sandbox::{self, Stop};
+use crate::sandbox::{self, Cancel, Stop};
 
 const BSDTAR: &str = "/usr/bin/bsdtar";
 /// Free space below which nothing is unpacked, or 5% of the disk if less.
@@ -39,6 +39,226 @@ const REASONS: usize = 3;
 const OUTSIDE: &str = ": Path contains '..'";
 /// What is kept of a line the program complains.
 const LINE: usize = 4 << 10;
+/// What `bsdtar` asks on a locked entry, again and again until it is right.
+const PROMPT: &[u8] = b"Enter passphrase:";
+/// The most bytes `bsdtar` reads of an answer.
+const ANSWER: usize = 1023;
+pub const WRONG: &str = "That password does not open it.";
+pub const DAMAGED: &str = "That password does not open it, or the archive is damaged.";
+/// The most that is read of the central directory of a ZIP, so that with its
+/// end it stays below 64 MB.
+const DIRECTORY: u64 = 63 << 20;
+
+/// A password as typed. It has no `Debug`, `Display` or `Clone`, goes only to
+/// the stdin of the unpacker, and is overwritten when dropped.
+pub struct Secret(Vec<u8>);
+
+impl Secret {
+    /// `None` for one that cannot be handed over: with a line break or a NUL,
+    /// or longer than `bsdtar` reads.
+    pub fn new(typed: String) -> Option<Secret> {
+        // The same buffer, not a copy of it.
+        let secret = Secret(typed.into_bytes());
+        let fits =
+            secret.0.len() <= ANSWER && !secret.0.iter().any(|b| matches!(b, b'\n' | b'\r' | 0));
+        fits.then_some(secret)
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        // What was typed and taken back again lies past the length.
+        let room = self.0.capacity();
+        self.0.resize(room, 0);
+        self.0.fill(0);
+        // So that the writes are not left out as never read.
+        std::hint::black_box(self.0.as_slice());
+    }
+}
+
+/// How an archive is locked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lock {
+    /// A ZIP, which a password may open.
+    Zip,
+    SevenZip,
+    Rar,
+}
+
+impl Lock {
+    /// Why it cannot be opened at all, if it cannot.
+    pub fn refusal(self) -> Option<&'static str> {
+        match self {
+            Lock::Zip => None,
+            Lock::SevenZip => Some("Spine can't open locked 7z archives yet."),
+            Lock::Rar => Some("Spine can't open locked RAR archives yet."),
+        }
+    }
+
+    /// The kind of `archive` by how it starts, if it is one whose locked
+    /// archives cannot be opened.
+    pub fn foreign(archive: &Path) -> Option<Lock> {
+        let mut start = [0; 6];
+        File::open(archive)
+            .and_then(|mut file| file.read_exact(&mut start))
+            .ok()?;
+        match &start {
+            [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c] => Some(Lock::SevenZip),
+            [b'R', b'a', b'r', b'!', 0x1a, 0x07] => Some(Lock::Rar),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a complaint of `bsdtar` says that something is locked.
+pub fn says_locked(complaint: &str) -> bool {
+    let said = complaint.to_ascii_lowercase();
+    [
+        "incorrect passphrase",
+        "passphrase required",
+        "encrypted, but currently not supported",
+        "encrypted data is not currently supported",
+        "encryption support unavailable",
+        "encryption is not supported",
+    ]
+    .iter()
+    .any(|words| said.contains(words))
+}
+
+fn number<const N: usize>(bytes: &[u8], at: usize) -> u64 {
+    let mut all = [0; 8];
+    all[..N].copy_from_slice(&bytes[at..at + N]);
+    u64::from_le_bytes(all)
+}
+
+/// `N` bytes at `at`, if they are there and start with `mark`.
+fn marked<const N: usize>(file: &mut (impl Read + Seek), at: u64, mark: &[u8]) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    file.seek(SeekFrom::Start(at)).ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    bytes.starts_with(mark).then_some(bytes)
+}
+
+/// Where the central directory of a ZIP starts, and the bytes it claims. The
+/// file is a stranger's: nothing in it is trusted.
+fn directory(file: &mut (impl Read + Seek)) -> Option<(u64, u64)> {
+    let length = file.seek(SeekFrom::End(0)).ok()?;
+    // The end record, with the longest comment it can have.
+    let mut tail = vec![0; length.min(22 + 0xffff) as usize];
+    let before = length - tail.len() as u64;
+    file.seek(SeekFrom::Start(before)).ok()?;
+    file.read_exact(&mut tail).ok()?;
+    let at = (0..=tail.len().checked_sub(22)?).rev().find(|&at| {
+        tail[at..].starts_with(b"PK\x05\x06")
+            && at + 22 + number::<2>(&tail, at + 20) as usize <= tail.len()
+    })?;
+    let mut end = before + at as u64;
+    let entries = number::<2>(&tail, at + 10);
+    let mut size = number::<4>(&tail, at + 12);
+    let mut offset = number::<4>(&tail, at + 16);
+    let large = entries == 0xffff || size == 0xffff_ffff || offset == 0xffff_ffff;
+    if large
+        && let Some(found) = end.checked_sub(20)
+        && let Some(locator) = marked::<20>(file, found, b"PK\x06\x07")
+    {
+        end = number::<8>(&locator, 8);
+        let record = marked::<56>(file, end, b"PK\x06\x06")?;
+        size = number::<8>(&record, 40);
+        offset = number::<8>(&record, 48);
+    }
+    // With something in front of the archive, only the distance from the end
+    // still holds.
+    let start = [Some(offset), end.checked_sub(size)]
+        .into_iter()
+        .flatten()
+        .find(|&start| marked::<4>(file, start, b"PK\x01\x02").is_some())?;
+    Some((start, size))
+}
+
+/// Whether an entry in the central directory of a ZIP has bit 0 of its flags,
+/// which says that it is encrypted.
+pub(super) fn zip_locked(file: &mut (impl Read + Seek)) -> bool {
+    let Some((start, size)) = directory(file) else {
+        return false;
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut rest = file.take(size.min(DIRECTORY));
+    let mut header = [0; 46];
+    while rest.read_exact(&mut header).is_ok() && header.starts_with(b"PK\x01\x02") {
+        if header[8] & 1 != 0 {
+            return true;
+        }
+        // The name, the extra field and the comment.
+        let skip = [28, 30, 32]
+            .iter()
+            .map(|&at| number::<2>(&header, at))
+            .sum();
+        if io::copy(&mut (&mut rest).take(skip), &mut io::sink()).is_err() {
+            break;
+        }
+    }
+    false
+}
+
+/// Whether `bsdtar` cannot read the first data of a 7z or RAR for a lock. It
+/// is stopped as soon as it prints anything of it.
+fn refuses(archive: &Path, cancel: &Cancel) -> bool {
+    let args = ["LC_ALL=C.UTF-8", "bsdtar", "-xOf", sandbox::INPUT];
+    let deadline = Instant::now() + LISTING;
+    let mut said = Vec::new();
+    let mut locked = false;
+    // However it ends, what was heard by then is the answer.
+    let _ = sandbox::run_long(
+        "env",
+        &args,
+        archive,
+        None,
+        None,
+        &mut |complaint, chunk| {
+            if !complaint {
+                return Err(());
+            }
+            said.extend_from_slice(&chunk[..chunk.len().min(LINE - said.len())]);
+            locked = says_locked(&String::from_utf8_lossy(&said));
+            if locked || said.len() >= LINE {
+                return Err(());
+            }
+            Ok(())
+        },
+        &mut || {
+            if cancel.is_cancelled() || Instant::now() > deadline {
+                return Err(());
+            }
+            Ok(())
+        },
+    );
+    locked
+}
+
+/// How `archive` is locked, as far as that is known before unpacking it: a
+/// ZIP by its central directory, a 7z or RAR by its first data. Blocks: not
+/// for the UI thread.
+pub fn lock_of(archive: &Path, cancel: &Cancel) -> Option<Lock> {
+    // Opening a pipe would wait for its other end.
+    if !fs::metadata(archive).is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    if let Some(kind) = Lock::foreign(archive) {
+        return refuses(archive, cancel).then_some(kind);
+    }
+    let mut file = BufReader::new(File::open(archive).ok()?);
+    let named = archive
+        .extension()
+        .is_some_and(|ending| ending.eq_ignore_ascii_case("zip"));
+    let mut start = [0; 2];
+    // Another archive may end with a ZIP that it holds.
+    if !named && (file.read_exact(&mut start).is_err() || &start != b"PK") {
+        return None;
+    }
+    zip_locked(&mut file).then_some(Lock::Zip)
+}
 
 fn refuse<T>(why: &str) -> Result<T, Error> {
     Err(Error::Unpack(why.into()))
@@ -87,6 +307,7 @@ fn claimed(archive: &Path, control: &Control) -> Result<u64, Error> {
         &args,
         archive,
         None,
+        None,
         &mut |complaint, chunk| {
             if !complaint && said.len() < LISTED {
                 said.extend_from_slice(chunk);
@@ -128,6 +349,12 @@ struct Complaints {
     full: bool,
     locked: bool,
     boxed: bool,
+    /// There is a password to answer with.
+    typed: bool,
+    /// It was asked for, so something is locked.
+    asked: bool,
+    /// Told that it is not the one.
+    wrong: bool,
 }
 
 impl Complaints {
@@ -137,9 +364,18 @@ impl Complaints {
                 self.end_line();
             } else if self.line.len() < LINE {
                 self.line.push(byte);
-                // It asks again and again, with no one there to answer.
-                if byte == b':' && self.line.ends_with(b"Enter passphrase:") {
-                    return password();
+                // It asks again and again, with no one there to answer: once
+                // is answered by the password, if there is one.
+                if byte == b':' && self.line.ends_with(PROMPT) {
+                    if !self.typed {
+                        return password();
+                    }
+                    if self.asked {
+                        return refuse(WRONG);
+                    }
+                    self.asked = true;
+                    // It ends in no newline: what follows is a line of its own.
+                    self.line.truncate(self.line.len() - PROMPT.len());
                 }
             }
         }
@@ -155,10 +391,10 @@ impl Complaints {
         }
         self.full |=
             line.contains("No space left on device") || line.contains("Disk quota exceeded");
-        self.locked |= line.contains("incorrect passphrase")
-            || line.contains("Incorrect passphrase")
-            || line.contains("Passphrase required")
-            || line.contains("is encrypted, but currently not supported");
+        self.locked |= says_locked(line);
+        let lower = line.to_ascii_lowercase();
+        self.wrong |=
+            lower.contains("incorrect passphrase") || lower.contains("passphrase required");
         self.boxed |= line.starts_with("bwrap: ");
         // Its number for an error it has no number for says nothing.
         let line = line.strip_suffix(": Unknown error -1").unwrap_or(line);
@@ -234,9 +470,19 @@ fn staged(top: &Path) -> u64 {
 }
 
 /// Unpacks into `staging` and answers what is to be told of entries left out.
-fn extract(archive: &Path, staging: &Path, control: &Control) -> Result<Option<String>, Error> {
+/// `asked` is set when the archive asked for the `secret`.
+fn extract(
+    archive: &Path,
+    staging: &Path,
+    secret: Option<&Secret>,
+    asked: &mut bool,
+    control: &Control,
+) -> Result<Option<String>, Error> {
     let args = ["LC_ALL=C.UTF-8", "bsdtar", "-xf", sandbox::INPUT];
-    let mut heard = Complaints::default();
+    let mut heard = Complaints {
+        typed: secret.is_some(),
+        ..Complaints::default()
+    };
     let mut told = 0u64;
     let mut looked = Instant::now();
     let ended = sandbox::run_long(
@@ -244,6 +490,7 @@ fn extract(archive: &Path, staging: &Path, control: &Control) -> Result<Option<S
         &args,
         archive,
         Some(staging),
+        secret.map(|secret| secret.0.as_slice()),
         &mut |complaint, chunk| {
             if complaint {
                 heard.hear(chunk)?;
@@ -267,6 +514,7 @@ fn extract(archive: &Path, staging: &Path, control: &Control) -> Result<Option<S
             Ok(())
         },
     );
+    *asked = heard.asked;
     let code = ended.map_err(stopped)?;
     heard.end_line();
     // It may have filled the disk and ended between two looks.
@@ -275,14 +523,25 @@ fn extract(archive: &Path, staging: &Path, control: &Control) -> Result<Option<S
         return no_space();
     }
     if heard.locked {
+        if let Some(why) = Lock::foreign(archive).and_then(Lock::refusal) {
+            return refuse(why);
+        }
+        if secret.is_some() && heard.wrong {
+            return refuse(WRONG);
+        }
         return password();
     }
+    // Some wrong passwords pass the first check of ZipCrypto, and only what is
+    // read with them shows it. So nothing is kept of an archive that asked,
+    // unless all that was left out points outside.
+    let spoiled = heard.entries != heard.outside || heard.own.is_some();
     match code {
-        Some(0) => Ok(None),
         Some(1) if heard.boxed => {
             let said: Vec<&str> = heard.reasons.iter().map(|(said, _)| &said[..]).collect();
             refuse(&said.join("; "))
         }
+        Some(0 | 1) if heard.asked && spoiled => refuse(DAMAGED),
+        Some(0) => Ok(None),
         Some(1) => Ok(heard.left_out()),
         _ => refuse("the unpacker stopped unexpectedly"),
     }
@@ -458,10 +717,12 @@ fn fill(
     archive: &Path,
     staging: &Path,
     held: &File,
+    secret: Option<&Secret>,
+    asked: &mut bool,
     control: &Control,
     out: &mut Outcome,
 ) -> Result<(), Error> {
-    let left_out = extract(archive, staging, control)?;
+    let left_out = extract(archive, staging, secret, asked, control)?;
     // The archive may have had a say about the staging folder itself.
     fs::set_permissions(staging, fs::Permissions::from_mode(0o700))
         .map_err(failed("set the permissions of", staging))?;
@@ -520,10 +781,13 @@ fn fill(
     sync_dir(folder)
 }
 
-/// Unpacks `archive` beside itself, telling `out` of each entry made. Blocks,
-/// for as long as the archive takes: not for the UI thread.
+/// Unpacks `archive` beside itself, telling `out` of each entry made, and
+/// `asked` whether the archive asked for the `secret`. Blocks, for as long as
+/// the archive takes: not for the UI thread.
 pub(super) fn unpack_into(
     archive: &Path,
+    secret: Option<&Secret>,
+    asked: &mut bool,
     control: &Control,
     out: &mut Outcome,
 ) -> Result<(), Error> {
@@ -542,11 +806,11 @@ pub(super) fn unpack_into(
         return refuse("bwrap is not installed");
     }
     let folder = parent(&archive);
-    let asked = claimed(&archive, control)?;
+    let total = claimed(&archive, control)?;
     // The total is what the listing claims; a listing that claims nothing
     // leaves the step open-ended.
-    control.expect(0, asked);
-    room(folder, asked)?;
+    control.expect(0, total);
+    room(folder, total)?;
     let staging = temporary_name(folder);
     gate(Op::Mkdir, &staging)
         .and_then(|()| fs::DirBuilder::new().mode(0o700).create(&staging))
@@ -565,22 +829,29 @@ pub(super) fn unpack_into(
         // Held while we live, so that `leftovers` passes over it. Some
         // filesystems have no locks, and the folder is as good without.
         let _ = rustix::fs::flock(&*held, FlockOperation::NonBlockingLockExclusive);
-        fill(&archive, &staging, &held, control, out)
+        fill(&archive, &staging, &held, secret, asked, control, out)
     });
     scrap(&staging, made, &mut out.problems);
     done
 }
 
-/// `unpack_into` as a step of its own, recorded in `journal`.
-pub fn unpack(archive: &Path, journal: Arc<Journal>, control: &Control) -> Outcome {
+/// `unpack_into` as a step of its own, recorded in `journal`. Answers also
+/// whether the `secret` was asked for.
+pub fn unpack(
+    archive: &Path,
+    secret: Option<&Secret>,
+    journal: Arc<Journal>,
+    control: &Control,
+) -> (Outcome, bool) {
     let mut out = Outcome {
         journal: Some(journal),
         ..Outcome::default()
     };
+    let mut asked = false;
     out.begin("unpack", parent(archive));
-    out.error = unpack_into(archive, control, &mut out).err();
+    out.error = unpack_into(archive, secret, &mut asked, control, &mut out).err();
     out.close();
-    out
+    (out, asked)
 }
 
 #[cfg(test)]

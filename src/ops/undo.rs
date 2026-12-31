@@ -28,6 +28,7 @@ use super::run::{Report, run};
 use super::trash::{Item, NAME_MAX, Trash, numbered, put_back, take_out};
 use super::unpack::unpack_into;
 use super::{Change, Control, Error, Identity, Outcome, Problem, ProblemKind};
+use crate::same::{Spares, still_spare};
 
 /// Why a change was not taken back.
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +151,12 @@ impl Renewed {
                 }
                 Action::RenameMany { pairs, .. } => {
                     pairs.iter_mut().for_each(|pair| self.renew(&mut pair.id));
+                }
+                Action::Spares { groups } => {
+                    for group in groups {
+                        let members = group.kept.iter_mut().chain(&mut group.spares);
+                        members.for_each(|member| self.renew(&mut member.id));
+                    }
                 }
                 _ => {}
             }
@@ -649,6 +656,10 @@ pub enum Action {
     Trash {
         paths: Vec<PathBuf>,
     },
+    /// Spare copies to the Trash. Run again, each is looked at again.
+    Spares {
+        groups: Vec<Spares>,
+    },
     /// Put back from the Trash: each with where it is there and where it was.
     Restore {
         items: Vec<(PathBuf, PathBuf)>,
@@ -662,6 +673,8 @@ pub enum Action {
     /// An archive unpacked beside itself.
     Unpack {
         archive: PathBuf,
+        /// It took a password, which is not kept: it cannot be done again.
+        locked: bool,
     },
     /// An archive made of items of one folder.
     Pack {
@@ -671,6 +684,14 @@ pub enum Action {
     },
 }
 
+/// Why a redo of an extraction with a password does nothing. It may be read
+/// while another file is picked, so it names the archive.
+fn locked_again(archive: &Path) -> String {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.replace(char::is_control, " ");
+    format!("Extract {name} again: Spine does not keep the password.")
+}
+
 impl Action {
     /// The folder the step works in, as its journal tells it.
     fn folder(&self) -> Option<&Path> {
@@ -678,9 +699,13 @@ impl Action {
             Action::Transfer { folder, .. } | Action::RenameMany { folder, .. } => Some(folder),
             Action::Rename { from: path, .. } | Action::NewFolder { path } => Some(parent(path)),
             Action::Trash { paths } => paths.first().map(|path| parent(path)),
+            Action::Spares { groups } => groups
+                .iter()
+                .find_map(|group| group.spares.first())
+                .map(|spare| parent(&spare.path)),
             Action::Restore { items } => items.first().map(|(_, original)| parent(original)),
             Action::Permissions { items, .. } => items.first().map(|(path, _)| parent(path)),
-            Action::Unpack { archive } | Action::Pack { archive, .. } => Some(parent(archive)),
+            Action::Unpack { archive, .. } | Action::Pack { archive, .. } => Some(parent(archive)),
         }
     }
 }
@@ -825,6 +850,13 @@ impl Step {
             Action::Trash { paths } => Some(Action::Trash {
                 paths: paths.iter().filter(|p| !self.is_gone(p)).cloned().collect(),
             }),
+            Action::Spares { groups } => {
+                let mut groups = groups.clone();
+                for group in &mut groups {
+                    group.spares.retain(|spare| !self.is_gone(&spare.path));
+                }
+                Some(Action::Spares { groups })
+            }
             Action::Restore { items } => Some(Action::Restore {
                 items: items
                     .iter()
@@ -884,6 +916,55 @@ pub struct History {
     journals: PathBuf,
     steps: Vec<Step>,
     position: usize,
+}
+
+/// Moves `path` to the Trash as a part of a step. What went wrong is noted in
+/// `out` or `first`. `false` if the step is to end here.
+fn to_trash(
+    trash: &Trash,
+    path: &Path,
+    control: &Control,
+    out: &mut Outcome,
+    first: &mut Option<Error>,
+) -> bool {
+    match trash.trash_into(path, control, out) {
+        Ok(()) => {}
+        Err(Error::TrashUnavailable { path, reason }) => {
+            out.problems.push(Problem {
+                path,
+                kind: ProblemKind::NoTrash(reason),
+            });
+        }
+        Err(Error::Cancelled) => {
+            *first = Some(Error::Cancelled);
+            return false;
+        }
+        Err(error) => {
+            first.get_or_insert(error);
+        }
+    }
+    true
+}
+
+/// `action` with only the spares that `changes` moved to the Trash, so that the
+/// step names what it did and runs no more than that again.
+fn narrowed(mut action: Action, changes: &[Change]) -> Action {
+    if let Action::Spares { groups } = &mut action {
+        let went: HashSet<&Path> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Trashed { from, .. } => Some(from.as_path()),
+                _ => None,
+            })
+            .collect();
+        for group in groups.iter_mut() {
+            group
+                .spares
+                .retain(|spare| went.contains(spare.path.as_path()));
+        }
+        groups.retain(|group| !group.spares.is_empty());
+    }
+    action
 }
 
 /// Whether a choice about `then` is one about `now` too. A copy made again is
@@ -986,9 +1067,9 @@ impl History {
     }
 
     /// Adds what unpacking `archive` made as a new step.
-    pub fn record_unpack(&mut self, archive: &Path, changes: &[Change]) {
+    pub fn record_unpack(&mut self, archive: &Path, locked: bool, changes: &[Change]) {
         let archive = plain(archive);
-        self.push(Action::Unpack { archive }, changes);
+        self.push(Action::Unpack { archive, locked }, changes);
     }
 
     /// Adds the archive packed of `sources` as a new step.
@@ -1021,7 +1102,7 @@ impl History {
             Action::Transfer { .. } => "copy",
             Action::Rename { .. } | Action::RenameMany { .. } => "rename",
             Action::NewFolder { .. } => "new folder",
-            Action::Trash { .. } => "trash",
+            Action::Trash { .. } | Action::Spares { .. } => "trash",
             Action::Restore { .. } => "put back",
             Action::Permissions { .. } => "permissions",
             Action::Unpack { .. } => "unpack",
@@ -1056,7 +1137,13 @@ impl History {
                 })
             }
             Action::Rename { from, to } => move_into(from, to, control, &mut out),
-            Action::Unpack { archive } => unpack_into(archive, control, &mut out),
+            Action::Unpack {
+                archive,
+                locked: true,
+            } => Err(Error::Unpack(locked_again(archive))),
+            Action::Unpack { archive, .. } => {
+                unpack_into(archive, None, &mut false, control, &mut out)
+            }
             Action::RenameMany { folder, pairs } => {
                 let (left, done) = rename_all(folder, pairs, true, control, &mut out);
                 for (at, why) in left {
@@ -1087,25 +1174,45 @@ impl History {
                     let Some(trash) = trash else {
                         break;
                     };
-                    match trash.trash_into(path, control, &mut out) {
-                        Ok(()) => {}
-                        Err(Error::TrashUnavailable { path, reason }) => {
-                            out.problems.push(Problem {
-                                path,
-                                kind: ProblemKind::NoTrash(reason),
-                            });
-                        }
-                        Err(Error::Cancelled) => {
-                            first = Some(Error::Cancelled);
-                            break;
-                        }
-                        Err(error) => {
-                            first.get_or_insert(error);
-                        }
+                    if !to_trash(trash, path, control, &mut out, &mut first) {
+                        break;
                     }
                 }
                 first.map_or(Ok(()), Err)
             }
+            Action::Spares { groups } => trash.map_or(Ok(()), |trash| {
+                let mut first = None;
+                'groups: for group in groups {
+                    let kept = group
+                        .kept
+                        .as_ref()
+                        .filter(|kept| group.spares.iter().all(|spare| spare.path != kept.path));
+                    for spare in &group.spares {
+                        if let Err(error) = control.checkpoint() {
+                            first = Some(error);
+                            break 'groups;
+                        }
+                        // Asked right before each goes, not all at the start.
+                        let may_go = match kept {
+                            Some(kept) => still_spare(kept, spare, &|| control.is_cancelled()),
+                            None => Err("no copy of it is to be kept"),
+                        };
+                        if let Err(why) = may_go {
+                            if control.is_cancelled() {
+                                first = Some(Error::Cancelled);
+                                break 'groups;
+                            }
+                            out.problems.push(Problem {
+                                path: spare.path.clone(),
+                                kind: ProblemKind::Stays(why.into()),
+                            });
+                        } else if !to_trash(trash, &spare.path, control, &mut out, &mut first) {
+                            break 'groups;
+                        }
+                    }
+                }
+                first.map_or(Ok(()), Err)
+            }),
             Action::Restore { items } => trash.map_or(Ok(()), |trash| {
                 // Listed again: the Trash may have changed since it was seen.
                 let listed = trash.list().items;
@@ -1194,6 +1301,26 @@ impl History {
     pub fn trash(&mut self, paths: &[PathBuf], trash: &Trash, control: &Control) -> Outcome {
         let paths = paths.iter().map(|path| plain(path)).collect();
         self.step(Action::Trash { paths }, Some(trash), control)
+    }
+
+    /// Moves the spare copies of `groups` to the Trash, each only while its
+    /// kept copy holds the same. One that may not or cannot go is told and the
+    /// rest do.
+    pub fn trash_spares(
+        &mut self,
+        mut groups: Vec<Spares>,
+        trash: &Trash,
+        control: &Control,
+    ) -> Outcome {
+        for group in &mut groups {
+            for member in group.kept.iter_mut().chain(&mut group.spares) {
+                member.path = plain(&member.path);
+            }
+        }
+        let action = Action::Spares { groups };
+        let out = self.act(&action, Some(trash), control);
+        self.push(narrowed(action, &out.changes), &out.changes);
+        out
     }
 
     /// Switches the permission bits of `add` on and those of `remove` off, as
@@ -1563,6 +1690,10 @@ impl History {
         if !changes.is_empty() {
             let step = &mut self.steps[self.position];
             let before = std::mem::replace(&mut step.changes, changes);
+            if let Action::Spares { .. } = step.action {
+                let action = std::mem::replace(&mut step.action, Action::Spares { groups: vec![] });
+                step.action = narrowed(action, &step.changes);
+            }
             if let (Action::Transfer { choices: old, .. }, Some(new)) = (&mut step.action, choices)
             {
                 *old = new;

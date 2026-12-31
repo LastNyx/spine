@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::index::Index;
 use crate::index::query::{self, LIMIT, Searcher};
+use crate::inside;
 use crate::listing::{self, Meta, Row, Stat, cut_middle};
 
 /// How long the live walk reads before it hands over what it has.
@@ -70,6 +71,29 @@ pub struct Line {
 }
 
 impl Line {
+    /// A line for a password, with room that typing does not outgrow, so that
+    /// no copy of it is left behind by growing.
+    pub fn roomy() -> Line {
+        Line {
+            text: String::with_capacity(1024),
+            ..Line::default()
+        }
+    }
+
+    /// Overwrites the text, as far as safe Rust allows, and empties the line.
+    pub fn wipe(&mut self) {
+        let mut bytes = std::mem::take(&mut self.text).into_bytes();
+        // What was typed and taken back again lies past the length.
+        bytes.resize(bytes.capacity(), 0);
+        bytes.fill(0);
+        // So that the writes are not left out as never read.
+        std::hint::black_box(bytes.as_slice());
+        bytes.clear();
+        // Only zeros: the same buffer serves again.
+        self.text = String::from_utf8(bytes).unwrap_or_default();
+        (self.cursor, self.anchor, self.marked) = (0, 0, None);
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -359,6 +383,45 @@ pub struct Hit {
     pub path: PathBuf,
     /// The end of the folder's path that tells it from the others of its name.
     pub place: Place,
+    /// What was found inside it, for a result of "Inside files".
+    pub inside: Option<Arc<InsideLine>>,
+}
+
+/// The words of the switch: what is searched.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Searched {
+    #[default]
+    Names,
+    Inside,
+}
+
+/// What was found inside a file.
+#[derive(Debug)]
+pub struct InsideLine {
+    pub count: usize,
+    pub text: String,
+    /// Where in `text` the words are.
+    pub marks: Vec<Range<usize>>,
+}
+
+/// How far a search inside files is, and what it could not do.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Looked {
+    pub running: bool,
+    pub read: usize,
+    pub too_big: usize,
+    pub unread: usize,
+    pub full: bool,
+    pub pdfs_left_out: bool,
+}
+
+/// A search inside files that was left, for Back.
+pub struct Kept {
+    text: String,
+    all_home: bool,
+    hits: Arc<Vec<Hit>>,
+    cursor: usize,
+    looked: Looked,
 }
 
 /// Where a result is, as told apart from the others of its name.
@@ -735,6 +798,10 @@ pub struct Search {
     answered: Option<u64>,
     /// Rows ever made, so that each has an id of its own.
     rows: u32,
+    pub searched: Searched,
+    /// "Search all of Home" was pressed.
+    pub all_home: bool,
+    pub looked: Looked,
 }
 
 impl Search {
@@ -770,7 +837,138 @@ impl Search {
             row,
             path,
             place: Place::default(),
+            inside: None,
         }
+    }
+
+    /// Whether the files are looked into: a typed path has no switch.
+    pub fn inside(&self) -> bool {
+        self.searched == Searched::Inside && !is_path(self.line.text())
+    }
+
+    /// Ctrl+F and the switch. False where there is none.
+    pub fn toggle_searched(&mut self) -> bool {
+        if is_path(self.line.text()) {
+            return false;
+        }
+        self.searched = match self.searched {
+            Searched::Names => Searched::Inside,
+            Searched::Inside => Searched::Names,
+        };
+        self.forget_hits();
+        true
+    }
+
+    /// Empties the list; what is typed and chosen stays.
+    pub fn forget_hits(&mut self) {
+        self.hits = Arc::default();
+        (self.cursor, self.total, self.guess) = (0, 0, None);
+        self.answered = None;
+        self.looked = Looked::default();
+    }
+
+    /// The search inside files number `asked` starts, unless it is an old one.
+    pub fn begin_inside(&mut self, asked: u64) -> bool {
+        if asked != self.asked {
+            return false;
+        }
+        self.forget_hits();
+        self.looked.running = true;
+        true
+    }
+
+    /// Takes what that search has found since the last time. Rows are only
+    /// added at the end.
+    pub fn found_inside(&mut self, asked: u64, batch: inside::Batch) -> bool {
+        if asked != self.asked || !self.looked.running {
+            return false;
+        }
+        let new: Vec<Hit> = batch
+            .hits
+            .into_iter()
+            .map(|found| {
+                let mut hit = self.hit(found.path, false);
+                hit.inside = Some(Arc::new(InsideLine {
+                    count: found.count,
+                    text: found.line,
+                    marks: found.marks,
+                }));
+                hit
+            })
+            .collect();
+        Arc::make_mut(&mut self.hits).extend(new);
+        self.total = self.hits.len();
+        self.looked = Looked {
+            running: true,
+            read: batch.read,
+            too_big: batch.too_big,
+            unread: batch.unread,
+            full: batch.full,
+            pdfs_left_out: batch.pdfs_left_out,
+        };
+        // The first hit can be opened while the rest is looked for.
+        if !self.hits.is_empty() {
+            self.answered = Some(asked);
+        }
+        true
+    }
+
+    /// That search is over: the most matches first, then by name. The picked
+    /// row stays picked.
+    pub fn inside_over(&mut self, asked: u64) -> bool {
+        if asked != self.asked || !self.looked.running {
+            return false;
+        }
+        self.looked.running = false;
+        let picked = self.selected().map(|hit| hit.row.id);
+        let count = |hit: &Hit| hit.inside.as_ref().map_or(0, |found| found.count);
+        Arc::make_mut(&mut self.hits).sort_by_cached_key(|hit| {
+            let name = hit.path.file_name().unwrap_or_default().to_string_lossy();
+            (
+                std::cmp::Reverse(count(hit)),
+                name.to_lowercase(),
+                hit.path.clone(),
+            )
+        });
+        self.cursor = picked
+            .and_then(|id| self.hits.iter().position(|hit| hit.row.id == id))
+            .unwrap_or(0);
+        self.answered = Some(asked);
+        true
+    }
+
+    /// The places found in all the files shown.
+    pub fn matches(&self) -> usize {
+        let found = self.hits.iter().filter_map(|hit| hit.inside.as_ref());
+        found.map(|found| found.count).sum()
+    }
+
+    /// What Back is to bring again.
+    pub fn keep(&self) -> Kept {
+        Kept {
+            text: self.line.text().to_string(),
+            all_home: self.all_home,
+            hits: self.hits.clone(),
+            cursor: self.cursor,
+            looked: self.looked,
+        }
+    }
+
+    /// Brings a left search back. True if its results were all there; else it
+    /// is to be run anew.
+    pub fn restore(&mut self, kept: Kept) -> bool {
+        let done = !kept.looked.running && !kept.hits.is_empty();
+        self.line.set(&kept.text);
+        self.searched = Searched::Inside;
+        self.all_home = kept.all_home;
+        self.forget_hits();
+        let asked = self.ask();
+        if done {
+            self.total = kept.hits.len();
+            (self.hits, self.cursor, self.looked) = (kept.hits, kept.cursor, kept.looked);
+            self.answered = Some(asked);
+        }
+        done
     }
 
     /// Takes the answer to query number `asked`, unless it is an old one. A
@@ -810,6 +1008,7 @@ impl Search {
             self.place_hits();
         }
         (self.total, self.guess) = (found.total, found.guess);
+        self.looked = Looked::default();
         self.answered = Some(asked);
         true
     }
@@ -860,9 +1059,14 @@ impl Search {
             return false;
         }
         let hits = Arc::make_mut(&mut self.hits);
+        // Sorting by matches leaves the ids in no order.
+        let rows: HashMap<u32, usize> = hits
+            .iter()
+            .enumerate()
+            .map(|(at, hit)| (hit.row.id, at))
+            .collect();
         for (id, meta) in stats {
-            // Ids are given in order and dropping a row keeps it.
-            if let Ok(at) = hits.binary_search_by_key(&id, |hit| hit.row.id) {
+            if let Some(&at) = rows.get(&id) {
                 hits[at].row.set_meta(meta);
             }
         }
@@ -1101,10 +1305,300 @@ pub fn count_text(total: usize) -> String {
     }
 }
 
+/// Whether the text is long enough to look for inside files.
+pub fn enough(text: &str) -> bool {
+    text.chars().filter(|c| !c.is_whitespace()).count() >= 2
+}
+
+fn counted(count: usize, one: &str, more: &str) -> String {
+    format!(
+        "{} {}",
+        listing::group(count),
+        if count == 1 { one } else { more }
+    )
+}
+
+/// The line over the results of "Inside files", if there is one to say.
+pub fn inside_line(looked: Looked, matches: usize, files: usize) -> Option<String> {
+    let found = counted(matches, "match", "matches");
+    if looked.running {
+        let read = counted(looked.read, "file", "files");
+        return Some(format!("Looking… {read} so far, {found}"));
+    }
+    (files > 0).then(|| format!("{found} in {}", counted(files, "file", "files")))
+}
+
+/// What is said below that line once the search is over.
+pub fn inside_notes(looked: Looked) -> Vec<String> {
+    if looked.running {
+        return Vec::new();
+    }
+    let mut notes = Vec::new();
+    match looked.too_big {
+        0 => {}
+        1 => notes.push("1 file was too big to read".into()),
+        n => notes.push(format!("{} files were too big to read", listing::group(n))),
+    }
+    if looked.unread > 0 {
+        let files = counted(looked.unread, "file", "files");
+        notes.push(format!("{files} could not be read"));
+    }
+    if looked.full {
+        let most = listing::group(inside::MOST);
+        notes.push(format!("Only the first {most} files are shown"));
+    }
+    if looked.pdfs_left_out {
+        notes.push("PDFs were not searched: pdftotext is not installed".into());
+    }
+    notes
+}
+
+/// A folder as said over and in the results of "Inside files".
+pub fn told_folder(folder: &Path, home: &Path) -> String {
+    let told = match folder.strip_prefix(home) {
+        Ok(rest) => std::iter::once("Home".into())
+            .chain(rest.iter().map(OsStr::to_string_lossy))
+            .collect::<Vec<_>>()
+            .join(" / "),
+        Err(_) => folder.display().to_string(),
+    };
+    told.replace(char::is_control, " ")
+}
+
+/// Whether "Search all of Home" is there: not when the home, or a folder above
+/// it, is searched already.
+pub fn offers_all_home(searched: &Path, home: &Path) -> bool {
+    !home.starts_with(searched)
+}
+
+/// A found line as drawn in a row: without control characters, and started
+/// late enough that the first word is in sight.
+pub fn shown_line(text: &str, marks: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+    /// Characters before the first word that are drawn as they are.
+    const LEAD: usize = 30;
+    // As many bytes as before, so that the marks stay true.
+    let mut clean = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            clean.extend(std::iter::repeat_n(' ', c.len_utf8()));
+        } else {
+            clean.push(c);
+        }
+    }
+    let first = marks.first().map_or(0, |mark| mark.start);
+    let from = clean[..first]
+        .char_indices()
+        .rev()
+        .nth(LEAD - 1)
+        .map_or(0, |(at, _)| at);
+    if from == 0 {
+        return (clean, marks.to_vec());
+    }
+    // At a word, if one starts before the first mark.
+    let from = clean[from..first]
+        .find(' ')
+        .map_or(from, |space| from + space + 1);
+    let shown = format!("…{}", &clean[from..]);
+    let moved = |at: usize| at - from + '…'.len_utf8();
+    let marks = marks.iter().filter(|mark| mark.start >= from);
+    let marks = marks.map(|mark| moved(mark.start)..moved(mark.end));
+    (shown, marks.collect())
+}
+
+/// Where Tab goes from button `on`, or from the list, among `buttons` of them;
+/// `None` is the list.
+pub fn next_button(on: Option<usize>, buttons: usize, back: bool) -> Option<usize> {
+    match (on, back) {
+        (None, false) => (buttons > 0).then_some(0),
+        (None, true) => buttons.checked_sub(1),
+        (Some(at), false) => (at + 1 < buttons).then_some(at + 1),
+        (Some(at), true) => at.checked_sub(1),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tabs::Tabs;
+
+    fn batch(files: &[(&str, usize)]) -> inside::Batch {
+        inside::Batch {
+            hits: files
+                .iter()
+                .map(|&(path, count)| inside::Hit {
+                    path: path.into(),
+                    count,
+                    line: "the deposit".into(),
+                    marks: std::iter::once(4..11).collect(),
+                })
+                .collect(),
+            read: 10,
+            ..inside::Batch::default()
+        }
+    }
+
+    /// A search inside files for "deposit" that has started.
+    fn looking() -> (Search, u64) {
+        let mut search = Search::default();
+        search.line.insert("deposit");
+        assert!(search.toggle_searched());
+        let asked = search.ask();
+        assert!(search.begin_inside(asked));
+        (search, asked)
+    }
+
+    #[test]
+    fn inside_view_says_each_line_for_one_and_more() {
+        let mut looked = Looked {
+            running: true,
+            read: 1,
+            ..Looked::default()
+        };
+        assert_eq!(
+            inside_line(looked, 1, 1).unwrap(),
+            "Looking… 1 file so far, 1 match"
+        );
+        looked.read = 1240;
+        assert_eq!(
+            inside_line(looked, 6, 2).unwrap(),
+            "Looking… 1,240 files so far, 6 matches"
+        );
+        (looked.too_big, looked.unread) = (1, 1);
+        assert!(inside_notes(looked).is_empty());
+        looked.running = false;
+        assert_eq!(inside_line(looked, 1, 1).unwrap(), "1 match in 1 file");
+        assert_eq!(inside_line(looked, 9, 4).unwrap(), "9 matches in 4 files");
+        assert_eq!(inside_line(looked, 0, 0), None);
+        assert_eq!(
+            inside_notes(looked),
+            ["1 file was too big to read", "1 file could not be read"]
+        );
+        (looked.too_big, looked.unread, looked.full) = (12, 3, true);
+        assert_eq!(
+            inside_notes(looked),
+            [
+                "12 files were too big to read",
+                "3 files could not be read",
+                "Only the first 2,000 files are shown"
+            ]
+        );
+    }
+
+    #[test]
+    fn inside_view_offers_all_of_home_only_below_or_beside_it() {
+        let home = Path::new("/home/ben");
+        assert!(offers_all_home(Path::new("/home/ben/Documents"), home));
+        assert!(offers_all_home(Path::new("/mnt/usb"), home));
+        for searched in ["/home/ben", "/home", "/"] {
+            assert!(!offers_all_home(Path::new(searched), home), "{searched}");
+        }
+        assert_eq!(told_folder(home, home), "Home");
+        assert_eq!(
+            told_folder(Path::new("/home/ben/Documents/a"), home),
+            "Home / Documents / a"
+        );
+    }
+
+    #[test]
+    fn inside_view_adds_at_the_end_while_running_and_sorts_after() {
+        let (mut search, asked) = looking();
+        assert!(!search.ready());
+        assert!(search.found_inside(asked, batch(&[("/b", 1), ("/z", 5)])));
+        assert!(search.ready());
+        assert!(search.found_inside(asked, batch(&[("/c", 9), ("/a", 1)])));
+        assert_eq!(shown(&search), ["/b", "/z", "/c", "/a"]);
+        assert_eq!(search.cursor, 0);
+        assert_eq!(search.matches(), 16);
+        assert!(search.inside_over(asked));
+        assert_eq!(shown(&search), ["/c", "/z", "/a", "/b"]);
+        // The first hit was picked and still is.
+        assert_eq!(search.cursor, 3);
+        assert!(!search.found_inside(asked, batch(&[("/late", 1)])));
+    }
+
+    #[test]
+    fn inside_view_keeps_the_picked_row_and_its_size_after_sorting() {
+        let (mut search, asked) = looking();
+        search.found_inside(asked, batch(&[("/a", 1), ("/b", 2), ("/c", 3)]));
+        search.step(1);
+        search.inside_over(asked);
+        assert_eq!(search.selected().unwrap().path, Path::new("/b"));
+        let ids = search.unread(10);
+        assert!(search.stats(asked, ids.into_iter().map(|(id, _)| (id, None)).collect()));
+        assert!(search.unread(10).is_empty());
+    }
+
+    #[test]
+    fn inside_view_drops_late_results_of_an_old_search() {
+        let (mut search, old) = looking();
+        let new = search.ask();
+        assert!(!search.found_inside(old, batch(&[("/old", 1)])));
+        assert!(!search.inside_over(old));
+        assert!(!search.begin_inside(old));
+        assert!(search.begin_inside(new));
+        assert!(search.found_inside(new, batch(&[("/new", 1)])));
+        assert_eq!(shown(&search), ["/new"]);
+    }
+
+    #[test]
+    fn inside_view_ctrl_f_toggles_and_a_new_search_starts_with_names() {
+        let mut search = Search::default();
+        assert_eq!(search.searched, Searched::Names);
+        search.line.insert("de");
+        assert!(search.toggle_searched());
+        assert!(search.inside());
+        assert_eq!(search.line.text(), "de");
+        assert!(search.toggle_searched());
+        assert!(!search.inside());
+        search.toggle_searched();
+        search.clear();
+        assert_eq!(search.searched, Searched::Names);
+        search.line.insert("/usr");
+        assert!(!search.toggle_searched());
+        assert!(!enough("a "));
+        assert!(enough("a b"));
+    }
+
+    #[test]
+    fn inside_view_comes_back_with_its_results_or_searches_anew() {
+        let (mut search, asked) = looking();
+        search.found_inside(asked, batch(&[("/a", 1)]));
+        let unfinished = search.keep();
+        search.inside_over(asked);
+        let finished = search.keep();
+        search.clear();
+        assert!(search.restore(finished));
+        assert!(search.inside() && search.ready());
+        assert_eq!(
+            (search.line.text(), shown(&search)),
+            ("deposit", vec!["/a"])
+        );
+        search.clear();
+        assert!(!search.restore(unfinished));
+        assert!(search.hits().is_empty() && !search.ready());
+    }
+
+    #[test]
+    fn inside_view_line_keeps_the_marks_on_their_words() {
+        let text = "a\tb deposit";
+        let (shown, marks) = shown_line(text, std::slice::from_ref(&(4..11)));
+        assert_eq!(
+            (shown.as_str(), &shown[marks[0].clone()]),
+            ("a b deposit", "deposit")
+        );
+        let long = format!("{}deposit", "word ".repeat(20));
+        let (shown, marks) = shown_line(&long, std::slice::from_ref(&(100..107)));
+        assert!(shown.starts_with('…'));
+        assert_eq!(&shown[marks[0].clone()], "deposit");
+    }
+
+    #[test]
+    fn inside_view_tab_goes_round_the_buttons_and_the_list() {
+        assert_eq!(next_button(None, 3, false), Some(0));
+        assert_eq!(next_button(Some(2), 3, false), None);
+        assert_eq!(next_button(None, 3, true), Some(2));
+        assert_eq!(next_button(Some(0), 3, true), None);
+    }
 
     fn line(text: &str) -> Line {
         let mut line = Line::default();

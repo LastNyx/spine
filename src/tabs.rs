@@ -80,6 +80,16 @@ impl Tally {
             Stat::Failed => {}
         }
     }
+
+    /// Takes back what `add` added for a row that has not changed since.
+    fn remove(&mut self, row: &Row) {
+        match row.stat {
+            _ if row.is_dir => self.folders -= 1,
+            Stat::Done => self.bytes -= row.size,
+            Stat::Pending => self.pending -= 1,
+            Stat::Failed => {}
+        }
+    }
 }
 
 /// A folder as a tab showed it.
@@ -195,6 +205,10 @@ impl Tab {
 
     pub fn is_picked(&self, name: &OsStr) -> bool {
         self.place.selection.contains(name)
+    }
+
+    pub fn selection(&self) -> &Selection {
+        &self.place.selection
     }
 
     /// Whether row `ix` is selected.
@@ -807,6 +821,82 @@ impl Tabs {
         let tab = self.active_mut();
         tab.place.selection.none();
         tab.reselect();
+    }
+
+    /// Selects what `base` holds and the rows `came`, the cursor on row
+    /// `lead` if there is one. It goes through every row.
+    pub fn frame_set(&mut self, base: &Selection, came: &[usize], lead: Option<usize>) {
+        let tab = self.active_mut();
+        let mut selection = base.clone();
+        if let Some(Ok(rows)) = &tab.rows {
+            for row in came.iter().filter_map(|&ix| rows.get(ix)) {
+                selection.put(row.file_name());
+            }
+            if let Some(row) = lead.and_then(|ix| rows.get(ix)) {
+                selection.point(row.file_name());
+            }
+        }
+        tab.place.selection = selection;
+        tab.reselect();
+    }
+
+    /// A move of the frame: the rows that left it, unless `base` holds them,
+    /// and those that came into it. Only these are looked at.
+    pub fn frame_step(
+        &mut self,
+        base: &Selection,
+        gone: &[usize],
+        came: &[usize],
+        lead: Option<usize>,
+    ) {
+        let tab = self.active_mut();
+        let Some(Ok(rows)) = &tab.rows else {
+            return;
+        };
+        let selection = &mut tab.place.selection;
+        for row in gone.iter().filter_map(|&ix| rows.get(ix)) {
+            let name = row.file_name();
+            if !base.contains(name) && selection.take(name) {
+                tab.count -= 1;
+                tab.tally.remove(row);
+            }
+        }
+        for row in came.iter().filter_map(|&ix| rows.get(ix)) {
+            if selection.put(row.file_name()) {
+                tab.count += 1;
+                tab.tally.add(row);
+            }
+        }
+        let cursor = match lead.and_then(|ix| Some((ix, rows.get(ix)?))) {
+            Some((ix, row)) => {
+                selection.point(row.file_name());
+                Some(ix)
+            }
+            None => {
+                selection.point_as(base);
+                let name = base.cursor();
+                name.and_then(|name| rows.iter().position(|row| row.file_name() == name))
+            }
+        };
+        let on_cursor = selection
+            .cursor()
+            .is_some_and(|name| selection.contains(name));
+        tab.selected = match tab.count {
+            _ if on_cursor && cursor.is_some() => cursor,
+            1 => rows
+                .iter()
+                .position(|row| selection.contains(row.file_name())),
+            _ => None,
+        };
+        tab.cursor = cursor;
+        tab.revision += 1;
+    }
+
+    /// Drops from `selection` the names the active tab no longer lists.
+    pub fn drop_gone(&self, selection: &mut Selection) {
+        if let Some(Ok(rows)) = self.active().rows() {
+            selection.retain(&rows.iter().map(Row::file_name).collect());
+        }
     }
 
     /// Selects `name` in `folder`, opening that folder first if it is not the

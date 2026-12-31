@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Window, canvas, div,
-    img, prelude::*, px, rgb,
+    ClickEvent, Context, FocusHandle, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Stateful,
+    Window, canvas, div, img, prelude::*, px, rgb, transparent_black,
 };
 use image::Frame;
 
@@ -47,6 +47,8 @@ pub(super) struct Sizes {
     polling: bool,
     /// Where the map is in the window: x, y, width and height.
     area: [f32; 4],
+    /// The visit in which a button of the line above took the keyboard.
+    held: Option<u64>,
     laid: Option<Laid>,
     pictures: Previews<Shown>,
     /// What is on its way to the Trash from the map, and its bytes.
@@ -276,7 +278,20 @@ impl Shell {
             format!("{} can be rebuilt…", listing::format_size(rebuilt)),
             false,
         )
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_rebuilt(window, cx)));
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            // Where a click leaves the keyboard, also when pressed by a key.
+            window.focus(&this.focus, cx);
+            this.open_rebuilt(window, cx);
+        }));
+        let again = self.line_button(again, 0, cx);
+        let duplicates = button("duplicates-here", "Find duplicates…", false).on_click(
+            cx.listener(|this, _: &ClickEvent, window, cx| {
+                window.focus(&this.focus, cx);
+                let folder = this.tabs.active().path().to_path_buf();
+                this.open_duplicates(folder, window, cx);
+            }),
+        );
+        let duplicates = self.line_button(duplicates, 1, cx);
         div()
             .flex_shrink_0()
             .pl(px(ROW_LEFT))
@@ -290,6 +305,32 @@ impl Shell {
             .text_color(rgb(theme::now().dim))
             .child(sizes::line(sum, hidden, &away))
             .when(rebuilt > 0, |d| d.child(again))
+            .child(duplicates)
+    }
+
+    /// Makes `button` of the line above a stop of Tab.
+    fn line_button(
+        &self,
+        button: Stateful<gpui::Div>,
+        ix: usize,
+        cx: &Context<Self>,
+    ) -> Stateful<gpui::Div> {
+        // The border takes its room from the padding: the line does not move.
+        button
+            .px(px(8.))
+            .py(px(2.))
+            .border_2()
+            .border_color(transparent_black())
+            .track_focus(&self.sizes_focus[ix])
+            .focus_visible(|style| style.border_color(rgb(theme::now().text)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    // The button is not to keep the keyboard.
+                    window.prevent_default();
+                    window.focus(&this.focus, cx);
+                }),
+            )
     }
 
     /// The tiles. Those of the folder itself are its rows.
@@ -624,3 +665,128 @@ impl Shell {
 
 /// Below the top of a tile, where its menu opens.
 const HEAD_POINT: f32 = 22.0;
+
+/// What tells whether the buttons of the line above the map are stops.
+#[derive(Clone, Copy)]
+struct Above {
+    mapped: bool,
+    searching: bool,
+    /// The line is not there, or a panel or a question has the keys.
+    covered: bool,
+    /// "… can be rebuilt…" is on the line.
+    rebuilt: bool,
+}
+
+/// Tab's stops: the buttons of the line above the map, then those of the stage.
+fn stops<T: Clone>(above: Above, buttons: &[T; 2], stage: Vec<T>) -> Vec<T> {
+    let line = above.mapped && !above.searching && !above.covered;
+    let [rebuilt, duplicates] = buttons;
+    let rebuilt = (line && above.rebuilt).then_some(rebuilt);
+    let buttons = rebuilt.into_iter().chain(line.then_some(duplicates));
+    buttons.cloned().chain(stage).collect()
+}
+
+impl Shell {
+    /// The stops of the line above the map, before those of the stage.
+    pub(super) fn with_line_stops(&self, stage: Vec<FocusHandle>) -> Vec<FocusHandle> {
+        let rows = self.tabs.active().rows();
+        let listed = rows.is_some_and(|rows| rows.as_ref().is_ok_and(|rows| !rows.is_empty()));
+        let above = Above {
+            mapped: self.mapped(),
+            searching: self.searching,
+            covered: !listed
+                || self.wide.on()
+                || self.settings_open()
+                || self.packing()
+                || self.rebuilding()
+                || self.duplicating()
+                || self.renaming()
+                || self.files.rename.is_some()
+                || self.asking_to_close(),
+            rebuilt: !self.rebuilt_here().is_empty(),
+        };
+        stops(above, &self.sizes_focus, stage)
+    }
+
+    /// Whether one of the buttons above the map has the keyboard.
+    pub(super) fn line_button_focused(&self, window: &Window) -> bool {
+        self.sizes_focus.iter().any(|stop| stop.is_focused(window))
+    }
+
+    /// Returns the keyboard to the map once the button that has it is gone, or
+    /// another folder or tab is on show.
+    pub(super) fn sync_line_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = self.sizes_focus.iter().find(|stop| stop.is_focused(window));
+        let Some(on) = on.cloned() else {
+            self.sizes.held = None;
+            return;
+        };
+        let visit = self.tabs.active().visit();
+        let held = *self.sizes.held.get_or_insert(visit);
+        if held != visit || !self.with_line_stops(Vec::new()).contains(&on) {
+            window.focus(&self.focus, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUTTONS: [&str; 2] = ["rebuilt", "duplicates"];
+    const SHOWN: Above = Above {
+        mapped: true,
+        searching: false,
+        covered: false,
+        rebuilt: true,
+    };
+
+    #[test]
+    fn sizes_tab_goes_to_both_buttons_in_order() {
+        assert_eq!(stops(SHOWN, &BUTTONS, Vec::new()), BUTTONS);
+        let none = Above {
+            rebuilt: false,
+            ..SHOWN
+        };
+        assert_eq!(stops(none, &BUTTONS, Vec::new()), ["duplicates"]);
+    }
+
+    #[test]
+    fn sizes_tab_reaches_the_stage_after_the_buttons() {
+        let all = stops(SHOWN, &BUTTONS, vec!["extract"]);
+        assert_eq!(all, ["rebuilt", "duplicates", "extract"]);
+        // From the map round and back to it, both ways.
+        for back in [false, true] {
+            let mut on = None;
+            let mut seen = Vec::new();
+            while let Some(next) = crate::search::next_button(on, all.len(), back) {
+                seen.push(all[next]);
+                on = Some(next);
+            }
+            if back {
+                seen.reverse();
+            }
+            assert_eq!(seen, all);
+        }
+    }
+
+    #[test]
+    fn sizes_tab_has_no_button_of_a_line_that_is_not_on_show() {
+        for above in [
+            Above {
+                mapped: false,
+                ..SHOWN
+            },
+            Above {
+                searching: true,
+                ..SHOWN
+            },
+            Above {
+                covered: true,
+                ..SHOWN
+            },
+        ] {
+            assert_eq!(stops(above, &BUTTONS, vec!["extract"]), ["extract"]);
+        }
+    }
+}

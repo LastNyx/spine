@@ -10,6 +10,7 @@ use crate::archive;
 use crate::listing::{self, Row};
 use crate::mosaic::Folder;
 use crate::mosaic::Touched;
+use crate::ops::unpack::Lock;
 use crate::sandbox::{Cancel, Ticket};
 use crate::video;
 
@@ -103,6 +104,10 @@ pub enum Found<T> {
 pub struct Archived {
     pub folder: Arc<Folder>,
     pub complete: bool,
+    /// How it is locked, if it is.
+    pub lock: Option<Lock>,
+    /// The names inside could not be read for that.
+    pub names_locked: bool,
 }
 
 /// The sizes over an archive's contents: what it takes packed, and, when the
@@ -427,6 +432,17 @@ impl<T: Clone> Stage<T> {
             .find(|(running, _)| running == file)
             .map(|(_, ticket)| ticket.watch())
             .unwrap_or_default()
+    }
+
+    /// Whether what is in the archive at `path` is still to come: the stage
+    /// has not got to it, or is looking into it.
+    pub fn awaits(&self, path: &Path) -> bool {
+        match &self.target {
+            Target::Look(file) if file.path == path => !self.read,
+            Target::File(file) if file.path == path => false,
+            Target::Picture(picture) if picture.path == path => false,
+            _ => true,
+        }
     }
 
     /// Takes what was found in a file, or why nothing was; `None` if it was
@@ -1218,6 +1234,17 @@ mod tests {
     }
 
     #[test]
+    fn password_listing_is_awaited_until_it_arrives() {
+        let mut stage = Stage::<u32>::default();
+        let zip = file("a.zip");
+        assert!(stage.awaits(&zip.path));
+        stage.want(Target::Look(zip.clone()), vec![], false);
+        assert!(stage.awaits(&zip.path));
+        stage.finish_look(&zip, Some(Err("not a readable archive".into())));
+        assert!(!stage.awaits(&zip.path));
+    }
+
+    #[test]
     fn a_held_key_shows_only_small_versions() {
         let mut stage = Stage::default();
         let held = |stage: &mut Stage<u32>, name| stage.want(target(name), vec![], true);
@@ -1718,6 +1745,8 @@ mod tests {
         stage.finish_look(&file("a.mp3"), Some(Ok(song(1))));
         assert_eq!(stage.spent(), [1]);
         let found = Found::Archive(Archived {
+            lock: None,
+            names_locked: false,
             folder: Arc::new(Folder::default()),
             complete: true,
         });

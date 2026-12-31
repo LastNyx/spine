@@ -102,7 +102,7 @@ impl Query {
 }
 
 /// Where `word`, which is not empty, first is in `name`.
-fn find(name: &[u8], word: &[u8]) -> Option<usize> {
+pub(crate) fn find(name: &[u8], word: &[u8]) -> Option<usize> {
     let last = name.len().checked_sub(word.len())?;
     let mut from = 0;
     while let Some(skip) = name[from..=last].iter().position(|&byte| byte == word[0]) {

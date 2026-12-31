@@ -45,6 +45,8 @@ It also shows SVG, the contents of archives without unpacking them, text and cod
 
 An archive shows what it holds as a treemap. Above it are its name, `31 MB packed, 74 MB unpacked.` (the unpacked part only when the whole listing was read) and an accent **Extract here** button; Tab reaches the button and Space or Enter presses it.
 
+A ZIP with a password shows `31 MB packed. It needs a password.` and a **Password** field with **Show** and **Extract here**. Click the field, Tab to it, press Enter on the file or choose **Extract here** in the menu; Enter in the field extracts and Escape goes back to the list. One password is used for all picked archives, and one it does not open is left out and named. Spine does not save the password. Locked 7z and RAR archives can't be opened yet.
+
 ## The grid
 
 **List** and **Grid**, at the right of the breadcrumbs, or Ctrl+1 and Ctrl+2, show the files as rows or as tiles. The choice is remembered for the folder on show and everything below it, until another is made there. A tile shows the picture, the video or the first page of a PDF, the first lines of a text, what is in a folder, or else the extension, and below it the name and what the files are sorted by. **Smaller** and **Larger**, or Ctrl and the wheel, go through three sizes: tiles at least 112, 164 or 236 px wide.
@@ -53,7 +55,7 @@ The grid takes the preview's place. Space shows the selected file over the whole
 
 ## Sizes
 
-**Sizes**, right of List and Grid, or Ctrl+3, draws the folder as a map: the area of a tile is the room it takes on disk. Folders are framed around what is in them, up to four levels. What would be under 26 px goes into one **+N smaller** tile, which opens the list sorted by size; if that would be too small as well, the line above says how many items are too small to draw. It also says how much is here, how much of the drive is free and how many folders could not be read.
+**Sizes**, right of List and Grid, or Ctrl+3, draws the folder as a map: the area of a tile is the room it takes on disk. Folders are framed around what is in them, up to four levels. What would be under 26 px goes into one **+N smaller** tile, which opens the list sorted by size; if that would be too small as well, the line above says how many items are too small to draw. It also says how much is here, how much of the drive is free and how many folders could not be read. Tab and Shift+Tab reach **… can be rebuilt…** and **Find duplicates…** on that line, and Space or Enter presses them.
 
 The tiles of the folder itself work like rows: click, Ctrl+click, double click or Enter to go in, Backspace out, the menu, Delete and dragging. The arrows go to the next tile in that direction, and Shift adds it to the selection. Hidden files are shown and counted, whatever the setting.
 
@@ -77,6 +79,22 @@ The big folder name is also the search field. Start typing anywhere and it searc
 | `/usr/share` or `~/Doc` | a folder, Tab completes it |
 
 The insides of hidden folders, `node_modules`, `.git`, caches, build folders and virtual environments are skipped. When nothing matches, one button searches them too.
+
+While a search is on, **Names** and **Inside files** above the title choose what is searched, and Ctrl+F switches between them. Inside files looks for your words in the text, code, Markdown and PDF files of the folder that was on show and of the folders below it, and **Search all of Home** widens it. It starts from two letters on. A file is listed when it has all the words, with the first line found and how often they are in it; the files with the most come first. It keeps no index, so it reads the files each time. Files over 20 MB are not read, at most 2,000 files are shown, and PDFs need `pdftotext`. Alt+Left, right after you leave such a search for a folder, brings it back.
+
+The preview of a file found this way shows where your words are. A line at its top says **Match 2 of 5**, with **Previous** and **Next**; F3 and Shift+F3 do the same and go round at the ends. Text is shown from 200 lines before the match to 200 lines after it, every match marked and the current one in the accent colour, with long lines cut around the word. A PDF shows the page with the match and a frame around each word found; a word split over two lines may have none. Once you have picked a result, Space shows it over the whole window, and Space or Escape brings the list back.
+
+## Select with a frame
+
+Press on empty space in a folder and drag: a frame is drawn, and everything it touches is selected. In the grid that is anywhere outside the tiles; in the list, right of a name's text and below the last row. A drag from a name, a small picture or a tile still drags the file. With Ctrl or Shift held at the press the frame adds to the selection, else it replaces it. Near the top or bottom edge the list scrolls, faster the farther you go, and the wheel works too. Escape, or leaving the window, brings the old selection back. A label at the pointer says how many are selected and how large they are. It works in folders, not in Sizes, search results, the Trash or archives.
+
+## Duplicates
+
+**Find duplicates here…** in the menu of one folder looks in that folder, in the menu of empty space in the folder on show; **Find duplicates…** above the map in Sizes does the latter too. It compares byte for byte, in the folder and below it; names do not matter. Hidden files, hidden folders, `node_modules`, links, empty files and other drives are left out. It is not offered in the Trash or in search results.
+
+The panel says how much the extra copies take. **Keep the oldest** (the start), **Keep the newest** or **Keep those in this folder…**, which offers up to 12 folders, says which copy of every group stays. The copies of the picked group are side by side, and all groups are listed below, those that take the most first. **Keep** moves to another copy, and a copy whose box you untick stays too. One copy of each group always stays.
+
+**Move N copies to Trash** is one step, and one undo brings all back. Right before a copy goes, it and the kept one are compared again; what changed stays and is named. The space is free once you empty the Trash. Closing the panel or leaving the folder stops the search.
 
 ## Moving files
 
@@ -185,6 +203,8 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Key | Does |
 |---|---|
 | Any letter, Ctrl+F | search |
+| Ctrl+F while searching | switch between Names and Inside files |
+| F3, Shift+F3 | next and previous match of a search inside files |
 | Up, Down, Home, End, Page Up, Page Down | move through the list, or by rows of tiles, with Shift to select |
 | Left, Right | one tile back or on, in the grid |
 | Ctrl+1, Ctrl+2, Ctrl+3 | list, grid, sizes |
@@ -194,6 +214,7 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Space, Escape | the stage fills the window, and back |
 | Backspace, Alt+Up | parent folder |
 | Alt+Left, Alt+Right, mouse side buttons | back, forward |
+| Drag on empty space, with Ctrl or Shift to add, Escape to undo | select with a frame |
 | Ctrl+T, Ctrl+W, Ctrl+Tab | new tab, close, switch |
 | Ctrl+Shift+T | open the tab closed last again, at its place, up to 20 back |
 | Middle click on a folder | open in a new tab |
@@ -224,7 +245,7 @@ A test kills the program at random moments during copies, moves, merges and undo
 
 ## Not there yet
 
-Sharing copied or cut files with other programs on X11 or on a desktop without `ext_data_control_v1`, changing the owner, permissions of everything inside a folder, ACLs, network folders, packages, archives with a password, adding to or changing an archive, extracting to another folder, finding duplicates, search inside files.
+Sharing copied or cut files with other programs on X11 or on a desktop without `ext_data_control_v1`, changing the owner, permissions of everything inside a folder, ACLs, network folders, packages, 7z and RAR archives with a password, adding to or changing an archive, extracting to another folder.
 
 ## How it is made
 

@@ -9,6 +9,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
 use crate::mosaic::{Folder, INNER_TILES, Item, Kind, Size, TILES};
+use crate::ops::unpack::{Lock, lock_of, says_locked};
 use crate::sandbox::{self, Cancel, Error, Limits};
 
 /// Entries read of one archive.
@@ -199,6 +200,41 @@ impl Node {
 pub struct Listing {
     pub folder: Folder,
     pub complete: bool,
+    /// How it is locked, if it is.
+    pub lock: Option<Lock>,
+    /// The names could not be read for that, so `folder` is empty.
+    pub names_locked: bool,
+}
+
+/// What `list` says of a locked archive that is no 7z or RAR.
+const NEEDS_PASSWORD: &str = "encrypted: it needs a password";
+
+/// `list`, with what is known of a lock: a locked archive whose names cannot
+/// be read is one too. Blocks: not for the UI thread.
+pub fn look(path: &Path, cancel: &Cancel) -> Result<Listing, String> {
+    let listed = list(path, cancel);
+    let lock = lock_of(path, cancel);
+    match listed {
+        Ok(listing) => Ok(Listing { lock, ..listing }),
+        Err(why) => match locked_names(&why, lock) {
+            Some(lock) => Ok(Listing {
+                folder: tree(b"", false).0,
+                complete: false,
+                lock: Some(lock),
+                names_locked: true,
+            }),
+            None => Err(why),
+        },
+    }
+}
+
+/// The lock that keeps the names from being read, if `why` the listing failed
+/// is one. A damaged archive with locked entries is not.
+fn locked_names(why: &str, lock: Option<Lock>) -> Option<Lock> {
+    let refused = [Lock::SevenZip, Lock::Rar]
+        .into_iter()
+        .find(|kind| kind.refusal() == Some(why));
+    refused.or_else(|| lock.filter(|_| why == NEEDS_PASSWORD))
 }
 
 /// The first `ENTRIES` of a listing as a folder, and whether that was all of
@@ -246,7 +282,12 @@ pub fn list(path: &Path, cancel: &Cancel) -> Result<Listing, String> {
     match ended {
         Ok(()) => {
             let (folder, complete) = tree(&said, false);
-            Ok(Listing { folder, complete })
+            Ok(Listing {
+                folder,
+                complete,
+                lock: None,
+                names_locked: false,
+            })
         }
         Err(Error::Cancelled) => Err(Error::Cancelled.to_string()),
         // What was listed before it went wrong is shown.
@@ -258,10 +299,15 @@ pub fn list(path: &Path, cancel: &Cancel) -> Result<Listing, String> {
             Ok(Listing {
                 folder: tree(&said[..whole], true).0,
                 complete: false,
+                lock: None,
+                names_locked: false,
             })
         }
-        Err(Error::Failed(why)) if why.to_ascii_lowercase().contains("passphrase") => {
-            Err("encrypted: it needs a password".into())
+        Err(Error::Failed(why))
+            if why.to_ascii_lowercase().contains("passphrase") || says_locked(&why) =>
+        {
+            let why = Lock::foreign(path).and_then(Lock::refusal);
+            Err(why.unwrap_or(NEEDS_PASSWORD).into())
         }
         Err(Error::Failed(_)) => Err("not a readable archive".into()),
         Err(other) => Err(other.to_string()),
@@ -346,6 +392,21 @@ mod tests {
         assert_eq!(within(".."), ["escape"]);
         assert_eq!(within("/"), ["etc"]);
         assert_eq!(within("a"), ["b"]);
+    }
+
+    #[test]
+    fn password_names_locked_is_told_from_damage() {
+        let seven = Lock::SevenZip.refusal().unwrap();
+        assert_eq!(locked_names(seven, None), Some(Lock::SevenZip));
+        assert_eq!(
+            locked_names(NEEDS_PASSWORD, Some(Lock::Zip)),
+            Some(Lock::Zip)
+        );
+        assert_eq!(locked_names(NEEDS_PASSWORD, None), None);
+        assert_eq!(
+            locked_names("not a readable archive", Some(Lock::Zip)),
+            None
+        );
     }
 
     #[test]

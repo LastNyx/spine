@@ -257,6 +257,8 @@ pub enum ProblemKind {
     LeftOut(String),
     /// It was to get another name in a batch, and why it did not.
     NotRenamed(String),
+    /// A spare copy that was to go to the Trash, and why it did not.
+    Stays(String),
 }
 
 /// Why a step ended early.

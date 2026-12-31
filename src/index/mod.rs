@@ -346,16 +346,21 @@ impl Index {
     }
 }
 
+/// The one letter that stands for `letter` in lower case.
+pub(crate) fn lower_letter(letter: char) -> char {
+    letter.to_lowercase().next().unwrap_or(letter)
+}
+
 /// ASCII and simple (one letter to one letter) Unicode lower case. Bytes that
 /// are not UTF-8 stay as they are.
-fn lower(name: &[u8]) -> Vec<u8> {
+pub(crate) fn lower(name: &[u8]) -> Vec<u8> {
     if name.is_ascii() {
         return name.to_ascii_lowercase();
     }
     let mut lowered = Vec::with_capacity(name.len());
     for chunk in name.utf8_chunks() {
         for letter in chunk.valid().chars() {
-            let letter = letter.to_lowercase().next().unwrap_or(letter);
+            let letter = lower_letter(letter);
             lowered.extend_from_slice(letter.encode_utf8(&mut [0; 4]).as_bytes());
         }
         lowered.extend_from_slice(chunk.invalid());

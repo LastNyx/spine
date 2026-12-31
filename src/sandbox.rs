@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,34 +107,57 @@ impl std::fmt::Display for Error {
     }
 }
 
-static SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// The places in use.
+struct Places {
+    running: usize,
+    /// One of them is held by a spare run.
+    spare: bool,
+}
+
+static SLOTS: (Mutex<Places>, Condvar) = (
+    Mutex::new(Places {
+        running: 0,
+        spare: false,
+    }),
+    Condvar::new(),
+);
 
 /// One of the `RUNNING` places.
-struct Slot;
+struct Slot {
+    spare: bool,
+}
 
 impl Slot {
-    fn take(cancel: &Cancel) -> Result<Slot, Error> {
-        let (running, freed) = &SLOTS;
-        let mut count = running.lock().unwrap_or_else(PoisonError::into_inner);
-        while *count >= RUNNING {
+    /// A `spare` run is one in the background: only one of those has a place
+    /// at a time, so the others are never all held up by them.
+    fn take(cancel: &Cancel, spare: bool) -> Result<Slot, Error> {
+        let (places, freed) = &SLOTS;
+        let mut held = places.lock().unwrap_or_else(PoisonError::into_inner);
+        while held.running >= RUNNING || (spare && held.spare) {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            count = freed
-                .wait_timeout(count, LOOK)
+            held = freed
+                .wait_timeout(held, LOOK)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        *count += 1;
-        Ok(Slot)
+        held.running += 1;
+        held.spare |= spare;
+        Ok(Slot { spare })
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let (running, freed) = &SLOTS;
-        *running.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
-        freed.notify_one();
+        let (places, freed) = &SLOTS;
+        let mut held = places.lock().unwrap_or_else(PoisonError::into_inner);
+        held.running -= 1;
+        if self.spare {
+            held.spare = false;
+        }
+        // The one woken alone might be a spare run that may not go yet.
+        freed.notify_all();
     }
 }
 
@@ -213,6 +236,12 @@ fn boxed<A: AsRef<OsStr>>(
         .args(["--setenv", "HOME", "/tmp"])
         .args(["--ro-bind", "/usr", "/usr"])
         .args(["--ro-bind-try", "/etc/fonts", "/etc/fonts"])
+        // Without it, fontconfig reads every font of the system anew each time.
+        .args([
+            "--ro-bind-try",
+            "/var/cache/fontconfig",
+            "/var/cache/fontconfig",
+        ])
         // Where Debian and Ubuntu point some libraries through.
         .args(["--ro-bind-try", "/etc/alternatives", "/etc/alternatives"])
         .args(["--symlink", "usr/lib", "/lib"])
@@ -263,11 +292,16 @@ pub type Heard<'a, E> = dyn FnMut(bool, &[u8]) -> Result<(), E> + 'a;
 /// least every `LOOK` or so; an error of either kills the program. With
 /// `writable` it can change that folder and nothing else. Answers the exit
 /// code, `None` if a signal ended it.
+///
+/// With `typed`, the program reads that and a newline on its stdin, which is
+/// then closed; without, its stdin is null. It is written before the program
+/// is followed, so it must be short enough to fit a pipe (4 KB).
 pub fn run_long<A: AsRef<OsStr>, E>(
     program: &str,
     args: &[A],
     input: &Path,
     writable: Option<&Path>,
+    typed: Option<&[u8]>,
     heard: &mut Heard<E>,
     watch: &mut dyn FnMut() -> Result<(), E>,
 ) -> Result<Option<i32>, Stop<E>> {
@@ -276,12 +310,20 @@ pub fn run_long<A: AsRef<OsStr>, E>(
     if !Path::new(BWRAP).exists() {
         return Err(Stop::Box(Error::Missing));
     }
+    let mut command = boxed(program, args, &input, writable);
+    if typed.is_some() {
+        command.stdin(Stdio::piped());
+    }
     let mut child = Running {
-        child: boxed(program, args, &input, writable)
-            .spawn()
-            .map_err(failed)?,
+        child: command.spawn().map_err(failed)?,
         reaped: false,
     };
+    if let Some(typed) = typed
+        && let Some(mut pipe) = child.child.stdin.take()
+    {
+        // A program that ended already did not want it.
+        let _ = pipe.write_all(typed).and_then(|()| pipe.write_all(b"\n"));
+    }
     let mut out = child.child.stdout.take();
     let mut err = child.child.stderr.take();
     let mut chunk = [0; 16 << 10];
@@ -358,7 +400,21 @@ pub fn run_partial<A: AsRef<OsStr>>(
     cancel: &Cancel,
 ) -> (Vec<u8>, Result<(), Error>) {
     let mut output = Vec::new();
-    let ended = collect(program, args, input, limits, cancel, &mut output);
+    let ended = collect(program, args, input, limits, cancel, false, &mut output);
+    (output, ended)
+}
+
+/// `run_partial` for work in the background, which leaves a place free for
+/// what is on show.
+pub fn run_spare<A: AsRef<OsStr>>(
+    program: &str,
+    args: &[A],
+    input: &Path,
+    limits: Limits,
+    cancel: &Cancel,
+) -> (Vec<u8>, Result<(), Error>) {
+    let mut output = Vec::new();
+    let ended = collect(program, args, input, limits, cancel, true, &mut output);
     (output, ended)
 }
 
@@ -368,6 +424,7 @@ fn collect<A: AsRef<OsStr>>(
     input: &Path,
     limits: Limits,
     cancel: &Cancel,
+    spare: bool,
     output: &mut Vec<u8>,
 ) -> Result<(), Error> {
     let failed = |why: io::Error| Error::Failed(why.to_string());
@@ -376,7 +433,7 @@ fn collect<A: AsRef<OsStr>>(
         return Err(Error::Failed("not a file".into()));
     }
     let input = std::path::absolute(input).map_err(failed)?;
-    let _slot = Slot::take(cancel)?;
+    let _slot = Slot::take(cancel, spare)?;
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -530,6 +587,27 @@ mod tests {
             let seen = String::from_utf8(list("/etc/alternatives")).unwrap();
             assert_eq!(seen.lines().count(), links.count());
         }
+    }
+
+    #[test]
+    fn the_font_cache_can_be_read_and_not_written() {
+        let folder = "/var/cache/fontconfig";
+        let Ok(files) = fs::read_dir(folder) else {
+            eprintln!("skipped: there is no {folder} on this system");
+            return;
+        };
+        let (_temp, input) = sample();
+        let read = |program, args: &[&str]| {
+            String::from_utf8(call(program, args, &input, Limits::default()).unwrap()).unwrap()
+        };
+        assert_eq!(read("ls", &["-A", folder]).lines().count(), files.count());
+        // Bound for reading only, whoever owns it.
+        let mounts = read("cat", &["/proc/self/mountinfo"]);
+        let options = mounts.lines().find_map(|line| {
+            let mut fields = line.split(' ').skip(4);
+            (fields.next() == Some(folder)).then(|| fields.next())?
+        });
+        assert!(options.is_some_and(|options| options.split(',').any(|o| o == "ro")));
     }
 
     #[test]
