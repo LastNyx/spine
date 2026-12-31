@@ -920,6 +920,7 @@ impl Shell {
                 this.check_pins(cx);
             } else {
                 this.close_menu(cx);
+                this.window_left(window, cx);
             }
         })
         .detach();
@@ -3588,7 +3589,10 @@ impl Shell {
                         1 => drag.name.clone(),
                         count => item_count(count).into(),
                     };
-                    cx.new(|_| DragName(name))
+                    let at_pointer = cx.new(|_| DragName(name));
+                    let held = Some(at_pointer.downgrade());
+                    shell.update(cx, |this, _| this.files.dragging = held);
+                    at_pointer
                 })
                 .external_drag_payload(|drag: &RowDrag, _, _| {
                     dnd::payload(&drag.dragged.get()?.files)

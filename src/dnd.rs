@@ -111,6 +111,12 @@ pub fn paste_rule(
     }
 }
 
+/// Whether the window just left hands a drag to the desktop. `own` is Spine's
+/// drag not handed over yet, if `on` says it still runs; it is forgotten here.
+pub fn drag_leaves<T>(own: &mut Option<T>, on: impl FnOnce(&T) -> bool) -> bool {
+    own.take().is_some_and(|own| on(&own))
+}
+
 /// What a drag of `paths`, each with whether it is a folder, offers other
 /// programs.
 pub fn payload(paths: &[(PathBuf, bool)]) -> Option<ExternalDragPayload> {
@@ -157,6 +163,24 @@ mod tests {
         for bad in ["x", "/a/../x"] {
             assert_eq!(payload(&[(bad.into(), false)]), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn drag_alt_tab_hands_our_drag_over_once() {
+        let mut own = Some("row");
+        assert!(drag_leaves(&mut own, |_| true));
+        // Inactive a second time: it is handed over already.
+        assert!(!drag_leaves(&mut own, |_| true));
+    }
+
+    #[test]
+    fn drag_alt_tab_without_a_drag_hands_nothing_over() {
+        // No drag of ours: one from another program, or none at all.
+        assert!(!drag_leaves(&mut None::<&str>, |_| true));
+        // It was dropped or cancelled before the window was left.
+        let mut ended = Some("row");
+        assert!(!drag_leaves(&mut ended, |_| false));
+        assert_eq!(ended, None);
     }
 
     #[test]

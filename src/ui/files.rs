@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     ClickEvent, ClipboardItem, Context, DragMoveEvent, ExternalPaths, Modifiers, MouseButton,
-    Pixels, Point, SharedString, Stateful, Window, div, prelude::*, px, rgb,
+    MouseMoveEvent, Pixels, PlatformInput, Point, SharedString, Stateful, WeakEntity, Window, div,
+    point, prelude::*, px, rgb,
 };
 
 use super::menu::Pasted;
-use super::{Mini, ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, folder_name, item_count};
+use super::{DragName, Mini, ROW_GAP, ROW_LEFT, ROW_RIGHT, Shell, folder_name, item_count};
 use crate::clash::Answers;
 use crate::clipboard::{Clipboard, Content as Found, Event};
 use crate::doomed;
@@ -126,6 +127,9 @@ pub(super) struct Files {
     /// The same for the list's empty space, which the folder wins over.
     over_list: Option<(Rc<[PathBuf]>, bool)>,
     pointer: Point<Pixels>,
+    /// The name at the pointer of Spine's drag, until the desktop has the drag.
+    /// It lives as long as the drag does.
+    pub(super) dragging: Option<WeakEntity<DragName>>,
     closing: Closing,
     polling: bool,
 }
@@ -147,6 +151,7 @@ impl Default for Files {
             over: None,
             over_list: None,
             pointer: Point::default(),
+            dragging: None,
             closing: Closing::No,
             polling: false,
         }
@@ -1114,6 +1119,25 @@ impl Shell {
                 let sources = paths.paths().to_vec();
                 this.dropped_on(sources, outside_to.clone(), true, window, cx);
             }))
+    }
+
+    /// Hands a drag of Spine's files to the desktop when the window is left,
+    /// as by Alt+Tab. GPUI does that only for a move outside the window, so it
+    /// is told of one.
+    pub(super) fn window_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = |name: &WeakEntity<DragName>| cx.has_active_drag() && name.upgrade().is_some();
+        if !dnd::drag_leaves(&mut self.files.dragging, on) {
+            return;
+        }
+        // Not now: the drag's own listeners update this view.
+        window.defer(cx, |window, cx| {
+            let outside = MouseMoveEvent {
+                position: point(px(-1.), window.mouse_position().y),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: window.modifiers(),
+            };
+            window.dispatch_event(PlatformInput::MouseMove(outside), cx);
+        });
     }
 
     /// The line under the pointer that says what a drop would do.
