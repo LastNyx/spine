@@ -118,7 +118,7 @@ pub(super) struct Files {
     jobs: Jobs<Finished>,
     history: Option<Arc<Mutex<History>>>,
     /// The mount points, to tell the line under a drag which drive is which.
-    mounts: Vec<PathBuf>,
+    pub(super) mounts: Vec<PathBuf>,
     pub(super) rename: Option<Rename>,
     select: Option<Select>,
     copies: Option<Copies>,

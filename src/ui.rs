@@ -7,6 +7,7 @@ mod grid;
 mod inside_stage;
 mod menu;
 mod panels;
+mod password;
 mod search_view;
 pub mod settings;
 mod sizes;
@@ -173,8 +174,6 @@ const DWELL: Duration = Duration::from_millis(500);
 const SCRUB_LINE: f32 = 3.0;
 /// The artist and length of a sound.
 const SONG_TEXT: f32 = 19.0;
-/// The header above an archive's contents: its name, sizes and Extract button.
-const ARCHIVE_HEAD: f32 = 124.0;
 
 /// The length of a video, or once dragged `across` it the time there too.
 fn time_at(across: Option<f32>, length: f64) -> String {
@@ -673,6 +672,11 @@ pub struct Shell {
     focus: FocusHandle,
     /// The Extract button over an archive, reached with Tab.
     extract_focus: FocusHandle,
+    /// The field for the password of a locked ZIP on the stage.
+    password: Option<password::Field>,
+    password_focus: FocusHandle,
+    /// Its "Show" button.
+    show_focus: FocusHandle,
     /// The shelf, the rename field and the running steps.
     files: Files,
     /// The strip, the reports, the clash choosing and the Trash view.
@@ -858,6 +862,9 @@ impl Shell {
             shown: None,
             focus,
             extract_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            password: None,
+            password_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            show_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             files: Files::default(),
             panels: Panels::default(),
             menu: None,
@@ -1716,11 +1723,14 @@ impl Shell {
     fn sync_archive(&mut self, window: &Window) {
         let (width, height) = self.stage_size(window);
         self.archive_tiles = match self.stage.view() {
-            View::Found(Found::Archive(archived)) => mosaic::tiles(
-                archived.folder.as_ref(),
-                width,
-                (height - ARCHIVE_HEAD).max(1.0),
-            ),
+            View::Found(Found::Archive(archived)) if !archived.names_locked => {
+                let head = password::head_height(
+                    self.password.as_ref(),
+                    archived.lock,
+                    archived.names_locked,
+                );
+                mosaic::tiles(archived.folder.as_ref(), width, (height - head).max(1.0))
+            }
             _ => Vec::new(),
         };
         self.archive_numbers
@@ -2291,14 +2301,27 @@ impl Shell {
         let Some((file, archived)) = self.stage.archived() else {
             return div().size_full();
         };
-        let head = self.archive_head(file, archived, cx);
+        let head = match archived.lock {
+            Some(lock) => self.locked_head(
+                &file.path,
+                file.len,
+                lock,
+                archived.names_locked,
+                window,
+                cx,
+            ),
+            None => self.archive_head(file, archived, cx),
+        };
         let area = div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_hidden();
-        let inside = if self.archive_tiles.is_empty() {
+        // Names that could not be read are no empty archive.
+        let inside = if archived.names_locked {
+            area
+        } else if self.archive_tiles.is_empty() {
             area.flex()
                 .items_center()
                 .justify_center()
@@ -2348,7 +2371,7 @@ impl Shell {
         div()
             .flex_shrink_0()
             .w_full()
-            .h(px(ARCHIVE_HEAD))
+            .h(px(password::head_height(None, None, false)))
             .px(px(28.))
             .pt(px(20.))
             .flex()
@@ -2778,10 +2801,12 @@ impl Shell {
                             })
                         })
                     } else {
-                        archive::list(&path, &stop).map(|listing| {
+                        archive::look(&path, &stop).map(|listing| {
                             Found::Archive(Archived {
                                 folder: Arc::new(listing.folder),
                                 complete: listing.complete,
+                                lock: listing.lock,
+                                names_locked: listing.names_locked,
                             })
                         })
                     }
@@ -2949,6 +2974,10 @@ impl Shell {
         let matches = self.inside_body(window, cx);
         area = match self.stage.view() {
             _ if matches.is_some() => area.children(matches),
+            // Several picks with a locked one among them ask for its password.
+            _ if self.field_shown() && self.password.as_ref().is_some_and(|f| f.several()) => {
+                area.child(self.several_view(window, cx))
+            }
             View::Nothing if self.mosaic_on => area.child(self.mosaic_view(window, cx)),
             View::Nothing => area,
             View::Picture((picture, _)) if self.stage.sheet() => area
@@ -3259,6 +3288,9 @@ impl Shell {
 
     /// Enters the selected folder, or opens the selected file.
     fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.enter_field(window, cx) {
+            return;
+        }
         let mut file = None;
         self.change(window, cx, |tabs| file = tabs.open_selected());
         // Made-up rows have no files behind them.
@@ -3395,6 +3427,15 @@ impl Shell {
         // Before every other key: nothing behind the question may take one.
         if self.question_key(key, held, event.is_held, window, cx) {
             cx.stop_propagation();
+            return;
+        }
+        // In the password field every key is its own: no search, nothing done
+        // to files.
+        if self.field_focused(window) && self.field_shown() {
+            let typed = event.keystroke.key_char.is_some();
+            if self.password_key(key, typed, held, event.is_held, window, cx) {
+                cx.stop_propagation();
+            }
             return;
         }
         // Ctrl+comma, and the keys of the Settings panel while it is open.
@@ -3536,8 +3577,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let on_button = self.extract_focus.is_focused(window);
-        let open = self.archive_button_shown();
+        let on_button = self.extract_focus.is_focused(window) || self.show_focus.is_focused(window);
+        let open = !self.stage_stops().is_empty();
         match stage_key(
             key,
             held.control,
@@ -3547,19 +3588,9 @@ impl Shell {
             on_button,
         ) {
             StageKey::Nothing => false,
-            StageKey::ToButton => {
+            StageKey::ToButton | StageKey::ToList => {
                 if !repeated {
-                    if held.shift {
-                        window.focus_prev(cx);
-                    } else {
-                        window.focus_next(cx);
-                    }
-                }
-                true
-            }
-            StageKey::ToList => {
-                if !repeated {
-                    window.focus(&self.focus, cx);
+                    self.tab_stage(held.shift, window, cx);
                 }
                 true
             }
@@ -3569,21 +3600,19 @@ impl Shell {
 
     /// Whether the stage's Extract button is on screen and hears keys.
     fn archive_button_shown(&self) -> bool {
-        self.stage.archived().is_some()
-            && !self.stage_hidden()
-            && !self.settings_open()
-            && !self.packing()
-            && !self.rebuilding()
-            && !self.duplicating()
-            && !self.renaming()
-            && !self.choosing()
-            && self.files.rename.is_none()
-            && !self.asking_to_close()
+        // A locked one has its button by the field, or none.
+        self.stage
+            .archived()
+            .is_some_and(|(_, archived)| archived.lock.is_none())
+            && self.stage_free()
     }
 
     /// Returns the keyboard to the list when the Extract button is gone.
     fn sync_extract_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.archive_button_shown() && self.extract_focus.is_focused(window) {
+        if !self.archive_button_shown()
+            && !self.field_shown()
+            && self.extract_focus.is_focused(window)
+        {
             window.focus(&self.focus, cx);
         }
     }
@@ -4140,6 +4169,10 @@ impl Render for Shell {
             self.sync_stage(window, cx);
             self.wait_on_video(cx);
             self.sync_mosaic(window, cx);
+        }
+        // Before the tiles, which lie below the field.
+        self.sync_password(window, cx);
+        if !full && !framing {
             self.sync_archive(window);
         }
         self.sync_extract_focus(window, cx);
@@ -4253,7 +4286,8 @@ impl Render for Shell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    if this.extract_focus.is_focused(window) {
+                    let on_stage = [&this.extract_focus, &this.password_focus, &this.show_focus];
+                    if on_stage.iter().any(|focus| focus.is_focused(window)) {
                         window.focus(&this.focus, cx);
                     }
                 }),

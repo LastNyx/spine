@@ -71,6 +71,29 @@ pub struct Line {
 }
 
 impl Line {
+    /// A line for a password, with room that typing does not outgrow, so that
+    /// no copy of it is left behind by growing.
+    pub fn roomy() -> Line {
+        Line {
+            text: String::with_capacity(1024),
+            ..Line::default()
+        }
+    }
+
+    /// Overwrites the text, as far as safe Rust allows, and empties the line.
+    pub fn wipe(&mut self) {
+        let mut bytes = std::mem::take(&mut self.text).into_bytes();
+        // What was typed and taken back again lies past the length.
+        bytes.resize(bytes.capacity(), 0);
+        bytes.fill(0);
+        // So that the writes are not left out as never read.
+        std::hint::black_box(bytes.as_slice());
+        bytes.clear();
+        // Only zeros: the same buffer serves again.
+        self.text = String::from_utf8(bytes).unwrap_or_default();
+        (self.cursor, self.anchor, self.marked) = (0, 0, None);
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }

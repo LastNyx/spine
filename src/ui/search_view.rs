@@ -324,9 +324,11 @@ impl Shell {
         }
         let mut buttons = self.search_buttons();
         let own = buttons.len();
-        if self.archive_button_shown() {
-            buttons.push((usize::MAX, self.extract_focus.clone()));
-        }
+        buttons.extend(
+            self.stage_stops()
+                .into_iter()
+                .map(|stop| (usize::MAX, stop)),
+        );
         let on = buttons
             .iter()
             .position(|(_, button)| button.is_focused(window));
@@ -734,6 +736,9 @@ impl Shell {
 
     /// Opens what Enter was pressed on.
     pub(super) fn act(&mut self, how: How, window: &mut Window, cx: &mut Context<Self>) {
+        if how == How::Open && !self.path_typed() && self.enter_field(window, cx) {
+            return;
+        }
         // What is shown may still answer an older text.
         if !self.search.ready() {
             self.held = Some(how);
@@ -1475,9 +1480,13 @@ impl EntityInputHandler for Shell {
         &mut self,
         range: Range<usize>,
         adjusted: &mut Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
+        // A password is never read back.
+        if self.field_focused(window) {
+            return None;
+        }
         let line = self.typed();
         let range = line.byte_range(range);
         adjusted.replace(line.to_utf16(range.clone()));
@@ -1487,9 +1496,12 @@ impl EntityInputHandler for Shell {
     fn selected_text_range(
         &mut self,
         _: bool,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.field_focused(window) {
+            return None;
+        }
         let line = self.typed();
         let selection = line.selection();
         Some(UTF16Selection {
@@ -1504,6 +1516,9 @@ impl EntityInputHandler for Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.field_focused(window) {
+            return;
+        }
         if self.renaming() {
             self.edit_rename_many(window, cx, |line| line.select(range));
         } else if self.packing() {
@@ -1518,12 +1533,22 @@ impl EntityInputHandler for Shell {
         cx.notify();
     }
 
-    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+    fn marked_text_range(
+        &self,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        if self.field_focused(window) {
+            return None;
+        }
         let line = self.typed();
         line.marked().map(|marked| line.to_utf16(marked))
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.field_focused(window) {
+            return self.edit_password(window, cx, Line::unmark);
+        }
         if self.renaming() {
             return self.edit_rename_many(window, cx, Line::unmark);
         }
@@ -1548,6 +1573,9 @@ impl EntityInputHandler for Shell {
         if self.choosing() || self.in_trash() || self.menu.is_some() {
             return;
         }
+        if self.field_focused(window) {
+            return self.edit_password(window, cx, |line| line.replace(range, text));
+        }
         if self.renaming() {
             return self.edit_rename_many(window, cx, |line| line.replace(range, text));
         }
@@ -1571,6 +1599,9 @@ impl EntityInputHandler for Shell {
         if self.choosing() || self.in_trash() || self.menu.is_some() {
             return;
         }
+        if self.field_focused(window) {
+            return self.edit_password(window, cx, |line| line.mark(range, text, selected));
+        }
         if self.renaming() {
             return self.edit_rename_many(window, cx, |line| line.mark(range, text, selected));
         }
@@ -1581,6 +1612,12 @@ impl EntityInputHandler for Shell {
             return self.edit_name(window, cx, |line| line.mark(range, text, selected));
         }
         self.type_into(window, cx, |line| line.mark(range, text, selected));
+    }
+
+    // Off in the password field: on Wayland no input method then takes part,
+    // so none remembers it. Typed keys still arrive.
+    fn accepts_text_input(&self, window: &mut Window, _: &mut Context<Self>) -> bool {
+        !self.field_focused(window)
     }
 
     fn bounds_for_range(

@@ -45,6 +45,8 @@ It also shows SVG, the contents of archives without unpacking them, text and cod
 
 An archive shows what it holds as a treemap. Above it are its name, `31 MB packed, 74 MB unpacked.` (the unpacked part only when the whole listing was read) and an accent **Extract here** button; Tab reaches the button and Space or Enter presses it.
 
+A ZIP with a password shows `31 MB packed. It needs a password.` and a **Password** field with **Show** and **Extract here**. Click the field, Tab to it, press Enter on the file or choose **Extract here** in the menu; Enter in the field extracts and Escape goes back to the list. One password is used for all picked archives, and one it does not open is left out and named. Spine does not save the password. Locked 7z and RAR archives can't be opened yet.
+
 ## The grid
 
 **List** and **Grid**, at the right of the breadcrumbs, or Ctrl+1 and Ctrl+2, show the files as rows or as tiles. The choice is remembered for the folder on show and everything below it, until another is made there. A tile shows the picture, the video or the first page of a PDF, the first lines of a text, what is in a folder, or else the extension, and below it the name and what the files are sorted by. **Smaller** and **Larger**, or Ctrl and the wheel, go through three sizes: tiles at least 112, 164 or 236 px wide.
@@ -241,7 +243,7 @@ A test kills the program at random moments during copies, moves, merges and undo
 
 ## Not there yet
 
-Sharing copied or cut files with other programs on X11 or on a desktop without `ext_data_control_v1`, changing the owner, permissions of everything inside a folder, ACLs, network folders, packages, archives with a password, adding to or changing an archive, extracting to another folder.
+Sharing copied or cut files with other programs on X11 or on a desktop without `ext_data_control_v1`, changing the owner, permissions of everything inside a folder, ACLs, network folders, packages, 7z and RAR archives with a password, adding to or changing an archive, extracting to another folder.
 
 ## How it is made
 

@@ -43,8 +43,8 @@ const LINE: usize = 4 << 10;
 const PROMPT: &[u8] = b"Enter passphrase:";
 /// The most bytes `bsdtar` reads of an answer.
 const ANSWER: usize = 1023;
-const WRONG: &str = "That password does not open it.";
-const DAMAGED: &str = "That password does not open it, or the archive is damaged.";
+pub const WRONG: &str = "That password does not open it.";
+pub const DAMAGED: &str = "That password does not open it, or the archive is damaged.";
 /// The most that is read of the central directory of a ZIP, so that with its
 /// end it stays below 64 MB.
 const DIRECTORY: u64 = 63 << 20;
@@ -56,7 +56,6 @@ pub struct Secret(Vec<u8>);
 impl Secret {
     /// `None` for one that cannot be handed over: with a line break or a NUL,
     /// or longer than `bsdtar` reads.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(typed: String) -> Option<Secret> {
         // The same buffer, not a copy of it.
         let secret = Secret(typed.into_bytes());
@@ -241,7 +240,6 @@ fn refuses(archive: &Path, cancel: &Cancel) -> bool {
 /// How `archive` is locked, as far as that is known before unpacking it: a
 /// ZIP by its central directory, a 7z or RAR by its first data. Blocks: not
 /// for the UI thread.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn lock_of(archive: &Path, cancel: &Cancel) -> Option<Lock> {
     // Opening a pipe would wait for its other end.
     if !fs::metadata(archive).is_ok_and(|meta| meta.is_file()) {

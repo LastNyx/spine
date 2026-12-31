@@ -10,6 +10,7 @@ use crate::archive;
 use crate::listing::{self, Row};
 use crate::mosaic::Folder;
 use crate::mosaic::Touched;
+use crate::ops::unpack::Lock;
 use crate::sandbox::{Cancel, Ticket};
 use crate::video;
 
@@ -103,6 +104,10 @@ pub enum Found<T> {
 pub struct Archived {
     pub folder: Arc<Folder>,
     pub complete: bool,
+    /// How it is locked, if it is.
+    pub lock: Option<Lock>,
+    /// The names inside could not be read for that.
+    pub names_locked: bool,
 }
 
 /// The sizes over an archive's contents: what it takes packed, and, when the
@@ -1718,6 +1723,8 @@ mod tests {
         stage.finish_look(&file("a.mp3"), Some(Ok(song(1))));
         assert_eq!(stage.spent(), [1]);
         let found = Found::Archive(Archived {
+            lock: None,
+            names_locked: false,
             folder: Arc::new(Folder::default()),
             complete: true,
         });

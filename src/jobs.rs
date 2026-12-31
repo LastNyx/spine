@@ -911,7 +911,6 @@ pub fn unpack(history: &Mutex<History>, archive: &Path, control: &Control) -> Do
 /// `unpack` of an archive that may be locked, with the password typed. Of
 /// `several` archives with one password each is a step of its own, and one
 /// that is refused is named.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn unpack_locked(
     history: &Mutex<History>,
     archive: &Path,

@@ -19,6 +19,8 @@ use crate::open::{self, Program, Programs, System};
 use crate::ops::pack;
 use crate::ops::plan::Mode;
 use crate::ops::trash::Item as Trashed;
+use crate::ops::unpack::{Lock, lock_of};
+use crate::sandbox::Cancel;
 use crate::shelf::Item as Held;
 use crate::tabs::Tabs;
 use crate::{archive, frame, listing, pins, theme};
@@ -251,6 +253,53 @@ fn unpack_entry(count: usize, unpack: Unpack) -> Option<Item> {
         label,
         off: !unpack.writable,
     })
+}
+
+/// Switches "Extract here" off, with the words of `refused` below it. True if
+/// anything changed.
+fn shut_extract(
+    items: &mut Vec<Item>,
+    cursor: &mut Option<usize>,
+    writable: bool,
+    refused: Option<&'static str>,
+) -> bool {
+    let shut = !writable || refused.is_some();
+    let found = items.iter().position(|item| {
+        matches!(
+            item,
+            Item::Entry {
+                entry: Entry::Extract,
+                ..
+            }
+        )
+    });
+    let Some(at) = found else {
+        return false;
+    };
+    let Item::Entry { off, .. } = &mut items[at] else {
+        return false;
+    };
+    let changed = *off != shut;
+    *off = shut;
+    if let Some(words) = refused {
+        items.insert(at + 1, Item::Note(words));
+        // The rows below it have moved down.
+        *cursor = cursor.map(|ix| ix + usize::from(ix > at));
+        return true;
+    }
+    changed
+}
+
+/// The refusal of the first of `paths` if not one of them can be opened. Not
+/// for the UI thread.
+fn all_refused(paths: &[PathBuf]) -> Option<&'static str> {
+    let cancel = Cancel::default();
+    let mut first = None;
+    for path in paths {
+        let refusal = lock_of(path, &cancel).and_then(Lock::refusal)?;
+        first.get_or_insert(refusal);
+    }
+    first
 }
 
 /// What the menu knows of the folder for "Pin to places".
@@ -734,7 +783,10 @@ impl Shell {
         let seen = cx.background_spawn(async move { marks(&asked) });
         let check = archives.then(|| {
             let checked = paths.clone();
-            cx.background_spawn(async move { checked.iter().all(|path| parent_writable(path)) })
+            cx.background_spawn(async move {
+                let writable = checked.iter().all(|path| parent_writable(path));
+                (writable, all_refused(&checked))
+            })
         });
         self.open_menu(
             at,
@@ -747,9 +799,11 @@ impl Shell {
         );
         if let Some(check) = check {
             cx.spawn(async move |this, cx| {
-                let writable = check.await;
-                this.update(cx, |this, cx| this.menu_unpackable(&paths, writable, cx))
-                    .ok();
+                let (writable, refused) = check.await;
+                this.update(cx, |this, cx| {
+                    this.menu_unpackable(&paths, writable, refused, cx)
+                })
+                .ok();
             })
             .detach();
         }
@@ -919,12 +973,13 @@ impl Shell {
         cx.notify();
     }
 
-    /// Whether the folder of `paths` can be written to, for the Extract entry
-    /// of their menu.
+    /// Whether the folder of `paths` can be written to, and why none of them
+    /// can be opened if so, for the Extract entry of their menu.
     pub(super) fn menu_unpackable(
         &mut self,
         paths: &[PathBuf],
         writable: bool,
+        refused: Option<&'static str>,
         cx: &mut Context<Self>,
     ) {
         let Some(menu) = &mut self.menu else {
@@ -934,20 +989,7 @@ impl Shell {
             Target::Files { paths: shown, .. } if shown.as_slice() == paths => {}
             _ => return,
         }
-        let mut changed = false;
-        for item in &mut menu.items {
-            if let Item::Entry {
-                entry: Entry::Extract,
-                off,
-                ..
-            } = item
-                && *off != !writable
-            {
-                *off = !writable;
-                changed = true;
-            }
-        }
-        if !changed {
+        if !shut_extract(&mut menu.items, &mut menu.cursor, writable, refused) {
             return;
         }
         if !menu.cursor.is_some_and(|ix| enabled(&menu.items[ix])) {
@@ -1184,7 +1226,7 @@ impl Shell {
                             }
                             (Entry::Terminal, Some(path)) => this.open_terminal(path, cx),
                             (Entry::CopyPath, _) => this.copy_paths(&paths, cx),
-                            (Entry::Extract, _) => this.unpack_paths(&paths, window, cx),
+                            (Entry::Extract, _) => this.extract_picks(paths, window, cx),
                             (Entry::Compress, _) => this.open_pack(window, cx),
                             (Entry::Duplicates, Some(path)) => {
                                 this.open_duplicates(path, window, cx)
@@ -1540,6 +1582,19 @@ mod tests {
         };
         assert_eq!(label(13), Some(("Rename 13 items…".into(), false)));
         assert_eq!(label(1200), Some(("Rename 1,200 items…".into(), false)));
+    }
+
+    #[test]
+    fn password_menu_says_why_a_locked_7z_stays_shut() {
+        let unpack = Unpack {
+            archives: true,
+            writable: true,
+        };
+        let mut items = row_items(Place::Folder, 1, false, unpack, Pinning::None);
+        let words = Lock::SevenZip.refusal().unwrap();
+        assert!(shut_extract(&mut items, &mut None, true, Some(words)));
+        assert_eq!(extract_of(&items), Some(("Extract here".into(), true)));
+        assert!(items.contains(&Item::Note(words)));
     }
 
     #[test]
