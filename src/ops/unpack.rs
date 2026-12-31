@@ -806,11 +806,11 @@ pub(super) fn unpack_into(
         return refuse("bwrap is not installed");
     }
     let folder = parent(&archive);
-    let asked = claimed(&archive, control)?;
+    let total = claimed(&archive, control)?;
     // The total is what the listing claims; a listing that claims nothing
     // leaves the step open-ended.
-    control.expect(0, asked);
-    room(folder, asked)?;
+    control.expect(0, total);
+    room(folder, total)?;
     let staging = temporary_name(folder);
     gate(Op::Mkdir, &staging)
         .and_then(|()| fs::DirBuilder::new().mode(0o700).create(&staging))

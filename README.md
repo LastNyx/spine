@@ -203,6 +203,8 @@ Tested on CachyOS with KDE Plasma on Wayland. X11 works in tests under a virtual
 | Key | Does |
 |---|---|
 | Any letter, Ctrl+F | search |
+| Ctrl+F while searching | switch between Names and Inside files |
+| F3, Shift+F3 | next and previous match of a search inside files |
 | Up, Down, Home, End, Page Up, Page Down | move through the list, or by rows of tiles, with Shift to select |
 | Left, Right | one tile back or on, in the grid |
 | Ctrl+1, Ctrl+2, Ctrl+3 | list, grid, sizes |

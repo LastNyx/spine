@@ -8,6 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rustix::io::Errno;
 
@@ -638,9 +639,25 @@ fn passes(zip: &Path, typed: &str) -> bool {
         .spawn()
         .unwrap();
     writeln!(child.stdin.take().unwrap(), "{typed}").unwrap();
-    let out = child.wait_with_output().unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
-    !out.status.success() && said.matches("Enter passphrase:").count() == 1
+    // After a wrong one it asks ten thousand times over, so it is stopped at
+    // the second time: hundreds of passwords are tried here.
+    let mut errors = child.stderr.take().unwrap();
+    let (mut said, mut piece) = (Vec::new(), [0; 256]);
+    let asked = |said: &[u8]| {
+        String::from_utf8_lossy(said)
+            .matches("Enter passphrase:")
+            .count()
+    };
+    while asked(&said) < 2 {
+        match errors.read(&mut piece).unwrap() {
+            0 => break,
+            read => said.extend_from_slice(&piece[..read]),
+        }
+    }
+    if asked(&said) > 1 {
+        child.kill().unwrap();
+    }
+    !child.wait().unwrap().success() && asked(&said) == 1
 }
 
 #[test]
@@ -875,6 +892,25 @@ fn told_of(bytes: &[u8]) -> bool {
         .any(|part| part == UNIQUE.as_bytes())
 }
 
+/// The processes below `parent`: its children, theirs, and so on.
+fn below(parent: u32) -> Vec<u32> {
+    let mut all = vec![parent];
+    let mut next = 0;
+    while let Some(&pid) = all.get(next) {
+        next += 1;
+        let tasks = fs::read_dir(format!("/proc/{pid}/task"));
+        for task in tasks.into_iter().flatten().flatten() {
+            let children = fs::read_to_string(task.path().join("children")).unwrap_or_default();
+            all.extend(
+                children
+                    .split_whitespace()
+                    .filter_map(|c| c.parse::<u32>().ok()),
+            );
+        }
+    }
+    all.split_off(1)
+}
+
 /// The work of `unpack_locked_password_is_nowhere_to_be_seen`, in a process of
 /// its own so that the log is this run's alone.
 #[test]
@@ -907,18 +943,41 @@ fn unpack_locked_child_process() {
         if op != Op::Space {
             return None;
         }
-        for process in fs::read_dir("/proc").unwrap().flatten() {
-            let line = fs::read(process.path().join("cmdline")).unwrap_or_default();
-            let environment = fs::read(process.path().join("environ")).unwrap_or_default();
+        let look = |process: &Path| {
+            let line = fs::read(process.join("cmdline")).unwrap_or_default();
+            let environment = fs::read(process.join("environ")).unwrap_or_default();
             if told_of(&line) || told_of(&environment) {
                 *found.lock().unwrap() = true;
             }
-            let program = line.split(|&b| b == 0).next();
-            let unpacker = program.is_some_and(|program| program.ends_with(b"bsdtar"))
-                && line.split(|&b| b == 0).any(|a| a == b"-xf");
-            if unpacker {
-                *saw.lock().unwrap() = true;
+            line
+        };
+        // A look over all of /proc can take longer than the program runs, so
+        // its own processes are watched until the unpacker is among them.
+        let started = Instant::now();
+        while !*saw.lock().unwrap() && started.elapsed() < Duration::from_secs(5) {
+            let mut running = false;
+            for pid in below(std::process::id()) {
+                let process = Path::new("/proc").join(pid.to_string());
+                let line = look(&process);
+                // Not by its command line, which is empty while it changes
+                // programs: by whether it has ended.
+                let stat = fs::read_to_string(process.join("stat")).unwrap_or_default();
+                running |= stat
+                    .rsplit_once(") ")
+                    .is_some_and(|(_, state)| !state.starts_with('Z'));
+                let program = line.split(|&b| b == 0).next();
+                if program.is_some_and(|program| program.ends_with(b"bsdtar"))
+                    && line.split(|&b| b == 0).any(|a| a == b"-xf")
+                {
+                    *saw.lock().unwrap() = true;
+                }
             }
+            if !running {
+                break;
+            }
+        }
+        for process in fs::read_dir("/proc").unwrap().flatten() {
+            look(&process.path());
         }
         None
     });

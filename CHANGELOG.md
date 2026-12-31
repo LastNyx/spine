@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.5
+
+**New**
+
+- While you search, "Inside files" finds your words in text, code, Markdown and PDF files in the folder on show and below. Ctrl+F switches between it and "Names", and "Search all of Home" widens it.
+- The words found are marked in the results and in the file shown. F3 and Shift+F3 go through them.
+- "Find duplicates here…" lists files with exactly the same content, compared byte for byte. One copy of each always stays. The others go to the Trash as one step with one undo.
+- Press on empty space in the list or grid and drag to select what the frame touches. Ctrl or Shift adds to what is selected, and Escape brings the old selection back.
+- A ZIP with a password is unpacked after you type it. Spine does not save the password. Locked 7z and RAR archives stay shut and say so.
+
+**Changed**
+
+- A drag now follows Alt+Tab into the other window.
+
 ## 0.1.4
 
 **New**

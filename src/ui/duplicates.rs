@@ -124,6 +124,17 @@ impl Set {
         copy != self.kept && self.ticked[copy]
     }
 
+    /// What is said below a copy's picture. "Keep" names one copy only.
+    fn fate(&self, copy: usize) -> &'static str {
+        if copy == self.kept {
+            "Keep"
+        } else if self.goes(copy) {
+            "Goes to Trash"
+        } else {
+            "Stays"
+        }
+    }
+
     /// The copy to keep and the ticked ones.
     fn spares(&self) -> Spares {
         let mut spares = self.group.keeping(self.kept);
@@ -1029,7 +1040,6 @@ impl Shell {
         let (width, height) = self.compare_size(choice, window);
         let scale = window.scale_factor();
         let tiles = set.group.copies.iter().enumerate().map(|(c, copy)| {
-            let goes = set.goes(c);
             let shot = div().w_full().h(px(height)).overflow_hidden();
             let shot = match picture_of(&view.large, &copy.path) {
                 Some(shown) => shot.child(picture_view(shown, scale)),
@@ -1076,7 +1086,7 @@ impl Shell {
                                 .child(place_of(copy, home.as_deref())),
                         )
                         .child(div().text_color(dim).child(date_of(copy)))
-                        .child(if goes { "Goes to Trash" } else { "Keep" }),
+                        .child(set.fate(c)),
                 )
         });
         let across = div()
@@ -1433,6 +1443,10 @@ mod tests {
         choice.tick(0, 0);
         assert_eq!(choice.going(), (2, 200));
         assert_eq!(choice.spares().len(), 1);
+        let set = &choice.sets[0];
+        let fates: Vec<_> = (0..set.group.copies.len()).map(|c| set.fate(c)).collect();
+        assert_eq!(fates.iter().filter(|&&f| f == "Keep").count(), 1);
+        assert_eq!(set.fate(0), "Stays");
         choice.tick(0, 0);
         assert_eq!(choice.going(), (3, 1200));
     }

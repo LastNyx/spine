@@ -19,8 +19,7 @@ use crate::open::{self, Program, Programs, System};
 use crate::ops::pack;
 use crate::ops::plan::Mode;
 use crate::ops::trash::Item as Trashed;
-use crate::ops::unpack::{Lock, lock_of};
-use crate::sandbox::Cancel;
+use crate::ops::unpack::Lock;
 use crate::shelf::Item as Held;
 use crate::tabs::Tabs;
 use crate::{archive, frame, listing, pins, theme};
@@ -288,18 +287,6 @@ fn shut_extract(
         return true;
     }
     changed
-}
-
-/// The refusal of the first of `paths` if not one of them can be opened. Not
-/// for the UI thread.
-fn all_refused(paths: &[PathBuf]) -> Option<&'static str> {
-    let cancel = Cancel::default();
-    let mut first = None;
-    for path in paths {
-        let refusal = lock_of(path, &cancel).and_then(Lock::refusal)?;
-        first.get_or_insert(refusal);
-    }
-    first
 }
 
 /// What the menu knows of the folder for "Pin to places".
@@ -781,11 +768,19 @@ impl Shell {
         }
         let asked = paths.clone();
         let seen = cx.background_spawn(async move { marks(&asked) });
+        // Only the stage tries a 7z or RAR, for the one that rests on it; the
+        // menu says what it found.
+        let refused = self
+            .stage
+            .archived()
+            .filter(|(file, _)| paths.len() == 1 && paths[0] == file.path)
+            .and_then(|(_, archived)| archived.lock)
+            .and_then(Lock::refusal);
         let check = archives.then(|| {
             let checked = paths.clone();
             cx.background_spawn(async move {
                 let writable = checked.iter().all(|path| parent_writable(path));
-                (writable, all_refused(&checked))
+                (writable, refused)
             })
         });
         self.open_menu(

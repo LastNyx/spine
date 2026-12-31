@@ -585,7 +585,8 @@ mod tests {
         );
     }
 
-    /// The measurement of ticket 09: run with `--release -- --nocapture`.
+    /// How long the slowest move of a frame takes over 100,000 rows; under
+    /// 5 ms in release. It is printed with `--release -- --nocapture`.
     #[test]
     fn frame_select_100000_rows_move_quickly() {
         let mut tabs = folder(100_000);

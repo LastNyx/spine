@@ -13,7 +13,7 @@ use super::{Shell, files, folder_name};
 use crate::ops::unpack::{self, Lock, Secret};
 use crate::sandbox::Cancel;
 use crate::search::Line;
-use crate::{jobs, listing, theme};
+use crate::{archive, jobs, listing, theme};
 
 const NOT_SAVED: &str = "Spine does not save the password.";
 const NAMES_LOCKED: &str = "The names inside are locked too.";
@@ -320,13 +320,33 @@ impl Shell {
             window.focus(&self.password_focus, cx);
         }
         let held = self.password_focus.is_focused(window) || self.show_focus.is_focused(window);
-        if !shown && held {
+        // A new listing of the same archive takes the field off the stage for
+        // a moment; the keyboard stays with it.
+        let relisted = self.password.as_ref().is_some_and(|field| {
+            self.stage_free() && !field.several() && self.stage.awaits(&field.path)
+        });
+        if !shown && !relisted && held {
             window.focus(&self.focus, cx);
         }
     }
 
     /// Enter on a locked ZIP that is on the stage goes to its field.
     pub(super) fn enter_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Nothing yet while the listing is on its way: whether it is locked is
+        // not known, and another program would ask for the password itself.
+        let coming = self.stage_free()
+            && self.picked_one().is_some_and(|path| {
+                // One file: the stage looks into no folder and no several.
+                let one = if self.showing_results() {
+                    self.search.selected().is_some_and(|hit| !hit.row.is_dir)
+                } else {
+                    matches!(&self.selected_files()[..], [item] if !item.is_dir)
+                };
+                one && archive::is_archive(&path) && self.stage.awaits(&path)
+            });
+        if coming {
+            return true;
+        }
         let on_it = self.field_shown()
             && self.password.as_ref().is_some_and(|field| {
                 !field.several() && Some(&field.path) == self.picked_one().as_ref()
@@ -352,7 +372,11 @@ impl Shell {
             let cancel = Cancel::default();
             asked
                 .into_iter()
-                .find(|path| unpack::lock_of(path, &cancel) == Some(Lock::Zip))
+                // A 7z or RAR is not tried here: unpacking says why it stays.
+                .find(|path| {
+                    Lock::foreign(path).is_none()
+                        && unpack::lock_of(path, &cancel) == Some(Lock::Zip)
+                })
                 .map(|locked| {
                     let len = std::fs::metadata(&locked).map_or(0, |meta| meta.len());
                     (locked, len)

@@ -77,16 +77,19 @@ pub fn search(
         .into_iter()
         .map(|(point, _)| point)
         .collect();
-    search_with(folder, text, &mounts, pdf::has_text_tool(), cancel, found)
+    let pdfs = pdf::has_text_tool();
+    search_with(folder, text, &mounts, pdfs, cancel, &|_| {}, found)
 }
 
-/// `search` with the mount points and whether PDFs can be read.
+/// `search` with the mount points and whether PDFs can be read. `gate` is
+/// passed, with what ends the threads, before each piece of a text file.
 fn search_with(
     folder: &Path,
     text: &str,
     mounts: &[PathBuf],
     pdf_tool: bool,
     cancel: &Cancel,
+    gate: &(dyn Fn(&Cancel) + Sync),
     found: &mut dyn FnMut(Batch),
 ) -> io::Result<()> {
     let words = Words::parse(text);
@@ -101,6 +104,7 @@ fn search_with(
         real,
         mounts: mounts.iter().map(PathBuf::as_path).collect(),
         pdf_tool,
+        gate,
         halt: stop.watch(),
         stop,
         queue: Mutex::new(Queue {
@@ -399,17 +403,21 @@ impl Matches {
         let mut from = line.start;
         if let Some((start, end)) = anchor {
             let fit = fit.max(12);
-            let chars =
-                |range: Range<usize>| text[range].iter().filter(|&&b| !is_inside(b)).count();
-            // A character is at most four bytes, so a far one is not counted.
-            if end - line.start > 4 * fit || chars(line.start..end.min(line.end)) > fit {
+            // A character is at most four bytes, so a far one is not measured.
+            if end - line.start > 4 * fit || drawn(&text[line.start..end.min(line.end)]) > fit {
                 from = start;
                 let mut lead = fit / 3;
-                while lead > 0 && from > line.start {
-                    from -= 1;
-                    if !is_inside(text[from]) {
-                        lead -= 1;
+                while from > line.start {
+                    let mut back = from - 1;
+                    while back > line.start && is_inside(text[back]) {
+                        back -= 1;
                     }
+                    let width = drawn(&text[back..from]);
+                    if width > lead {
+                        break;
+                    }
+                    lead -= width;
+                    from = back;
                 }
             }
         }
@@ -650,6 +658,31 @@ fn is_inside(byte: u8) -> bool {
     byte & 0xC0 == 0x80
 }
 
+/// The columns of the mono font that `bytes` take when drawn: a tab is shown
+/// as four spaces, and East Asian wide characters and emoji take two.
+fn drawn(bytes: &[u8]) -> usize {
+    let columns = |c| match c {
+        '\t' => 4,
+        '\u{feff}' => 0,
+        '\u{1100}'..='\u{115f}'
+        | '\u{2e80}'..='\u{303e}'
+        | '\u{3041}'..='\u{33ff}'
+        | '\u{3400}'..='\u{4dbf}'
+        | '\u{4e00}'..='\u{9fff}'
+        | '\u{a000}'..='\u{a4cf}'
+        | '\u{ac00}'..='\u{d7a3}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{fe30}'..='\u{fe4f}'
+        | '\u{ff00}'..='\u{ff60}'
+        | '\u{ffe0}'..='\u{ffe6}'
+        | '\u{1f300}'..='\u{1f64f}'
+        | '\u{1f900}'..='\u{1f9ff}'
+        | '\u{20000}'..='\u{3fffd}' => 2,
+        _ => 1,
+    };
+    String::from_utf8_lossy(bytes).chars().map(columns).sum()
+}
+
 /// At most `CUT` characters of the line around `at` in `text`, and where the
 /// words are in them.
 fn cut(text: &[u8], at: usize, words: &Words) -> (String, Vec<Range<usize>>) {
@@ -743,6 +776,7 @@ struct Shared<'a> {
     real: PathBuf,
     mounts: HashSet<&'a Path>,
     pdf_tool: bool,
+    gate: &'a (dyn Fn(&Cancel) + Sync),
     /// Ends the threads: the search was cancelled or is full.
     stop: Ticket,
     halt: Cancel,
@@ -877,7 +911,7 @@ impl Shared<'_> {
         }
         // Folders first here, so last to be taken.
         jobs.sort_by_key(|job| matches!(job, Job::File(_)));
-        self.queue().jobs.append(&mut jobs);
+        self.queue().jobs.extend(jobs);
     }
 
     /// Searches a text file, or puts a PDF aside.
@@ -920,6 +954,7 @@ impl Shared<'_> {
         // A file that grows while it is read ends here too.
         let mut rest = file.take(TOO_BIG - piece.len() as u64);
         while !piece.is_empty() {
+            (self.gate)(&self.halt);
             if self.halt.is_cancelled() {
                 return;
             }
@@ -999,12 +1034,20 @@ mod tests {
     fn all_with(folder: &Path, text: &str, mounts: &[PathBuf], pdf_tool: bool) -> Batch {
         let mut all = Batch::default();
         let cancel = Cancel::default();
-        search_with(folder, text, mounts, pdf_tool, &cancel, &mut |batch| {
-            let mut hits = std::mem::take(&mut all.hits);
-            all = batch;
-            hits.append(&mut all.hits);
-            all.hits = hits;
-        })
+        search_with(
+            folder,
+            text,
+            mounts,
+            pdf_tool,
+            &cancel,
+            &|_| {},
+            &mut |batch| {
+                let mut hits = std::mem::take(&mut all.hits);
+                all = batch;
+                hits.append(&mut all.hits);
+                all.hits = hits;
+            },
+        )
         .unwrap();
         all.hits.sort_by(|a, b| a.path.cmp(&b.path));
         all
@@ -1199,31 +1242,36 @@ mod tests {
         assert_eq!(found.unread, 2);
     }
 
+    /// Held at a gate, not timed: the first piece cancels, and no thread goes
+    /// on before the stop has reached it. Each may then finish the piece it
+    /// has, and reads no other. Between looks for a cancel lies only `LOOK`.
     #[test]
     fn inside_stops_within_100_ms_when_cancelled() {
+        assert!(LOOK < Duration::from_millis(100));
         let tree = Tree::new();
         for number in 0..16 {
-            tree.file(&format!("{number}.txt"), "a ".repeat(4 << 20));
+            tree.file(&format!("{number}.txt"), "a ".repeat(PIECE));
         }
         let ticket = Ticket::default();
         let cancel = ticket.watch();
-        thread::scope(|scope| {
-            let search = scope.spawn(|| {
-                let mut after = 0;
-                search_with(&tree.0, "a", &[], false, &cancel, &mut |_| {
-                    after += usize::from(cancel.is_cancelled());
-                })
-                .unwrap();
-                (Instant::now(), after)
-            });
-            thread::sleep(Duration::from_millis(50));
-            assert!(!search.is_finished(), "too little to search");
-            let asked = Instant::now();
+        let pieces = AtomicU32::new(0);
+        let gate = |halt: &Cancel| {
+            pieces.fetch_add(1, Ordering::SeqCst);
             ticket.cancel();
-            let (ended, after) = search.join().unwrap();
-            assert!(ended - asked < Duration::from_millis(100));
-            assert_eq!(after, 0);
-        });
+            let started = Instant::now();
+            while !halt.is_cancelled() {
+                assert!(started.elapsed() < Duration::from_secs(30), "not stopped");
+                thread::yield_now();
+            }
+        };
+        let mut handed = 0;
+        search_with(&tree.0, "a", &[], false, &cancel, &gate, &mut |_| {
+            handed += 1
+        })
+        .unwrap();
+        let pieces = pieces.into_inner();
+        assert!((1..=4).contains(&pieces), "{pieces} pieces");
+        assert_eq!(handed, 0);
     }
 
     #[test]
@@ -1383,6 +1431,29 @@ mod tests {
         assert_eq!(line.text, "short    needle");
         assert_eq!((line.marks.len(), line.marks[0].clone()), (1, 9..15));
         assert_eq!(line.current, Some(0));
+    }
+
+    /// With a lead of tabs or of CJK letters, far fewer characters than
+    /// columns, the match must still start within the first third.
+    fn cut_by_width(letter: &str, many: usize) {
+        let line = format!("{}needle", letter.repeat(many));
+        let found = matches_of(line.into_bytes(), "needle", false).unwrap();
+        let piece = found.piece(0, 60);
+        let line = &piece.lines[0];
+        assert!(line.text.starts_with('…'), "{}", line.text);
+        let mark = line.marks[line.current.unwrap()].clone();
+        assert!(drawn(&line.text.as_bytes()[..mark.start]) <= 21);
+        assert_eq!(&line.text[mark], "needle");
+    }
+
+    #[test]
+    fn inside_match_cuts_by_the_drawn_width_of_tabs() {
+        cut_by_width("\t", 30);
+    }
+
+    #[test]
+    fn inside_match_cuts_by_the_drawn_width_of_cjk_letters() {
+        cut_by_width("漢", 40);
     }
 
     #[test]

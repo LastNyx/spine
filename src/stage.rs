@@ -434,6 +434,17 @@ impl<T: Clone> Stage<T> {
             .unwrap_or_default()
     }
 
+    /// Whether what is in the archive at `path` is still to come: the stage
+    /// has not got to it, or is looking into it.
+    pub fn awaits(&self, path: &Path) -> bool {
+        match &self.target {
+            Target::Look(file) if file.path == path => !self.read,
+            Target::File(file) if file.path == path => false,
+            Target::Picture(picture) if picture.path == path => false,
+            _ => true,
+        }
+    }
+
     /// Takes what was found in a file, or why nothing was; `None` if it was
     /// stopped. Returns what to load now.
     pub fn finish_look(
@@ -1220,6 +1231,17 @@ mod tests {
         assert_eq!(done(&mut stage, "a", Sharp, 2), (vec![1], vec![]));
         assert_eq!(stage.showing(), Some((&picture("a"), Sharp)));
         assert_eq!(shown(&stage), Some(2));
+    }
+
+    #[test]
+    fn password_listing_is_awaited_until_it_arrives() {
+        let mut stage = Stage::<u32>::default();
+        let zip = file("a.zip");
+        assert!(stage.awaits(&zip.path));
+        stage.want(Target::Look(zip.clone()), vec![], false);
+        assert!(stage.awaits(&zip.path));
+        stage.finish_look(&zip, Some(Err("not a readable archive".into())));
+        assert!(!stage.awaits(&zip.path));
     }
 
     #[test]
