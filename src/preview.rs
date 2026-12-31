@@ -111,7 +111,7 @@ pub fn zoomed(path: &Path, size: (u32, u32)) -> Option<RgbaImage> {
     .flatten()
 }
 
-fn bgra(picture: DynamicImage) -> RgbaImage {
+pub fn bgra(picture: DynamicImage) -> RgbaImage {
     let mut pixels = picture.into_rgba8();
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);

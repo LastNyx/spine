@@ -80,6 +80,8 @@ The insides of hidden folders, `node_modules`, `.git`, caches, build folders and
 
 While a search is on, **Names** and **Inside files** above the title choose what is searched, and Ctrl+F switches between them. Inside files looks for your words in the text, code, Markdown and PDF files of the folder that was on show and of the folders below it, and **Search all of Home** widens it. It starts from two letters on. A file is listed when it has all the words, with the first line found and how often they are in it; the files with the most come first. It keeps no index, so it reads the files each time. Files over 20 MB are not read, at most 2,000 files are shown, and PDFs need `pdftotext`. Alt+Left, right after you leave such a search for a folder, brings it back.
 
+The preview of a file found this way shows where your words are. A line at its top says **Match 2 of 5**, with **Previous** and **Next**; F3 and Shift+F3 do the same and go round at the ends. Text is shown from 200 lines before the match to 200 lines after it, every match marked and the current one in the accent colour, with long lines cut around the word. A PDF shows the page with the match and a frame around each word found; a word split over two lines may have none. Once you have picked a result, Space shows it over the whole window, and Space or Escape brings the list back.
+
 ## Moving files
 
 <table>

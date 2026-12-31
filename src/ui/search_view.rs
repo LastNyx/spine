@@ -274,22 +274,37 @@ impl Shell {
     }
 
     /// The buttons of an open search, in the order Tab takes them.
-    fn search_buttons(&self) -> Vec<FocusHandle> {
-        let mut buttons = self.switch_focus.to_vec();
-        // Over the folder's own list there is no such button.
-        if self.showing_results()
-            && self.search.inside()
-            && search::offers_all_home(&self.inside_scope(), &home())
-        {
-            buttons.push(self.all_home_focus.clone());
+    /// Each with the number `press_search_button` knows it by.
+    fn search_buttons(&self) -> Vec<(usize, FocusHandle)> {
+        let mut buttons = Vec::new();
+        // A wide stage hides the list and what is over it.
+        if !self.wide.on() {
+            buttons.extend(self.switch_focus.iter().cloned().enumerate());
+            // Over the folder's own list there is no such button.
+            if self.showing_results()
+                && self.search.inside()
+                && search::offers_all_home(&self.inside_scope(), &home())
+            {
+                buttons.push((2, self.all_home_focus.clone()));
+            }
+        }
+        if self.inside_line_shown() {
+            buttons.extend((3..).zip(self.step_focus.iter().cloned()));
         }
         buttons
+    }
+
+    pub(super) fn search_button_focused(&self, window: &Window) -> bool {
+        let buttons = self.search_buttons();
+        buttons.iter().any(|(_, button)| button.is_focused(window))
     }
 
     /// Returns the keyboard to the list when the buttons are gone.
     pub(super) fn sync_search_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut buttons = self.switch_focus.iter().chain([&self.all_home_focus]);
-        if !self.searching && buttons.any(|button| button.is_focused(window)) {
+        let left = !self.searching && buttons.any(|button| button.is_focused(window));
+        let mut steps = self.step_focus.iter();
+        if left || !self.inside_line_shown() && steps.any(|button| button.is_focused(window)) {
             window.focus(&self.focus, cx);
         }
     }
@@ -310,23 +325,26 @@ impl Shell {
         let mut buttons = self.search_buttons();
         let own = buttons.len();
         if self.archive_button_shown() {
-            buttons.push(self.extract_focus.clone());
+            buttons.push((usize::MAX, self.extract_focus.clone()));
         }
-        let on = buttons.iter().position(|button| button.is_focused(window));
+        let on = buttons
+            .iter()
+            .position(|(_, button)| button.is_focused(window));
         let plain = !(held.control || held.alt || held.platform);
         let pressed = on.filter(|&on| on < own);
         match key {
             "tab" if plain => {
                 if !repeated {
                     let next = search::next_button(on, buttons.len(), held.shift);
-                    let next = next.map_or(&self.focus, |next| &buttons[next]);
+                    let next = next.map_or(&self.focus, |next| &buttons[next].1);
                     window.focus(next, cx);
                 }
                 true
             }
             "enter" | "space" if plain && !held.shift && pressed.is_some() => {
                 if !repeated {
-                    self.press_search_button(pressed.unwrap_or(0), window, cx);
+                    let ix = pressed.map_or(0, |on| buttons[on].0);
+                    self.press_search_button(ix, window, cx);
                 }
                 true
             }
@@ -339,8 +357,8 @@ impl Shell {
         }
     }
 
-    /// "Names", "Inside files" or "Search all of Home". The keyboard goes back
-    /// to the list, so that typing goes on in the title.
+    /// "Names", "Inside files", "Search all of Home", "Previous" or "Next".
+    /// The keyboard goes back to the list, so that typing goes on in the title.
     fn press_search_button(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         match ix {
@@ -350,12 +368,15 @@ impl Shell {
                     self.switch_searched(window, cx);
                 }
             }
-            _ => self.search_all_home(window, cx),
+            2 => self.search_all_home(window, cx),
+            _ => {
+                self.inside_step(if ix == 3 { -1 } else { 1 }, window, cx);
+            }
         }
     }
 
     /// Makes `button` press number `ix`, by the pointer and with Tab.
-    fn search_button(
+    pub(super) fn search_button(
         &self,
         button: Stateful<gpui::Div>,
         ix: usize,
@@ -514,6 +535,8 @@ impl Shell {
                 self.stop_live();
                 self.search.ask();
                 self.stop_inside();
+                // The results need the list.
+                self.leave_wide(cx);
                 if self.search.inside() {
                     self.search_inside(window, cx);
                 } else {

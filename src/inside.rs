@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::index::query::find;
 use crate::index::walk::{lower_priority, skipped_by_name, unwanted};
@@ -215,6 +215,297 @@ impl Folded {
     }
 }
 
+/// Lines read before and after the current match.
+const LINES: usize = 200;
+/// Characters of a line of a piece; no stage is wider.
+const LINE_CHARS: usize = 500;
+
+/// Every place of the words in one file, with its text.
+pub struct Matches {
+    /// The file's bytes, or the text of a PDF.
+    text: Vec<u8>,
+    /// Where the places are in `text`, in order.
+    all: Vec<(u32, u32)>,
+    /// Where the pages of a PDF end in `text`.
+    breaks: Vec<u32>,
+    pub pdf: bool,
+    /// The file's size and time when it was read.
+    stamp: (u64, Option<SystemTime>),
+}
+
+/// The lines around one match.
+#[derive(Debug, PartialEq)]
+pub struct Piece {
+    pub lines: Vec<PieceLine>,
+    /// The line with the current match.
+    pub current: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct PieceLine {
+    pub text: String,
+    /// Where in `text` the matches are, in order.
+    pub marks: Vec<Range<usize>>,
+    /// The one of `marks` that is the current match.
+    pub current: Option<usize>,
+}
+
+fn stamp(metadata: &fs::Metadata) -> (u64, Option<SystemTime>) {
+    (metadata.len(), metadata.modified().ok())
+}
+
+/// All places of the words of `words` in the file at `path`, counted as
+/// [`search`] counts them. `None` if it cannot be read or no longer has all
+/// the words. It blocks.
+pub fn matches_in(path: &Path, words: &str, cancel: &Cancel) -> Option<Matches> {
+    let (metadata, file) = open(path).ok()?;
+    if !metadata.is_file() || metadata.len() > TOO_BIG {
+        return None;
+    }
+    let is_pdf = stage::is_pdf(path);
+    let text = if is_pdf {
+        let (text, ended) = pdf::text_on_show(path, cancel);
+        // What came is searched all the same, as in `search`.
+        if !matches!(ended, Ok(()) | Err(Error::TooMuch)) {
+            return None;
+        }
+        text
+    } else {
+        let mut text = Vec::new();
+        file.take(TOO_BIG).read_to_end(&mut text).ok()?;
+        if !preview::is_text(&text) {
+            return None;
+        }
+        text
+    };
+    let mut found = matches_of(text, words, is_pdf)?;
+    found.stamp = stamp(&metadata);
+    Some(found)
+}
+
+/// `matches_in` for text that is at hand.
+fn matches_of(text: Vec<u8>, words: &str, is_pdf: bool) -> Option<Matches> {
+    let words = Words::parse(words);
+    if words.all.is_empty() {
+        return None;
+    }
+    let mut scan = Scan::new(&words);
+    scan.all = Some(Vec::new());
+    for piece in text.chunks(PIECE) {
+        scan.feed(piece);
+    }
+    scan.finish()?;
+    let all = scan.all.take().unwrap_or_default();
+    let breaks = if is_pdf {
+        let ends = text.iter().enumerate().filter(|&(_, &byte)| byte == 0x0c);
+        ends.map(|(at, _)| at as u32).collect()
+    } else {
+        Vec::new()
+    };
+    Some(Matches {
+        text,
+        all,
+        breaks,
+        pdf: is_pdf,
+        stamp: (0, None),
+    })
+}
+
+/// The match `by` steps from `at` among `count`, going round at the ends.
+pub fn step(at: usize, by: isize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    (at as isize + by).rem_euclid(count as isize) as usize
+}
+
+impl Matches {
+    pub fn count(&self) -> usize {
+        self.all.len()
+    }
+
+    /// The page of match `at`, counted from 1.
+    pub fn page(&self, at: usize) -> u32 {
+        let start = self.all.get(at).map_or(0, |place| place.0);
+        self.breaks.partition_point(|&end| end < start) as u32 + 1
+    }
+
+    /// What match `at` says, in lower case.
+    pub fn key(&self, at: usize) -> Vec<u8> {
+        let (start, end) = self.all.get(at).copied().unwrap_or_default();
+        lower(&self.text[start as usize..end as usize])
+    }
+
+    /// How many matches before `at`, on its page, say the same.
+    pub fn ordinal(&self, at: usize) -> usize {
+        let (page, key) = (self.page(at), self.key(at));
+        (0..at)
+            .rev()
+            .take_while(|&before| self.page(before) == page)
+            .filter(|&before| self.key(before) == key)
+            .count()
+    }
+
+    /// Whether the file at `path` is no longer the one that was read. It
+    /// blocks.
+    pub fn changed(&self, path: &Path) -> bool {
+        !fs::symlink_metadata(path).is_ok_and(|now| stamp(&now) == self.stamp)
+    }
+
+    /// The lines around match `at`, on a stage `fit` characters wide.
+    pub fn piece(&self, at: usize, fit: usize) -> Piece {
+        let text = &self.text[..];
+        let (start, end) = self.all.get(at).copied().unwrap_or_default();
+        let start = start as usize;
+        let line_start = |before: usize| {
+            let found = text[..before].iter().rposition(|&byte| byte == b'\n');
+            found.map_or(0, |found| found + 1)
+        };
+        let mut from = line_start(start);
+        let mut current = 0;
+        while current < LINES && from > 0 {
+            from = line_start(from - 1);
+            current += 1;
+        }
+        let mut lines = Vec::new();
+        while from < text.len() && lines.len() <= current + LINES {
+            let to = text[from..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(text.len(), |found| from + found);
+            lines.push(self.line(from..to, (start, end as usize), fit));
+            from = to + 1;
+        }
+        Piece { lines, current }
+    }
+
+    /// The line at `line` of the text as it is shown: a long one is cut so
+    /// that the current match, or else the first, is in sight.
+    fn line(&self, line: Range<usize>, current: (usize, usize), fit: usize) -> PieceLine {
+        let text = &self.text[..];
+        let first = self
+            .all
+            .partition_point(|&(_, end)| end as usize <= line.start);
+        let here = self.all[first..]
+            .iter()
+            .map(|&(start, end)| (start as usize, end as usize))
+            .take_while(|&(start, _)| start < line.end);
+        let is_current = line.contains(&current.0);
+        let anchor = if is_current {
+            Some(current)
+        } else {
+            here.clone().next()
+        };
+        let mut from = line.start;
+        if let Some((start, end)) = anchor {
+            let fit = fit.max(12);
+            let chars =
+                |range: Range<usize>| text[range].iter().filter(|&&b| !is_inside(b)).count();
+            // A character is at most four bytes, so a far one is not counted.
+            if end - line.start > 4 * fit || chars(line.start..end.min(line.end)) > fit {
+                from = start;
+                let mut lead = fit / 3;
+                while lead > 0 && from > line.start {
+                    from -= 1;
+                    if !is_inside(text[from]) {
+                        lead -= 1;
+                    }
+                }
+            }
+        }
+        let mut shown = PieceLine {
+            text: String::new(),
+            marks: Vec::new(),
+            current: None,
+        };
+        if from > line.start {
+            shown.text.push('…');
+        }
+        let to = line.end.min(from + 4 * LINE_CHARS);
+        let mut bytes = &text[from..to];
+        bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        let letters = bytes.utf8_chunks().flat_map(|chunk| {
+            let valid = chunk.valid().chars().map(|c| (c, c.len_utf8()));
+            let bad = chunk.invalid().len();
+            valid.chain((bad > 0).then_some((char::REPLACEMENT_CHARACTER, bad)))
+        });
+        let mut at = from;
+        let mut here = here.skip_while(|&(_, end)| end <= from).peekable();
+        // The match the last mark is of.
+        let mut marked = None;
+        for (letter, long) in letters.take(LINE_CHARS) {
+            let before = shown.text.len();
+            match letter {
+                '\u{feff}' => {}
+                '\t' => shown.text.push_str("    "),
+                c if c.is_control() => shown.text.push(' '),
+                c => shown.text.push(c),
+            }
+            while here.peek().is_some_and(|&(_, end)| end <= at) {
+                here.next();
+            }
+            if let Some(&place) = here.peek()
+                && place.0 < at + long
+                && shown.text.len() > before
+            {
+                match shown.marks.last_mut() {
+                    Some(mark) if marked == Some(place) => mark.end = shown.text.len(),
+                    _ => {
+                        if is_current && place.0 == current.0 {
+                            shown.current = Some(shown.marks.len());
+                        }
+                        shown.marks.push(before..shown.text.len());
+                        marked = Some(place);
+                    }
+                }
+            }
+            at += long;
+        }
+        shown
+    }
+}
+
+/// Where a match is on a page.
+#[derive(Debug, PartialEq)]
+pub struct Frame {
+    /// What it says, in lower case.
+    pub key: Vec<u8>,
+    /// Left, top, right and bottom, each as a share of the page.
+    pub rect: [f32; 4],
+}
+
+/// The places of the words of `words` among the words of a page of `size`
+/// points, as it is shown: turned pages have their sides swapped. A word of
+/// the search that the page splits over two lines is not found.
+pub fn frames(found: &[pdf::Word], words: &str, size: (f32, f32)) -> Vec<Frame> {
+    let words = Words::parse(words);
+    let mut frames = Vec::new();
+    for word in found {
+        let [left, top, right, bottom] = word.frame;
+        let share = |at: f32, side: f32| (at / side).clamp(0.0, 1.0);
+        let rect = [
+            share(left, size.0),
+            share(top, size.1),
+            share(right, size.0),
+            share(bottom, size.1),
+        ];
+        for mark in marks(&word.text, &words) {
+            frames.push(Frame {
+                key: lower(&word.text.as_bytes()[mark]),
+                rect,
+            });
+        }
+    }
+    frames
+}
+
+/// The frame of the match that says `key` and is number `ordinal` of those on
+/// its page, if the page's words have it.
+pub fn current_frame(frames: &[Frame], key: &[u8], ordinal: usize) -> Option<usize> {
+    let same = frames.iter().enumerate().filter(|(_, f)| f.key == key);
+    same.map(|(at, _)| at).nth(ordinal)
+}
+
 /// The search through one file, a piece at a time.
 struct Scan<'a> {
     words: &'a Words,
@@ -233,6 +524,8 @@ struct Scan<'a> {
     first: Option<(String, Vec<Range<usize>>)>,
     folded: Folded,
     places: Vec<(usize, usize)>,
+    /// Every place counted, if they are wanted.
+    all: Option<Vec<(u32, u32)>>,
 }
 
 impl<'a> Scan<'a> {
@@ -249,6 +542,7 @@ impl<'a> Scan<'a> {
             first: None,
             folded: Folded::default(),
             places: Vec::new(),
+            all: None,
         }
     }
 
@@ -326,6 +620,11 @@ impl<'a> Scan<'a> {
         for (start, end) in self.places.drain(..) {
             if start >= self.covered {
                 self.count += 1;
+                if let Some(all) = &mut self.all {
+                    all.push((start as u32, end as u32));
+                }
+            } else if let Some(last) = self.all.as_mut().and_then(|all| all.last_mut()) {
+                last.1 = last.1.max(end as u32);
             }
             self.covered = self.covered.max(end);
         }
@@ -334,6 +633,16 @@ impl<'a> Scan<'a> {
         self.base += gone;
         self.next = limit - gone;
     }
+}
+
+/// Opens a file of the folder searched, and tells what it is.
+fn open(path: &Path) -> io::Result<(fs::Metadata, fs::File)> {
+    fs::OpenOptions::new()
+        .read(true)
+        // Should a pipe or a link have taken its place.
+        .custom_flags((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
+        .open(path)
+        .and_then(|file| Ok((file.metadata()?, file)))
 }
 
 /// Whether `byte` is one of a character's bytes after its first.
@@ -573,15 +882,7 @@ impl Shared<'_> {
 
     /// Searches a text file, or puts a PDF aside.
     fn file(&self, path: PathBuf, scan: &mut Scan, piece: &mut Vec<u8>) {
-        let opened = fs::OpenOptions::new()
-            .read(true)
-            // Should a pipe or a link have taken its place.
-            .custom_flags(
-                (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32,
-            )
-            .open(&path)
-            .and_then(|file| Ok((file.metadata()?, file)));
-        let Ok((metadata, mut file)) = opened else {
+        let Ok((metadata, mut file)) = open(&path) else {
             add(&self.unread);
             return;
         };
@@ -985,6 +1286,137 @@ mod tests {
         assert_eq!(found.hits[0].count, 2);
         assert_eq!(marked(&found.hits[0]), ["Needle", "here"]);
         assert_eq!((found.read, found.unread), (1, 1));
+    }
+
+    /// Lines of 99 dots, 10 MB of them, with `needle` at the start of the
+    /// first, the middle one and the last.
+    fn ten_mb() -> (Vec<u8>, usize) {
+        let lines = (10 << 20) / 100;
+        let mut text = format!("{}\n", ".".repeat(99)).repeat(lines).into_bytes();
+        for line in [0, lines / 2, lines - 1] {
+            text[line * 100..line * 100 + 6].copy_from_slice(b"needle");
+        }
+        (text, lines)
+    }
+
+    #[test]
+    fn inside_match_steps_round() {
+        assert_eq!(step(0, 1, 5), 1);
+        assert_eq!(step(4, 1, 5), 0);
+        assert_eq!(step(0, -1, 5), 4);
+        assert_eq!(step(0, 1, 1), 0);
+        assert_eq!(step(3, 1, 0), 0);
+    }
+
+    #[test]
+    fn inside_match_steps_from_page_to_page() {
+        let text = b"Ab ab\x0c\x0cnone here ab\x0cab\x0c".to_vec();
+        let found = matches_of(text, "ab", true).unwrap();
+        assert_eq!(found.count(), 4);
+        let pages: Vec<u32> = (0..4).map(|at| found.page(at)).collect();
+        assert_eq!(pages, [1, 1, 3, 4]);
+        assert_eq!(found.page(step(3, 1, found.count())), 1);
+        assert_eq!(found.page(step(0, -1, found.count())), 4);
+        let ordinals: Vec<usize> = (0..4).map(|at| found.ordinal(at)).collect();
+        assert_eq!(ordinals, [0, 1, 0, 0]);
+        assert_eq!(found.key(0), b"ab");
+    }
+
+    #[test]
+    fn inside_match_counts_as_the_search_does() {
+        let text = "ab ab\nAb aaaa b\n";
+        let tree = Tree::new();
+        let path = tree.file("a.txt", text);
+        for words in ["ab", "aa", "a ab"] {
+            let found = matches_in(&path, words, &Cancel::default()).unwrap();
+            assert_eq!(found.count(), all(&tree, words).hits[0].count, "{words}");
+            assert!(!found.changed(&path));
+        }
+        let found = matches_in(&path, "ab", &Cancel::default()).unwrap();
+        tree.file("a.txt", "gone");
+        assert!(found.changed(&path));
+        assert!(matches_in(&path, "ab", &Cancel::default()).is_none());
+        assert!(matches_of(b"one".to_vec(), "one two", false).is_none());
+    }
+
+    #[test]
+    fn inside_match_reads_the_piece_around_it() {
+        let (text, lines) = ten_mb();
+        let found = matches_of(text, "needle", false).unwrap();
+        assert_eq!(found.count(), 3);
+        let marked = |piece: &Piece| {
+            let line = &piece.lines[piece.current];
+            line.text[line.marks[line.current.unwrap()].clone()].to_string()
+        };
+        let first = found.piece(0, 120);
+        assert_eq!((first.current, first.lines.len()), (0, LINES + 1));
+        assert_eq!(marked(&first), "needle");
+        let middle = found.piece(1, 120);
+        assert_eq!((middle.current, middle.lines.len()), (LINES, 2 * LINES + 1));
+        assert_eq!(marked(&middle), "needle");
+        assert!(lines > 2 * LINES);
+        let last = found.piece(2, 120);
+        assert_eq!((last.current, last.lines.len()), (LINES, LINES + 1));
+        assert_eq!(marked(&last), "needle");
+    }
+
+    #[test]
+    fn inside_match_cuts_a_very_long_line() {
+        let long = format!(
+            "{}Needle{}needle\r\nshort\tneedle",
+            "é".repeat(1 << 20),
+            "y".repeat(1 << 20)
+        );
+        let found = matches_of(long.into_bytes(), "needle", false).unwrap();
+        for at in 0..2 {
+            let piece = found.piece(at, 60);
+            let line = &piece.lines[0];
+            assert!(line.text.starts_with('…'), "{at}");
+            assert!(line.text.chars().count() <= LINE_CHARS + 1);
+            let mark = line.marks[line.current.unwrap()].clone();
+            assert!(line.text[..mark.start].chars().count() <= 21);
+            assert_eq!(line.text[mark].to_lowercase(), "needle");
+        }
+        // A short line stays whole, its tab as four spaces.
+        let piece = found.piece(2, 60);
+        let line = &piece.lines[piece.current];
+        assert_eq!(line.text, "short    needle");
+        assert_eq!((line.marks.len(), line.marks[0].clone()), (1, 9..15));
+        assert_eq!(line.current, Some(0));
+    }
+
+    #[test]
+    fn inside_match_places_from_bbox_output() {
+        let said = "<doc>\n  <page width=\"400.000000\" height=\"200.000000\">\n    \
+            <word xMin=\"20.000000\" yMin=\"90.000000\" xMax=\"60.000000\" yMax=\"100.000000\">\
+            Needle</word>\n    \
+            <word xMin=\"70.000000\" yMin=\"90.000000\" xMax=\"90.000000\" yMax=\"100.000000\">\
+            &lt;a&amp;b&gt;</word>\n    \
+            <word xMin=\"100.000000\" yMin=\"90.000000\" xMax=\"200.000000\" yMax=\"100.000000\">\
+            needleneedle</word>\n  </page>\n</doc>\n";
+        let words = pdf::parse_words(said);
+        assert_eq!(words.len(), 3);
+        assert_eq!(words[1].text, "<a&b>");
+        let found = frames(&words, "needle", (400.0, 200.0));
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].rect, [0.05, 0.45, 0.15, 0.5]);
+        assert_eq!(current_frame(&found, b"needle", 0), Some(0));
+        assert_eq!(current_frame(&found, b"needle", 2), Some(2));
+        assert_eq!(current_frame(&found, b"needle", 3), None);
+        assert_eq!(current_frame(&found, b"other", 0), None);
+    }
+
+    #[test]
+    fn inside_match_places_on_a_turned_page() {
+        // What `pdftotext -cropbox -bbox` prints for a page of 400 by 200
+        // points with `/Rotate 90`: the page's size unturned, the word's box
+        // turned.
+        let said = "  <page width=\"400.000000\" height=\"200.000000\">\n    \
+            <word xMin=\"100.000000\" yMin=\"20.000000\" xMax=\"110.000000\" yMax=\"60.000000\">\
+            Needle</word>\n";
+        // As `pdf::Info::size` says it of a turned page.
+        let found = frames(&pdf::parse_words(said), "needle", (200.0, 400.0));
+        assert_eq!(found[0].rect, [0.5, 0.05, 0.55, 0.15]);
     }
 
     #[test]

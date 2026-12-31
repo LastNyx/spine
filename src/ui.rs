@@ -2,6 +2,7 @@
 
 mod files;
 mod grid;
+mod inside_stage;
 mod menu;
 mod panels;
 mod search_view;
@@ -741,6 +742,12 @@ pub struct Shell {
     search_scroll: UniformListScrollHandle,
     /// Held while files are looked into; dropping it stops that.
     inside_ticket: Option<crate::sandbox::Ticket>,
+    /// The picked result of "Inside files" as the stage shows it.
+    inside_stage: Option<inside_stage::InsideStage>,
+    inside_serial: u64,
+    inside_scroll: UniformListScrollHandle,
+    /// "Previous" and "Next" over it, reached with Tab.
+    step_focus: [FocusHandle; 2],
     /// The search inside files that the folder on show was reached from, or
     /// left, and the folder it was in.
     behind: Option<(PathBuf, search::Kept)>,
@@ -876,6 +883,10 @@ impl Shell {
             engine: Arc::default(),
             search_scroll: UniformListScrollHandle::new(),
             inside_ticket: None,
+            inside_stage: None,
+            inside_serial: 0,
+            inside_scroll: UniformListScrollHandle::new(),
+            step_focus: [(); 2].map(|()| cx.focus_handle().tab_index(0).tab_stop(true)),
             behind: None,
             switch_focus: [(); 2].map(|()| cx.focus_handle().tab_index(0).tab_stop(true)),
             all_home_focus: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -1568,6 +1579,7 @@ impl Shell {
             self.sync_result_stage(window, cx);
             return;
         }
+        self.drop_inside(window, cx);
         let tab = self.tabs.active();
         // While a folder is read, the stage stays as it is.
         let Some(rows) = tab.rows() else {
@@ -1633,6 +1645,13 @@ impl Shell {
 
     /// Points the stage at the selected result.
     fn sync_result_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The matches take the stage: nothing else is loaded for it.
+        if self.sync_inside(window, cx) {
+            for job in self.stage.want(Target::Nothing, Vec::new(), self.stepping) {
+                self.start(job, window, cx);
+            }
+            return;
+        }
         let path = search::is_path(self.search.line.text());
         // Until the first answer, the stage stays as it is.
         if !path && !self.search.ready() && self.search.hits().is_empty() {
@@ -2827,6 +2846,7 @@ impl Shell {
     /// While the grid has the stage's place: nothing of it is loaded or kept.
     fn unload_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_stage(window, cx);
+        self.drop_inside(window, cx);
         self.choosing.clear();
         (self.mosaic, self.mosaic_on) = (None, false);
         (self.scan_wanted, self.scanned, self.to_look) = (None, None, false);
@@ -2894,7 +2914,9 @@ impl Shell {
             .h_full()
             .overflow_hidden()
             .bg(rgb(theme::now().raised));
+        let matches = self.inside_body(window, cx);
         area = match self.stage.view() {
+            _ if matches.is_some() => area.children(matches),
             View::Nothing if self.mosaic_on => area.child(self.mosaic_view(window, cx)),
             View::Nothing => area,
             View::Picture((picture, _)) if self.stage.sheet() => area
@@ -2945,6 +2967,19 @@ impl Shell {
                     .child(why.clone()),
             ),
         };
+        if self.inside_gone() {
+            area = area.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(24.))
+                    .flex()
+                    .justify_center()
+                    .text_color(rgb(theme::now().dim))
+                    .child("The text is not there any more"),
+            );
+        }
         // Also before the first picture: the pointer asks for the frames.
         if self.stage.on_video() {
             area = self.video_view(area, window, cx);
@@ -3345,6 +3380,14 @@ impl Shell {
             if self.rename_many_key(key, held, event.is_held, window, cx) {
                 cx.stop_propagation();
             }
+            return;
+        }
+        // Before Space would be typed and Escape would leave the search.
+        if self.searching
+            && self.files.rename.is_none()
+            && self.inside_key(key, held, event.is_held, window, cx)
+        {
+            cx.stop_propagation();
             return;
         }
         // In a search Tab goes to the switch and "Search all of Home".
