@@ -905,6 +905,35 @@ pub fn new_folder(history: &Mutex<History>, folder: &Path, control: &Control) ->
 /// Unpacks `archive` beside itself, as one step. The history is not held
 /// while it runs, which may be long.
 pub fn unpack(history: &Mutex<History>, archive: &Path, control: &Control) -> Done {
+    extracted(history, archive, None, control)
+}
+
+/// `unpack` of an archive that may be locked, with the password typed. Of
+/// `several` archives with one password each is a step of its own, and one
+/// that is refused is named.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn unpack_locked(
+    history: &Mutex<History>,
+    archive: &Path,
+    secret: &unpack::Secret,
+    several: bool,
+    control: &Control,
+) -> Done {
+    let mut done = extracted(history, archive, Some(secret), control);
+    // What was made says of itself which it is from.
+    if several && done.made.is_none() {
+        let name = name_of(archive);
+        done.said = done.said.map(|why| format!("{name}: {why}"));
+    }
+    done
+}
+
+fn extracted(
+    history: &Mutex<History>,
+    archive: &Path,
+    secret: Option<&unpack::Secret>,
+    control: &Control,
+) -> Done {
     let mut step = Logged::start("extract", 1, archive.parent(), None);
     let journal = match step.held(history, |history| history.start()) {
         Ok(journal) => journal,
@@ -914,9 +943,9 @@ pub fn unpack(history: &Mutex<History>, archive: &Path, control: &Control) -> Do
             return Done::told(error.to_string());
         }
     };
-    let out = unpack::unpack(archive, journal, control);
+    let (out, asked) = unpack::unpack(archive, secret, journal, control);
     step.held(history, |history| {
-        history.record_unpack(archive, &out.changes)
+        history.record_unpack(archive, asked, &out.changes)
     });
     step.outcome(&out);
     step.end();

@@ -9,6 +9,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
 use crate::mosaic::{Folder, INNER_TILES, Item, Kind, Size, TILES};
+use crate::ops::unpack::{Lock, says_locked};
 use crate::sandbox::{self, Cancel, Error, Limits};
 
 /// Entries read of one archive.
@@ -260,8 +261,11 @@ pub fn list(path: &Path, cancel: &Cancel) -> Result<Listing, String> {
                 complete: false,
             })
         }
-        Err(Error::Failed(why)) if why.to_ascii_lowercase().contains("passphrase") => {
-            Err("encrypted: it needs a password".into())
+        Err(Error::Failed(why))
+            if why.to_ascii_lowercase().contains("passphrase") || says_locked(&why) =>
+        {
+            let why = Lock::foreign(path).and_then(Lock::refusal);
+            Err(why.unwrap_or("encrypted: it needs a password").into())
         }
         Err(Error::Failed(_)) => Err("not a readable archive".into()),
         Err(other) => Err(other.to_string()),

@@ -62,7 +62,7 @@ pub fn label(action: &Action) -> String {
             let paths: Vec<PathBuf> = items.iter().map(|item| item.0.clone()).collect();
             format!("Changed permissions of {}", several(&paths))
         }
-        Action::Unpack { archive } => {
+        Action::Unpack { archive, .. } => {
             let name = archive.file_name().unwrap_or(archive.as_os_str());
             let name = name.to_string_lossy().replace(char::is_control, " ");
             format!("Extracted {name}")

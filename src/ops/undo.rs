@@ -673,6 +673,8 @@ pub enum Action {
     /// An archive unpacked beside itself.
     Unpack {
         archive: PathBuf,
+        /// It took a password, which is not kept: it cannot be done again.
+        locked: bool,
     },
     /// An archive made of items of one folder.
     Pack {
@@ -695,7 +697,7 @@ impl Action {
                 .map(|spare| parent(&spare.path)),
             Action::Restore { items } => items.first().map(|(_, original)| parent(original)),
             Action::Permissions { items, .. } => items.first().map(|(path, _)| parent(path)),
-            Action::Unpack { archive } | Action::Pack { archive, .. } => Some(parent(archive)),
+            Action::Unpack { archive, .. } | Action::Pack { archive, .. } => Some(parent(archive)),
         }
     }
 }
@@ -1057,9 +1059,9 @@ impl History {
     }
 
     /// Adds what unpacking `archive` made as a new step.
-    pub fn record_unpack(&mut self, archive: &Path, changes: &[Change]) {
+    pub fn record_unpack(&mut self, archive: &Path, locked: bool, changes: &[Change]) {
         let archive = plain(archive);
-        self.push(Action::Unpack { archive }, changes);
+        self.push(Action::Unpack { archive, locked }, changes);
     }
 
     /// Adds the archive packed of `sources` as a new step.
@@ -1127,7 +1129,12 @@ impl History {
                 })
             }
             Action::Rename { from, to } => move_into(from, to, control, &mut out),
-            Action::Unpack { archive } => unpack_into(archive, control, &mut out),
+            Action::Unpack { locked: true, .. } => Err(Error::Unpack(
+                "Extract it again: Spine does not keep the password.".into(),
+            )),
+            Action::Unpack { archive, .. } => {
+                unpack_into(archive, None, &mut false, control, &mut out)
+            }
             Action::RenameMany { folder, pairs } => {
                 let (left, done) = rename_all(folder, pairs, true, control, &mut out);
                 for (at, why) in left {
